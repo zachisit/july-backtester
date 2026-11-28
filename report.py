@@ -152,6 +152,11 @@ _CURVE_LEVEL_REL_TOL = 0.25      # of the curve's first point
 #: which the minimum excludes.
 _CURVE_EXACT_REL_TOL = 0.01      # of |sum(Profit)|
 _CURVE_EXACT_MIN_REL = 0.01      # of the curve's first point
+#: ...and the curve's first point must be at least this many dollars. The
+#: relative rules above are scale-free, so a base-100 curve of 100 -> 110
+#: matches $10 of Profit exactly (Codex C1 on #506). Normalised curves start
+#: at 1 or 100, below the floor; a real account that small gets the warning.
+_CURVE_EXACT_MIN_FIRST = 1_000.0
 
 #: Verdicts returned by :func:`_curve_is_in_dollars`.
 CURVE_DOLLARS = "dollars"
@@ -176,7 +181,8 @@ def _curve_is_in_dollars(values: "pd.Series", trades_df: "pd.DataFrame | None") 
     Returns one of:
 
     * ``CURVE_DOLLARS`` -- the change reconciles with Profit: exactly (within
-      1% of a Profit that is at least 1% of the first point), or within the
+      1% of a Profit that is at least 1% of a first point of $1,000 or more),
+      or within the
       tolerances above (or the trade log has no usable Profit, so there is
       nothing to check against);
     * ``CURVE_INCONCLUSIVE`` -- the curve or the Profit total is not finite
@@ -201,7 +207,8 @@ def _curve_is_in_dollars(values: "pd.Series", trades_df: "pd.DataFrame | None") 
     first = abs(float(values.iloc[0]))
     change = float(values.iloc[-1] - values.iloc[0])
     mismatch = abs(change - total_profit)
-    if (abs(total_profit) >= _CURVE_EXACT_MIN_REL * first
+    if (first >= _CURVE_EXACT_MIN_FIRST
+            and abs(total_profit) >= _CURVE_EXACT_MIN_REL * first
             and mismatch <= _CURVE_EXACT_REL_TOL * abs(total_profit)):
         return CURVE_DOLLARS
     evidence = max(abs(total_profit), abs(change))
@@ -266,13 +273,22 @@ def _fallback_initial_capital(timeline: "pd.Series | None", equity_path: Path,
     return None
 
 
-def _known_capital(capital: float | None, wfa_inputs: "dict | None") -> float | None:
-    """Starting capital the curve can be checked against: the resolved one, else
-    the run's capital recorded in ``wfa_inputs.json`` (written by main.py)."""
-    if capital is not None:
+def _wfa_inputs_capital(wfa_inputs: "dict | None") -> float | None:
+    """The run's capital as main.py recorded it in ``wfa_inputs.json``.
+
+    Used when ``config_snapshot.json`` has none, ahead of the curve's first
+    point: the headline and the curve check then use the same capital the
+    WFA already uses (Codex C2 on #506).
+    """
+    if not wfa_inputs:
+        return None
+    try:
+        capital = float(wfa_inputs.get("initial_capital"))
+    except (TypeError, ValueError):
+        return None
+    if math.isfinite(capital) and capital > 0:
+        print(f"Initial capital loaded from wfa_inputs.json: {capital}")
         return capital
-    if wfa_inputs and wfa_inputs.get("initial_capital") is not None:
-        return float(wfa_inputs["initial_capital"])
     return None
 
 
@@ -597,6 +613,8 @@ def main():
             initial_capital = _load_initial_capital(run_dir)
             if initial_capital is not None:
                 print(f"Initial capital loaded from config_snapshot.json: {initial_capital}")
+            else:
+                initial_capital = _wfa_inputs_capital(wfa_inputs)
 
         output_dir = str(run_dir / "detailed_reports")
         _noise_csv = run_dir / "noise_sample_data.csv"
@@ -632,7 +650,7 @@ def main():
                 if _capital is not None:
                     this_config['INITIAL_EQUITY'] = _capital
             portfolio_timeline = _curve_for_report(
-                portfolio_timeline, _known_capital(_capital, wfa_inputs), _batch_equity_path)
+                portfolio_timeline, _capital, _batch_equity_path)
             if portfolio_timeline is not None:
                 this_config['PORTFOLIO_TIMELINE'] = portfolio_timeline
             _verdict_match = _match_strategy_verdict(_strategy_verdicts, csv_file.stem,
@@ -693,6 +711,8 @@ def main():
                 initial_capital = _load_initial_capital(_run_dir)
                 if initial_capital is not None:
                     print(f"Initial capital loaded from config_snapshot.json: {initial_capital}")
+                else:
+                    initial_capital = _wfa_inputs_capital(wfa_inputs)
 
         if args.report_name:
             report_name = args.report_name
@@ -717,8 +737,7 @@ def main():
             initial_capital = _fallback_initial_capital(portfolio_timeline, _equity_path, trades_df)
         portfolio_timeline = _curve_for_report(
             portfolio_timeline,
-            _known_capital(args.equity if args.equity is not None else initial_capital,
-                           wfa_inputs),
+            args.equity if args.equity is not None else initial_capital,
             _equity_path)
         config_params = {
             **base_config,

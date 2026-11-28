@@ -5,6 +5,7 @@ analysed at the analyzer default ($50,000) with no warning, so a trade log
 from a $1M backtest reported roughly double its true CAGR. Precedence now:
 
     --equity  >  config_snapshot.json initial_capital
+              >  wfa_inputs.json initial_capital
               >  first point of the companion <stem>_equity.csv
               >  INITIAL_EQUITY default, with a WARNING
 
@@ -427,3 +428,66 @@ class TestUnverifiedCurveKeptOutOfDollarFigures:
         (run_dir / "config_snapshot.json").write_text(json.dumps({"initial_capital": 100_000.0}))
         (cfg,) = _run_cfgs(monkeypatch, ["--all", str(run_dir)])
         assert "PORTFOLIO_TIMELINE" in cfg
+
+
+class TestExactMatchNeedsAbsoluteScale:
+    """Codex C1 (#506): the exact-match rule is relative to the curve, so a
+    base-100 curve of 100 -> 110 against $10 of Profit matched as $100."""
+
+    @pytest.mark.parametrize("curve,profit", [((100.0, 110.0), 10.0), ((1.0, 1.1), 0.1)])
+    def test_small_based_exact_match_is_inconclusive(self, curve, profit):
+        trades = pd.DataFrame({"Symbol": ["AAA"], "Profit": [profit]})
+        assert report_cli._curve_is_in_dollars(_dated(*curve), trades) == report_cli.CURVE_INCONCLUSIVE
+
+    def test_floor_does_not_reject_a_real_account(self):
+        trades = pd.DataFrame({"Symbol": ["AAA"], "Profit": [1_000.0]})
+        assert report_cli._curve_is_in_dollars(
+            _dated(10_000.0, 11_000.0), trades) == report_cli.CURVE_DOLLARS
+
+
+def _write_wfa_inputs(run_dir, capital):
+    (run_dir / "wfa_inputs.json").write_text(json.dumps({
+        "wfa_split_ratio": 0.8, "wfa_split_date": "2020-01-04",
+        "actual_start": "2020-01-02", "actual_end": "2020-01-06",
+        "initial_capital": capital}))
+
+
+class TestWfaInputsCapitalIsTheHeadlineCapital:
+    """Codex C2 (#506): a curve admitted on wfa_inputs.json's capital sat
+    beside a $50,000 default headline. The run's recorded capital is now a
+    capital source: --equity > snapshot > wfa_inputs.json > curve > default."""
+
+    def test_single_file_uses_wfa_inputs_capital(self, tmp_path, monkeypatch, capsys):
+        run_dir = tmp_path / "run"
+        csv_path = _write_break_even(run_dir / "analyzer_csvs" / "Port",
+                                     (100_000.0, 110_000.0, 100_000.0))
+        _write_wfa_inputs(run_dir, 100_000.0)
+        (cfg,) = _run_cfgs(monkeypatch, [str(csv_path)])
+        assert cfg["INITIAL_EQUITY"] == 100_000.0
+        assert "PORTFOLIO_TIMELINE" in cfg
+        assert "Initial capital loaded from wfa_inputs.json" in capsys.readouterr().out
+
+    def test_batch_uses_wfa_inputs_capital(self, tmp_path, monkeypatch):
+        run_dir = tmp_path / "run"
+        _write_break_even(run_dir / "analyzer_csvs" / "Port", (100_000.0, 110_000.0, 100_000.0))
+        _write_wfa_inputs(run_dir, 100_000.0)
+        (cfg,) = _run_cfgs(monkeypatch, ["--all", str(run_dir)])
+        assert cfg["INITIAL_EQUITY"] == 100_000.0
+        assert "PORTFOLIO_TIMELINE" in cfg
+
+    def test_snapshot_still_wins_over_wfa_inputs(self, tmp_path, monkeypatch):
+        run_dir = tmp_path / "run"
+        csv_path = _write_break_even(run_dir / "analyzer_csvs" / "Port",
+                                     (100_000.0, 110_000.0, 100_000.0))
+        _write_wfa_inputs(run_dir, 80_000.0)
+        (run_dir / "config_snapshot.json").write_text(json.dumps({"initial_capital": 100_000.0}))
+        (cfg,) = _run_cfgs(monkeypatch, [str(csv_path)])
+        assert cfg["INITIAL_EQUITY"] == 100_000.0
+
+    def test_equity_flag_still_wins(self, tmp_path, monkeypatch):
+        run_dir = tmp_path / "run"
+        csv_path = _write_break_even(run_dir / "analyzer_csvs" / "Port",
+                                     (100_000.0, 110_000.0, 100_000.0))
+        _write_wfa_inputs(run_dir, 80_000.0)
+        (cfg,) = _run_cfgs(monkeypatch, [str(csv_path), "--equity", "100000"])
+        assert cfg["INITIAL_EQUITY"] == 100_000.0
