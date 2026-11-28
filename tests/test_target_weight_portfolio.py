@@ -1365,6 +1365,22 @@ class TestReviewVerdictNamesTheUsedBenchmark:
         assert "BIL (substituted for SGOV)" in v["benchmarks"]["BIL"]["verdict"]
         assert v["beats_spy"] is not None and "(substituted" not in v["verdict"]
 
+    def test_benchmark_and_cash_sleeve_on_one_ticker_keep_both_comparisons(self, tmp_path):
+        # Codex C4: SPY mapped to SGOV used to overwrite the cash-sleeve entry.
+        v = self._verdict(tmp_path, portfolio_symbol_map={"SPY": "SGOV"},
+                          portfolio_allow_benchmark_substitution=True)
+        assert set(v["benchmarks"]) == {"SGOV (benchmark)", "SGOV (cash sleeve)"}
+        b, c = v["benchmarks"]["SGOV (benchmark)"], v["benchmarks"]["SGOV (cash sleeve)"]
+        assert b["substituted_for"] == "SPY" and "substituted_for" not in c
+        assert "SGOV (substituted for SPY)" in v["verdict"]
+        assert v["beats_sgov"] == b["beats"]
+
+    def test_cash_sleeve_as_benchmark_keeps_both_comparisons(self, tmp_path):
+        v = self._verdict(tmp_path, portfolio_benchmark_ticker="SGOV")
+        assert set(v["benchmarks"]) == {"SGOV (benchmark)", "SGOV (cash sleeve)"}
+        assert v["verdict"] == v["benchmarks"]["SGOV (benchmark)"]["verdict"]
+        assert "beats_sgov" in v
+
     def test_unsubstituted_verdict_is_unchanged(self, portfolio_run):
         run_dir, _ = portfolio_run
         v = json.loads((run_dir / "llm_verdict.json").read_text())["strategies"][0]

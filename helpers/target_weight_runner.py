@@ -670,17 +670,26 @@ def _write_verdict(run_dir, run_id, summary, nav, daily):
     # instrument whose data was used (PR #489 review F6): "BEATS SPY" computed
     # on QQQ data would be a false statement.
     subs = summary.get("substitutions") or {}
-    benchmarks = {}
-    primary_key = None
+    bench = summary.get("benchmark")
+    rows = []
     for col in daily.columns[1:]:
         if "settlement" in col:
             continue
+        logical = col.replace(" (cash sleeve)", "")
+        used = subs.get(logical)
+        rows.append((col, logical, used, used if used is not None else logical))
+    # The benchmark and the cash sleeve can resolve to the same instrument
+    # (e.g. SPY mapped to SGOV, or SGOV as the benchmark). Both comparisons are
+    # kept, under role-qualified keys (Codex C4).
+    taken = [key for *_, key in rows]
+    benchmarks = {}
+    primary, primary_instrument = None, None
+    for col, logical, used, key in rows:
+        if taken.count(key) > 1:
+            key = f"{key} ({'cash sleeve' if col.endswith('(cash sleeve)') else 'benchmark'})"
         bh = full[col]["total_return"]
         margin_pp = round((strat["total_return"] - bh) * 100, 4)
         beats = margin_pp > 0
-        logical = col.replace(" (cash sleeve)", "")
-        used = subs.get(logical)
-        key = used if used is not None else logical
         name = f"{used} (substituted for {logical})" if used is not None else logical
         direction = f"+{margin_pp:.2f}pp" if beats else f"{margin_pp:.2f}pp"
         detail = {"bh_return_pct": round(bh * 100, 4), "beats": bool(beats),
@@ -692,11 +701,9 @@ def _write_verdict(run_dir, run_id, summary, nav, daily):
         if used is not None:
             detail.update({"instrument": used, "substituted_for": logical})
         benchmarks[key] = detail
-        if logical == summary.get("benchmark"):
-            primary_key = key
-    primary = primary_key
+        if bench and col == bench:
+            primary, primary_instrument = key, (used if used is not None else logical)
     primary_detail = benchmarks.get(primary, {})
-    bench = summary.get("benchmark")
     bench_sub = {bench: subs[bench]} if bench and bench in subs else {}
     try:
         from helpers.llm_verdict import compute_smoothness
@@ -710,7 +717,7 @@ def _write_verdict(run_dir, run_id, summary, nav, daily):
         "max_drawdown_pct": round(strat["max_drawdown"] * 100, 4),
         "sharpe_vs_cash_sleeve": strat.get("sharpe_cash_reference"),
         "benchmarks": benchmarks,
-        f"beats_{(primary or 'benchmark').lower()}": primary_detail.get("beats"),
+        f"beats_{(primary_instrument or 'benchmark').lower()}": primary_detail.get("beats"),
         "verdict": primary_detail.get("verdict", "No benchmark configured"),
         "benchmark_substitution": bench_sub,
         "mc_verdict": "Not run (target-weight portfolio mode)",
