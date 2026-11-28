@@ -633,7 +633,8 @@ def _run_analysis(trades_df_raw: pd.DataFrame, output_dir: str, report_name: str
             # from total_profit (Total Return, CAGR, Return/DD, Recovery Factor,
             # Calmar, Serenity) follows it.
             _headline = calculations.resolve_headline_pnl(
-                _core_raw.get('total_profit'), initial_equity, _headline_curve)
+                _core_raw.get('total_profit'), initial_equity, _headline_curve,
+                warn=False)  # the text report above already warned
             _core_for_pdf['total_profit'] = _headline['net_profit']
             _core_for_pdf['trade_total_profit'] = _headline['trade_profit']
             _core_for_pdf['non_trade_pnl'] = _headline['non_trade_pnl']

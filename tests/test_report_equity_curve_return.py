@@ -404,3 +404,115 @@ class TestClassicLayout:
         assert seen["cover"]["total_return"] == pytest.approx(net / INIT, abs=1e-9)
         assert seen["cover"]["cagr"] == pytest.approx((1 + net / INIT) ** (1 / years) - 1, abs=1e-9)
         assert "not in trades" not in seen["exec_text"]
+
+
+# ---------------------------------------------------------------------------
+# #520 review S1: a curve on another scale than the capital is not the headline
+# ---------------------------------------------------------------------------
+
+class TestCurveScaleMismatchKeepsTradeLogHeadline:
+    """The headline is curve[-1] - initial_equity only when the curve starts at
+    the report's capital. A normalised curve (starts at 1.0, the path #506 hands
+    on when it cannot verify dollars) or a dollar curve on a different capital
+    must not become a -100% / +93% headline; the trade log keeps it."""
+
+    CAP = 50_000.0
+
+    def _normalised(self, trades):
+        c = _timeline(trades)
+        return c / c.iloc[0]
+
+    def test_normalised_curve_falls_back(self, capsys):
+        trades = _trades()
+        h = calculations.resolve_headline_pnl(trades["Profit"].sum(), self.CAP, self._normalised(trades))
+        assert h["source"] == "trade_log"
+        assert h["net_profit"] == pytest.approx(trades["Profit"].sum())
+        assert h["non_trade_pnl"] is None
+        out = capsys.readouterr().out
+        assert "WARNING" in out and "1.00" in out and "50,000.00" in out
+
+    def test_dollar_curve_on_other_capital_falls_back(self, capsys):
+        trades = _trades()
+        h = calculations.resolve_headline_pnl(trades["Profit"].sum(), self.CAP, _timeline(trades))
+        assert h["source"] == "trade_log"
+        assert h["net_profit"] == pytest.approx(trades["Profit"].sum())
+        out = capsys.readouterr().out
+        assert "100,000.00" in out and "50,000.00" in out
+
+    def test_curve_within_band_is_still_used(self):
+        trades = _trades()
+        curve = _timeline(trades, non_trade_total=1_000.0)
+        h = calculations.resolve_headline_pnl(trades["Profit"].sum(), 90_000.0, curve)
+        assert h["source"] == "equity_curve"
+
+    def test_warn_false_is_silent(self, capsys):
+        trades = _trades()
+        calculations.resolve_headline_pnl(0.0, self.CAP, _timeline(trades), warn=False)
+        assert "WARNING" not in capsys.readouterr().out
+
+    @pytest.mark.parametrize("kind", ["normalised", "dollar"])
+    def test_text_report_keeps_trade_log_headline(self, kind):
+        trades = _trades()
+        curve = self._normalised(trades) if kind == "normalised" else _timeline(trades)
+        cleaned, _ = data_handler.clean_trades_data(trades.copy(), self.CAP)
+        _, text = report_generator.generate_overall_metrics_summary(
+            cleaned, curve.pct_change().dropna(), pd.Series(dtype=float), None, curve,
+            "SPY", self.CAP, RF, TD, portfolio_timeline=curve)
+        net = trades["Profit"].sum()
+        assert _money(_line(text, "Total Net Profit:")) == pytest.approx(net, abs=0.01)
+        assert _pct(_line(text, "Strategy Total Return:")) == pytest.approx(net / self.CAP, abs=1e-4)
+        assert _line(text, "Equity Change Not in Trade Log:") is None
+        assert "not used for Net Profit" in text
+
+    @pytest.mark.parametrize("layout", ["v3", "classic"])
+    def test_end_to_end_falls_back(self, tmp_path, monkeypatch, layout):
+        from trade_analyzer import metrics_v3
+        trades = _trades()
+        curve = self._normalised(trades)
+        seen = {}
+        orig = metrics_v3.compute_v3_metrics
+
+        def _spy(*a, **k):
+            M = orig(*a, **k)
+            seen["M"] = dict(M)
+            return M
+        monkeypatch.setattr(metrics_v3, "compute_v3_metrics", _spy)
+        from trade_analyzer import _pdf_pages, _pdf_v3
+        if hasattr(_pdf_v3, "compute_v3_metrics"):
+            monkeypatch.setattr(_pdf_v3, "compute_v3_metrics", _spy)
+        orig_cover = _pdf_pages.build_cover_page
+
+        def _cover(meta):
+            seen["cover"] = dict(meta)
+            return orig_cover(meta)
+        monkeypatch.setattr(_pdf_pages, "build_cover_page", _cover)
+
+        monkeypatch.setattr(data_handler, "download_benchmark_data", lambda *a, **k: None)
+        monkeypatch.setattr(report_generator, "generate_markdown_report", lambda *a, **k: None)
+        cfg = {"INITIAL_EQUITY": self.CAP, "RISK_FREE_RATE": RF, "TRADING_DAYS_PER_YEAR": TD,
+               "MC_SIMULATIONS": 20, "LAYOUT": layout, "WFA_SPLIT_RATIO": None,
+               "PORTFOLIO_TIMELINE": curve}
+        analyzer.generate_trade_report(trades.copy(), str(tmp_path / "reports"), "Strat", cfg)
+        net = trades["Profit"].sum()
+        if layout == "v3":
+            assert seen["M"]["total_profit"] == pytest.approx(net, abs=1e-6)
+            assert not seen["M"]["non_trade_material"]
+        else:
+            assert seen["cover"]["total_return"] == pytest.approx(net / self.CAP, abs=1e-9)
+            assert seen["cover"]["start_date"] == trades["Date"].min().strftime("%Y-%m-%d")
+
+
+# ---------------------------------------------------------------------------
+# #520 review N1: rows dropped by data cleaning are named as a cause
+# ---------------------------------------------------------------------------
+
+class TestDataCleaningDropIsNamed:
+    def test_note_names_data_cleaning(self):
+        trades = _trades()
+        curve = _timeline(trades)
+        dropped = trades.copy()
+        dropped.loc[3, "Ex. date"] = pd.NaT
+        text = _summary(dropped, curve)
+        assert _money(_line(text, "Total Net Profit:")) == pytest.approx(curve.iloc[-1] - INIT, abs=0.01)
+        assert _line(text, "Equity Change Not in Trade Log:") is not None
+        assert "rows removed in Data Cleaning" in text

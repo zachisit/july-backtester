@@ -196,7 +196,11 @@ def generate_overall_metrics_summary(
             add_line("Net Profit from Trade Log:", core_metrics.get('total_profit'), is_curr=True)
             add_line("Equity Change Not in Trade Log:", headline['non_trade_pnl'], is_curr=True)
             summary_lines.append("  (equity curve minus trade Profit, e.g. cash interest, fees or borrow booked to cash,")
-            summary_lines.append("   open-position MTM, end-of-run marking)")
+            summary_lines.append("   open-position MTM, end-of-run marking, rows removed in Data Cleaning)")
+        elif headline.get('curve_start') is not None:
+            summary_lines.append(
+                f"  (equity curve not used for Net Profit: it starts at {headline['curve_start']:,.2f},"
+                f" not the capital {float(initial_equity):,.2f})")
         # ... (Add all other standard lines as before) ...
         add_line("Total Trades:", total_trades, fmt_spec="{:,.0f}")
         if 'Shares' in trades_df.columns and pd.api.types.is_numeric_dtype(trades_df['Shares']):

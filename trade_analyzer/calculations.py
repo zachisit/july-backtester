@@ -209,9 +209,16 @@ def calculate_cagr(initial_equity: float, final_equity: float, duration_years: f
 NON_TRADE_PNL_MIN_ABS = 0.50
 NON_TRADE_PNL_MIN_FRAC = 1e-6
 
+#: A curve whose first point is further than this from the report's capital is
+#: on another scale (a normalised curve, or a dollar curve from a different
+#: capital) and is not used for the headline -- the trade log keeps it (#520
+#: review). Same level tolerance as report.py's _CURVE_LEVEL_REL_TOL (#506).
+HEADLINE_CURVE_LEVEL_REL_TOL = 0.25
 
-def _equity_curve_end(equity_curve) -> Optional[float]:
-    """Last finite value of a run's equity curve, or None when it is unusable."""
+
+def _equity_curve_ends(equity_curve) -> Optional[Tuple[float, float]]:
+    """(first, last) finite values of a run's equity curve in date order, or
+    None when it is unusable."""
     if not isinstance(equity_curve, pd.Series) or equity_curve.empty:
         return None
     if isinstance(equity_curve.index, pd.DatetimeIndex) and not equity_curve.index.is_monotonic_increasing:
@@ -220,10 +227,11 @@ def _equity_curve_end(equity_curve) -> Optional[float]:
     values = values[np.isfinite(values)]
     if values.empty:
         return None
-    return float(values.iloc[-1])
+    return float(values.iloc[0]), float(values.iloc[-1])
 
 
-def resolve_headline_pnl(trade_total_profit, initial_equity, equity_curve=None) -> Dict[str, Any]:
+def resolve_headline_pnl(trade_total_profit, initial_equity, equity_curve=None,
+                         warn: bool = True) -> Dict[str, Any]:
     """Headline Net P&L / final equity for the report (#519).
 
     With a usable equity curve (the run's ``PORTFOLIO_TIMELINE``) the headline
@@ -236,8 +244,14 @@ def resolve_headline_pnl(trade_total_profit, initial_equity, equity_curve=None) 
     Without a curve the headline is ``initial_equity + sum(Profit)`` exactly as
     before and ``non_trade_pnl`` is None (it is never invented).
 
+    A curve whose first point is more than ``HEADLINE_CURVE_LEVEL_REL_TOL`` away
+    from ``initial_equity`` is on another scale (normalised, or from another
+    capital): the trade-log headline is kept, ``curve_start`` records the
+    curve's first value, and (with ``warn``) a WARNING names both numbers.
+
     Returns ``{'net_profit', 'final_equity', 'trade_profit', 'non_trade_pnl',
-    'source'}`` with ``source`` in ``{'equity_curve', 'trade_log'}``.
+    'source', 'curve_start'}`` with ``source`` in ``{'equity_curve',
+    'trade_log'}``; ``curve_start`` is set only when a curve was rejected.
     """
     trade_profit = trade_total_profit
     out = {
@@ -246,9 +260,18 @@ def resolve_headline_pnl(trade_total_profit, initial_equity, equity_curve=None) 
         'trade_profit': trade_profit,
         'non_trade_pnl': None,
         'source': 'trade_log',
+        'curve_start': None,
     }
-    end = _equity_curve_end(equity_curve)
-    if end is None or pd.isna(initial_equity) or initial_equity <= 1e-9:
+    ends = _equity_curve_ends(equity_curve)
+    if ends is None or pd.isna(initial_equity) or initial_equity <= 1e-9:
+        return out
+    first, end = ends
+    if abs(first / float(initial_equity) - 1.0) > HEADLINE_CURVE_LEVEL_REL_TOL:
+        out['curve_start'] = first
+        if warn:
+            print(f"WARNING: equity curve starts at {first:,.2f}, not the report's capital "
+                  f"{float(initial_equity):,.2f}; Net P&L / Return / CAGR use the trade log "
+                  f"(sum of Profit), not the curve.")
         return out
     net = end - float(initial_equity)
     out.update(
