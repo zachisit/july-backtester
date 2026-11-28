@@ -756,3 +756,20 @@ class TestIndexPrefixNeverLoadsBareEquity:
         _make_ohlcv_df(10).assign(Close=17.0).to_parquet(tmp_path / "I_VIX.parquet")
         df = get_price_data("I:VIX", "2023-01-01", "2023-12-31", cfg)
         assert df is not None and (df["Close"] == 17.0).all()
+
+
+def test_parquet_reads_are_never_served_from_the_data_cache():
+    """#522 Codex C2: the I:VIX guard runs inside parquet_service.get_price_data,
+    so it only holds if no cache answers first. main.py's factory returns the
+    parquet reader itself, and the caching wrapper (services/services.py) has
+    no parquet branch. A cache added later must key on parquet_data_dir and
+    parquet_bare_index_files, or skip parquet."""
+    import unittest.mock as mock
+    import services as svc_mod
+    import services.services as cached_svc
+    import services.parquet_service as pq
+    with mock.patch.object(svc_mod, "CONFIG", {"data_provider": "parquet"}):
+        assert svc_mod.get_data_service() is pq.get_price_data
+    with mock.patch.object(cached_svc, "CONFIG", {"data_provider": "parquet"}):
+        with pytest.raises(ValueError):
+            cached_svc.get_data_service()
