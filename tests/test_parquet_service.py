@@ -690,8 +690,9 @@ class TestIndexPrefixNeverLoadsBareEquity:
     """#521: under parquet, ``I:VIX`` with no ``I_VIX.parquet`` fell back to the
     bare ``VIX.parquet`` -- in the Norgate corpus that is VIX the stock, while
     the index is ``$VIX.parquet``. An index-prefixed request now tries the
-    ``$`` index spelling, and only uses the bare file in a folder that has no
-    ``$``-prefixed index files (the CSV convention, where bare IS the index).
+    ``$`` index spelling, and reads a bare file as the index only with the
+    explicit ``parquet_bare_index_files`` opt-in (Codex C1: no folder layout
+    proves the bare files are indices).
     """
 
     @staticmethod
@@ -720,11 +721,30 @@ class TestIndexPrefixNeverLoadsBareEquity:
             assert get_price_data("I:VIX", "2023-01-01", "2023-12-31", cfg) is None
         assert "$VIX" in caplog.text and "VIX.parquet" in caplog.text
 
-    def test_csv_convention_folder_still_uses_bare_index(self, tmp_path):
-        # No $-prefixed files at all: bare VIX.parquet is the user's index file.
+    def test_partial_corpus_without_dollar_files_refuses_bare_stock(self, tmp_path, caplog):
+        # Codex C1: a subset of the Norgate corpus (no $ files) still holds the
+        # VIX stock as VIX.parquet; nothing proves it is the index.
+        _make_ohlcv_df(10).assign(Close=150.0).to_parquet(tmp_path / "VIX.parquet")
+        _make_ohlcv_df(10).assign(Close=400.0).to_parquet(tmp_path / "SPY.parquet")
+        with caplog.at_level(logging.WARNING):
+            assert get_price_data("I:VIX", "2023-01-01", "2023-12-31", _config_for(tmp_path)) is None
+        assert "parquet_bare_index_files" in caplog.text
+
+    def test_opt_in_reads_bare_file_as_index(self, tmp_path):
+        # The CSV convention, declared: bare VIX.parquet is the user's index file.
         _make_ohlcv_df(10).assign(Close=16.0).to_parquet(tmp_path / "VIX.parquet")
-        df = get_price_data("I:VIX", "2023-01-01", "2023-12-31", _config_for(tmp_path))
+        cfg = {**_config_for(tmp_path), "parquet_bare_index_files": True}
+        df = get_price_data("I:VIX", "2023-01-01", "2023-12-31", cfg)
         assert df is not None and (df["Close"] == 16.0).all()
+
+    def test_opt_in_still_prefers_dollar_index(self, tmp_path):
+        cfg = {**self._norgate_folder(tmp_path), "parquet_bare_index_files": True}
+        df = get_price_data("I:VIX", "2023-01-01", "2023-12-31", cfg)
+        assert df is not None and (df["Close"] == 16.0).all()
+
+    def test_opt_in_key_is_known_to_the_validator(self):
+        from helpers.config_validator import KNOWN_KEYS
+        assert "parquet_bare_index_files" in KNOWN_KEYS
 
     def test_bare_request_is_unchanged(self, tmp_path):
         cfg = self._norgate_folder(tmp_path)

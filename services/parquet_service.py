@@ -263,42 +263,36 @@ def _index_canonical(symbol: str) -> str | None:
     return name or None
 
 
-def _has_dollar_index_files(parquet_dir: str) -> bool:
-    """True for a Norgate-convention folder, where indices are ``$NAME.parquet``
-    and a bare ``NAME.parquet`` is some other security (#521)."""
-    try:
-        return any(f.startswith("$") and f.lower().endswith(".parquet")
-                   for f in os.listdir(parquet_dir))
-    except OSError:
-        return False
-
-
-def _find_index_parquet(requested: str, canonical: str, parquet_dir: str) -> tuple[str | None, str]:
+def _find_index_parquet(requested: str, canonical: str, parquet_dir: str,
+                        bare_index_files: bool) -> tuple[str | None, str]:
     """Resolve an index-prefixed request whose literal spelling has no file (#521).
 
     1. ``$<CANONICAL>`` -- the Norgate index spelling.
-    2. bare ``<CANONICAL>`` -- only when the folder has no ``$``-prefixed
-       files at all (the CSV convention, where the bare file IS the index).
-       In a Norgate-convention folder the bare file is an unrelated security
-       (``VIX.parquet`` is VIX the stock, ``TNX.parquet`` another equity), so
-       it is never used; the caller gets None and a warning instead.
+    2. bare ``<CANONICAL>`` -- ONLY with ``parquet_bare_index_files: True``,
+       the user's statement that this folder stores indices under bare names
+       (the CSV convention). It is never inferred: in the Norgate corpus, or
+       any subset of it, a bare file is an unrelated security (``VIX.parquet``
+       is VIX the stock, ``TNX.parquet`` another equity), and nothing in a
+       folder proves which convention it follows.
+    Otherwise the caller gets None and a warning naming the spellings tried.
     """
     dollar = f"${canonical}"
     found = _find_parquet(dollar, parquet_dir)
     if found is not None:
         logger.debug(f"'{requested}' resolved to the index file '{dollar}'")
         return found, dollar
-    if not _has_dollar_index_files(parquet_dir):
+    if bare_index_files:
         found = _find_parquet(canonical, parquet_dir)
         if found is not None:
-            logger.info(f"'{requested}' resolved to '{canonical}.parquet' (no $-prefixed index "
-                        f"files in {parquet_dir}, so bare files are read as indices)")
-        return found, canonical
-    logger.warning(
-        f"Index '{requested}' not found: tried '{requested}' and '{dollar}'. "
-        f"'{canonical}.parquet' is NOT used: in this $-prefixed (Norgate) corpus a bare "
-        f"file is a different security (e.g. VIX.parquet is VIX the stock, not the CBOE "
-        f"index). Add '{dollar}.parquet' or request another symbol (#521).")
+            logger.info(f"'{requested}' resolved to '{canonical}.parquet' "
+                        f"(parquet_bare_index_files=True)")
+            return found, canonical
+    tried = f"'{requested}', '{dollar}'" + (f", '{canonical}'" if bare_index_files else "")
+    hint = ("" if bare_index_files else
+            f" '{canonical}.parquet' is NOT read as the index: in the Norgate corpus a bare "
+            f"file is a different security (VIX.parquet is VIX the stock). If this folder "
+            f"stores indices under bare names, set parquet_bare_index_files=True.")
+    logger.warning(f"Index '{requested}' not found in {parquet_dir}: tried {tried}.{hint} (#521)")
     return None, dollar
 
 
@@ -329,7 +323,9 @@ def get_price_data(symbol: str, start_date: str, end_date: str, config: dict):
     if filepath is None:
         canonical = _index_canonical(requested_symbol)
         if canonical is not None:
-            filepath, symbol = _find_index_parquet(requested_symbol, canonical, parquet_dir)
+            filepath, symbol = _find_index_parquet(
+                requested_symbol, canonical, parquet_dir,
+                bool(config.get("parquet_bare_index_files", False)))
             if filepath is None:
                 return None
         elif symbol != requested_symbol:
