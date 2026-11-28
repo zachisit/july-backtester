@@ -179,3 +179,61 @@ def test_exit_and_entry_bar_recorded_post_trade_at_close():
     # d3 close: cash = 75,000 + 30,000 - 26,250 = 78,750; BBB 525 * 80 = 42,000.
     assert tl.loc[_IDX[2]] == 100_000.0
     assert tl.loc[_IDX[3]] == 78_750.0 + 525 * 80.0
+
+
+# --- (c) non-finite prices are never a mark (#494 review W3) ---------------
+
+def _inf_book(open_d3=np.nan, close_d2=120.0, idx_drop=None):
+    aaa = _frame([100, 100, 100, 100, 100, 100], [100, 100, close_d2, 200, 100, 100])
+    aaa.loc[_IDX[3], "Open"] = open_d3
+    bbb = _frame([50] * 6, [50] * 6)
+    return _run({"AAA": aaa, "BBB": bbb},
+                {"AAA": [1, 0, 0, 0, 0, 0], "BBB": [0, 0, 1, 0, 0, 0]}, alloc=0.25)
+
+
+def test_open_entry_treats_infinite_open_as_missing():
+    # Open=inf marked AAA at inf -> a 1,500-share order. It must fall back to
+    # the d2 Close like a NaN Open: 75,000 + 250 * 120 = 105,000 -> 525 sh.
+    for bad_open in (np.inf, -np.inf):
+        assert _trade(_inf_book(open_d3=bad_open), "BBB")["Shares"] == 525.0, bad_open
+
+
+def test_open_entry_falls_back_past_an_infinite_prior_close():
+    # No d3 bar; the d2 Close is inf: the latest FINITE prior Close is d1's 110
+    # -> 75,000 + 250 * 110 = 102,500 -> 512.5 sh.
+    idx_aaa = _IDX.delete(3)
+    aaa = _frame([100, 100, 100, 100, 100], [100, 110, np.inf, 300, 300], idx=idx_aaa)
+    bbb = _frame([50] * 6, [50] * 6)
+    res = _run({"AAA": aaa, "BBB": bbb},
+               {"AAA": [1, 0, 0, 0, 0], "BBB": [0, 0, 1, 0, 0, 0]}, alloc=0.25)
+    assert _trade(res, "BBB")["Shares"] == 512.5
+
+
+def _futures_book(open_d3):
+    # AAA is a future (point_value 1, initial margin) held from d1; BBB an
+    # equity sized at the d3 open from equity that includes AAA's mark.
+    aaa = _frame([100, 100, 100, 100, 100, 100], [100, 100, 120, 200, 100, 100])
+    aaa.loc[_IDX[3], "Open"] = open_d3
+    bbb = _frame([50] * 6, [50] * 6)
+    signals = {s: pd.Series(v, index=_IDX, dtype=int) for s, v in
+               {"AAA": [1, 0, 0, 0, 0, 0], "BBB": [0, 0, 1, 0, 0, 0]}.items()}
+    cfg = {**_CFG, "instruments": {"overrides": {"AAA": {
+        "asset_class": "future", "point_value": 1.0, "tick_size": 0.01,
+        "initial_margin": 1_000.0}}}}
+    with patch.dict("helpers.portfolio_simulations.CONFIG", cfg, clear=False):
+        res = run_portfolio_simulation(
+            portfolio_data={"AAA": aaa, "BBB": bbb}, signals=signals,
+            initial_capital=100_000.0, allocation_pct=0.25, spy_df=None, vix_df=None,
+            tnx_df=None, stop_config={"type": "none"})
+    bbb_trades = [t for t in res["trade_log"] if t["Symbol"] == "BBB"]
+    return bbb_trades[0]["Shares"] if bbb_trades else None
+
+
+def test_futures_keep_finite_zero_and_negative_opens_but_not_inf():
+    missing = _futures_book(np.nan)          # falls back to the d2 Close (120)
+    assert missing is not None
+    assert _futures_book(np.inf) == missing   # inf is not a price either
+    # A back-adjusted series can print 0 or below: those marks are USED (the
+    # large futures book then has no equity left for BBB), not skipped as gaps.
+    for finite in (0.0, -5.0):
+        assert _futures_book(finite) != missing, finite

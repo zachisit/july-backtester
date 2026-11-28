@@ -826,19 +826,21 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
         BEFORE `at_date`, else None. Never reads `at_date`'s Close, which is not
         known when an opening order is placed.
 
-        Valid means non-NaN, and also > 0 when ``positive_only`` is set (cash
-        equities). A zero Open on an equity bar is a data gap, not a price: the
+        Valid means finite (not NaN or +/-inf: an ``inf`` Open marked the book
+        at infinity and sized a 1,500-share order instead of 525, #494 review),
+        and also > 0 when ``positive_only`` is set (cash equities). A zero Open on an equity bar is a data gap, not a price: the
         parquet corpus keeps such bars with a valid Close (e.g. ``UFMC-200512``),
         and marking the book at 0 under-sized every entry made that day (#494
         review). Futures pass ``positive_only=False``: a back-adjusted
         continuous series can legitimately trade at or below zero."""
         def _ok(v):
-            return pd.notna(v) and (not positive_only or v > 0)
+            return pd.notna(v) and np.isfinite(v) and (not positive_only or v > 0)
         if at_date in df.index:
             o = df.at[at_date, 'Open']
             if _ok(o):
                 return o
-        prior = df.loc[df.index < at_date, 'Close'].dropna()
+        prior = df.loc[df.index < at_date, 'Close']
+        prior = prior[np.isfinite(pd.to_numeric(prior, errors='coerce'))]
         if positive_only:
             prior = prior[prior > 0]
         return prior.iloc[-1] if len(prior) else None
