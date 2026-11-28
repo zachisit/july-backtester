@@ -78,7 +78,9 @@ risk-weight drift instead of signed exposure.
   and `gfv_aware` (8.84%) is mostly model conservatism. It is **not** a cost
   a real cash account pays. `immediate` gives 8.63%. The gfv_aware
   restrictions are written per lot to `gfv_restricted_lots.csv`, and each
-  BUY fill records `UnsettledFunding` / `RestrictedUntil`.
+  BUY fill records `UnsettledFunding` / `RestrictedUntil`. The lots come from
+  the `gfv_aware` simulation whatever the headline mode, so their BUY fills
+  are in `fills_gfv_aware.csv`; `fills.csv` holds the headline mode's fills.
 
   Only the receivable-funded part of a fill is restricted. There is one lot
   per receivable, freed on that receivable's settlement date; the part paid
@@ -90,9 +92,12 @@ risk-weight drift instead of signed exposure.
   the aggregate (total risk weight, or signed exposure) with its target by
   more than the band; it is the flag the PR #179 parity checks.
   `product_unfilled_at_open` flags a rebalance session on which any single
-  product's executed weight misses its own target by more than the band. It
-  catches a blocked switch, e.g. 100% A to 100% B under `gfv_aware`, that
-  still holds 100% A and so reads as filled in aggregate. The counts are
+  product, including the cash sleeve, misses its own target weight by more
+  than the band. It catches a blocked switch, e.g. 100% A to 100% B under
+  `gfv_aware`, that still holds 100% A and so reads as filled in aggregate.
+  It also catches an exit to cash whose sale proceeds are still unsettled:
+  the money waits as a receivable, not in the cash sleeve, so the sleeve
+  opens below its target. The counts are
   `unfilled_target_days` and `unfilled_product_days`.
 * **Stale intentions never execute.** Each open re-reads the latest prior-close target.
 * **Costs** are in bps of traded notional on every sale and purchase,
@@ -185,6 +190,7 @@ output/runs/<run_id>/
   analyzer_csvs/<Portfolio>/<Strategy>.portfolio.json   marker -> report.py portfolio tearsheet
   portfolio_runs/<Portfolio>/<Strategy>/
      ledger.csv  comparison_ledger.csv  comparison_ledger_<mode>.csv  gfv_restricted_lots.csv
+     fills_gfv_aware.csv (the gfv_aware run's fills, paired with gfv_restricted_lots.csv)
      fills.csv  signals.csv  daily_returns.csv  annual_returns.csv  settlement_calendar.csv  metrics.json
 ```
 

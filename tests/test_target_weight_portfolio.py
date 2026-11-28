@@ -1192,7 +1192,8 @@ class TestReviewBenchmarkSubstitution:
 
     def test_default_run_and_provider_spellings_are_untouched(self):
         from helpers.target_weight_runner import resolve_settings, resolve_strategy, substitutions
-        cfg = _config(portfolio_symbol_map={"vix": "$VIX", "SPY": "$SPY"})
+        # "SPY": "$SPY" is NOT a spelling: it is another series (review F5).
+        cfg = _config(portfolio_symbol_map={"vix": "$VIX", "vix3m": "$I:VIX3M"})
         _, entry = resolve_strategy(cfg)
         resolve_settings(entry, cfg)
         assert substitutions(entry, cfg) == {}
@@ -1266,3 +1267,164 @@ class TestReviewGfvDoc:
             text = fh.read()
         assert "Only the receivable-funded part of a fill is restricted" in text
         assert "0.23 pp/yr" in text
+
+
+# ---------------------------------------------------------------------------
+# PR #489 review round 4 (F5-F8)
+# ---------------------------------------------------------------------------
+
+def _write_parquet_corpus(directory, universe):
+    from helpers.filename_utils import sanitize_symbol_for_filename
+    for sym, df in universe.items():
+        out = df.copy()
+        out.index = out.index.tz_localize("UTC")
+        out.index.name = "Datetime"
+        out.to_parquet(os.path.join(directory, f"{sanitize_symbol_for_filename(sym)}.parquet"))
+
+
+class TestReviewDollarPrefixIsAnotherInstrument:
+    """F5: ``SPY`` and ``$SPY`` are different series; only index spellings are equivalent."""
+
+    def test_dollar_spy_benchmark_is_refused(self):
+        from helpers.target_weight_runner import PortfolioConfigError, resolve_settings, resolve_strategy
+        cfg = _config(portfolio_symbol_map={"SPY": "$SPY"})
+        _, entry = resolve_strategy(cfg)
+        with pytest.raises(PortfolioConfigError, match=r"benchmark 'SPY' would run on '\$SPY'"):
+            resolve_settings(entry, cfg)
+
+    def test_dollar_spy_is_reported_when_allowed(self):
+        from helpers.target_weight_runner import resolve_settings, resolve_strategy, substitutions
+        cfg = _config(portfolio_symbol_map={"SPY": "$SPY", "SGOV": "$SGOV"},
+                      portfolio_allow_benchmark_substitution=True)
+        _, entry = resolve_strategy(cfg)
+        resolve_settings(entry, cfg)
+        # The "spy" signal role is declared as SPY, so the map moves it too.
+        assert substitutions(entry, cfg) == {"SPY": "$SPY", "SGOV": "$SGOV", "spy (SPY)": "$SPY"}
+
+    @pytest.mark.parametrize("a,b,same", [
+        ("SPY", "spy", True), ("I:VIX", "$VIX", True), ("I:VIX", "^VIX", True),
+        ("I:VIX", "$I:VIX", True), ("^GSPC", "I:SPX", True), ("^GSPC", "$SPX", True),
+        ("I:VIX3M", "^VIX3M", True),
+        ("SPY", "$SPY", False), ("VIX", "$VIX", False), ("VIX", "I:VIX", False),
+        ("I:VIX", "I:VIX9D", False), ("SPY", "QQQ", False),
+    ])
+    def test_same_instrument_rule(self, a, b, same):
+        from helpers.target_weight_runner import _same_instrument
+        assert _same_instrument(a, b) is same
+        assert _same_instrument(b, a) is same
+
+    def test_parquet_corpus_with_spy_and_dollar_spy(self, tmp_path):
+        """Whiz's setup: separate SPY.parquet and $SPY.parquet through the real loader."""
+        from helpers.target_weight_runner import PortfolioConfigError, run_target_weight_backtest
+        from services.parquet_service import get_price_data
+        uni = synthetic_universe()
+        uni["$SPY"] = uni["SPY"].assign(Open=uni["SPY"]["Open"] * 0.5, Close=uni["SPY"]["Close"] * 0.5)
+        corpus = tmp_path / "corpus"
+        corpus.mkdir()
+        _write_parquet_corpus(str(corpus), uni)
+        base = dict(data_provider="parquet", parquet_data_dir=str(corpus))
+        with pytest.raises(PortfolioConfigError, match="portfolio_allow_benchmark_substitution"):
+            run_target_weight_backtest(_config(portfolio_symbol_map={"SPY": "$SPY"}, **base),
+                                       str(tmp_path / "a"), "a", get_price_data)
+        # Without a map the loader resolves SPY to SPY.parquet: no silent swap.
+        s = run_target_weight_backtest(_config(**base), str(tmp_path / "b"), "b", get_price_data)
+        assert s["substitutions"] == {}
+        spy = s["provenance"]["inputs"]["SPY"]
+        assert spy["ticker"] == "SPY"
+        from helpers.target_weight_runner import _frame_digest, _naive_daily
+        want = _naive_daily(get_price_data("SPY", "2019-01-01", "2021-07-30", base))
+        assert spy["open_close_sha256"] == _frame_digest(want.loc[spy["first"]:spy["last"]])
+
+
+class TestReviewVerdictNamesTheUsedBenchmark:
+    """F6: llm_verdict.json names the instrument actually used."""
+
+    def _verdict(self, tmp_path, **cfg):
+        from helpers.target_weight_runner import run_target_weight_backtest
+        uni = synthetic_universe()
+        uni["QQQ"] = uni["SPY"].assign(Close=uni["SPY"]["Close"] * np.linspace(1.0, 0.5, len(uni["SPY"])))
+        uni["BIL"] = uni["SGOV"]
+        run_target_weight_backtest(_config(**cfg), str(tmp_path), "v", _fetcher(uni))
+        return json.loads((tmp_path / "llm_verdict.json").read_text())["strategies"][0]
+
+    def test_substituted_benchmark_is_named_in_the_verdict(self, tmp_path):
+        v = self._verdict(tmp_path, portfolio_symbol_map={"SPY": "QQQ"},
+                          portfolio_allow_benchmark_substitution=True)
+        assert "beats_spy" not in v
+        assert "beats_qqq" in v
+        assert "SPY" not in v["benchmarks"]
+        assert v["benchmarks"]["QQQ"]["substituted_for"] == "SPY"
+        assert v["benchmarks"]["QQQ"]["instrument"] == "QQQ"
+        assert "QQQ (substituted for SPY)" in v["verdict"]
+        assert v["benchmark_substitution"] == {"SPY": "QQQ"}
+
+    def test_substituted_cash_sleeve_is_named_in_the_verdict(self, tmp_path):
+        v = self._verdict(tmp_path, portfolio_symbol_map={"SGOV": "BIL"})
+        assert set(v["benchmarks"]) == {"SPY", "BIL"}
+        assert v["benchmarks"]["BIL"]["substituted_for"] == "SGOV"
+        assert "BIL (substituted for SGOV)" in v["benchmarks"]["BIL"]["verdict"]
+        assert v["beats_spy"] is not None and "(substituted" not in v["verdict"]
+
+    def test_unsubstituted_verdict_is_unchanged(self, portfolio_run):
+        run_dir, _ = portfolio_run
+        v = json.loads((run_dir / "llm_verdict.json").read_text())["strategies"][0]
+        assert set(v["benchmarks"]) == {"SPY", "SGOV"}
+        assert "substituted_for" not in v["benchmarks"]["SPY"]
+        assert v["verdict"].split(" ")[1] == "SPY"
+        assert "beats_spy" in v
+
+
+class TestReviewRestrictedLotsHaveMatchingFills:
+    """F7: the restricted-lot file is paired with the fills of the same simulation."""
+
+    def test_every_restricted_lot_has_a_buy_in_the_paired_fills(self, portfolio_run):
+        run_dir, summary = portfolio_run
+        assert summary["settlement"] == twp.SETTLED_ONLY  # headline fills.csv is another simulation
+        art = run_dir / "portfolio_runs" / "VIXY-SVXY-SGOV" / "VIX_eVRP_Dual_SGOV_funded"
+        lots = pd.read_csv(art / "gfv_restricted_lots.csv")
+        fills = pd.read_csv(art / "fills_gfv_aware.csv")
+        assert len(lots), "the synthetic run must exercise unsettled-funded buys"
+        buys = set(map(tuple, fills.loc[fills["Side"] == "BUY", ["Date", "Symbol"]].to_numpy()))
+        pairs = set(map(tuple, lots[["Date", "Symbol"]].to_numpy()))
+        assert pairs <= buys, sorted(pairs - buys)[:5]
+
+    def test_gfv_headline_fills_match_the_paired_file(self, tmp_path):
+        from helpers.target_weight_runner import run_target_weight_backtest
+        run_target_weight_backtest(_config(portfolio_settlement=twp.GFV_AWARE), str(tmp_path), "g",
+                                   _fetcher(synthetic_universe()))
+        art = tmp_path / "portfolio_runs" / "VIXY-SVXY-SGOV" / "VIX_eVRP_Dual_SGOV_funded"
+        pd.testing.assert_frame_equal(pd.read_csv(art / "fills.csv"), pd.read_csv(art / "fills_gfv_aware.csv"))
+
+
+class TestReviewCashSleeveMiss:
+    """F8: the per-product miss includes the cash sleeve."""
+
+    def test_exit_to_cash_with_unsettled_proceeds_is_a_miss(self):
+        p = _flat(8)
+        # Hold VIXY, then exit to 100% SGOV: under settled_only the sale
+        # proceeds are unsettled, so SGOV opens at 0% of its 100% target.
+        t = _weights(p.index, [(1.0, 0.0)] * 4 + [(0.0, 0.0)])
+        led = _sim(p, p, t, exposure=None, cost_bps={}, settlement=twp.SETTLED_ONLY).ledger
+        exit_day = led.index[5]
+        assert led.loc[exit_day, "rebalanced"]
+        assert led.loc[exit_day, "SGOV_target_weight"] == pytest.approx(1.0)
+        assert led.loc[exit_day, "SGOV_weight"] == pytest.approx(0.0)
+        assert led.loc[exit_day, "product_unfilled_at_open"]
+
+    @pytest.mark.parametrize("band", [0.0, 0.02])
+    @pytest.mark.parametrize("costs", [{}, COSTS])
+    def test_completed_switches_with_costs_are_not_flagged(self, band, costs):
+        p = _flat(10)
+        t = _weights(p.index, [(1.0, 0.0), (0.0, 1.0), (0.3, 0.0), (0.0, 0.0)])
+        led = _sim(p, p, t, exposure=None, cost_bps=costs, band=band, settlement=twp.IMMEDIATE).ledger
+        assert not led["product_unfilled_at_open"].any()
+
+    def test_documented_as_covering_every_product(self):
+        from trade_analyzer import portfolio_report as pr
+        with open(os.path.join(PROJECT_ROOT, "docs", "TARGET_WEIGHT_PORTFOLIOS.md"), encoding="utf-8") as fh:
+            assert "including the cash sleeve" in fh.read()
+        text = " ".join(pr.activity_lines({"activity": {"rebalance_sessions": 1, "fills": 1, "rebalance_fills": 1,
+                                                       "unfilled_target_days": 0, "unfilled_product_days": 0,
+                                                       "signal_state_sessions": {}},
+                                           "cash_symbol": "SGOV"}))
+        assert "a product (including SGOV) missed its own target weight" in text

@@ -22,6 +22,7 @@ Run-directory artifacts (``output/runs/<run_id>/``)::
                               (immediate, or settled_only for an immediate run)
         comparison_ledger_<mode>.csv  the ledger under each non-primary mode
         gfv_restricted_lots.csv  gfv_aware shares bought with unsettled proceeds + free dates
+        fills_gfv_aware.csv   the gfv_aware run's fills: every restricted lot's BUY is here
         fills.csv             every sale / purchase with settlement date
         signals.csv           strategy diagnostics (inputs, state, target weights)
         daily_returns.csv     strategy, immediate-settlement benchmark, cash sleeve, SPY
@@ -221,7 +222,7 @@ def resolve_settings(entry: dict, config: dict) -> dict:
     bench = _benchmark(config)
     if bench and not allow_bench_sub:
         bench_ticker = _requests(entry, config)[bench]
-        if _bare(bench_ticker) != _bare(bench):
+        if not _same_instrument(bench_ticker, bench):
             raise PortfolioConfigError(
                 f"Target-weight run refused: the benchmark {bench!r} would run on {bench_ticker!r} "
                 f"data, so every 'vs {bench}' figure would compare against a different instrument. "
@@ -234,8 +235,26 @@ def resolve_settings(entry: dict, config: dict) -> dict:
             "price_basis": basis, "price_basis_text": basis_text, "risk_free_rate": rf}
 
 
-def _bare(t) -> str:
-    return str(t).upper().lstrip("$").replace("I:", "").replace("^", "")
+_INDEX_PREFIXES = ("$I:", "I:", "^", "$")
+
+
+def _same_instrument(a, b) -> bool:
+    """True when tickers *a* and *b* name the same series (PR #489 review F5).
+
+    An exact, case-insensitive match always is. Otherwise both must carry an
+    index prefix (``I:``, ``$I:``, ``^`` or ``$``) and name the same index, so
+    the provider spellings ``I:VIX`` / ``^VIX`` / ``$VIX`` (and ``^GSPC`` /
+    ``I:SPX``) are one instrument. A bare ticker never matches a prefixed one:
+    in a Norgate-style corpus ``SPY`` and ``$SPY`` are separate files, and
+    plain ``VIX`` is a stock while ``$VIX`` is the CBOE index.
+    """
+    from helpers.ticker_normalizer import _extract_canonical_name
+    a, b = str(a).strip().upper(), str(b).strip().upper()
+    if a == b:
+        return True
+    if not (a.startswith(_INDEX_PREFIXES) and b.startswith(_INDEX_PREFIXES)):
+        return False
+    return _extract_canonical_name(a)[0] == _extract_canonical_name(b)[0]
 
 
 def _requests(entry: dict, config: dict) -> dict:
@@ -277,16 +296,16 @@ def substitutions(entry: dict, config: dict) -> dict:
     if bench and bench not in names:
         names.append(bench)
     for s in names:
-        if _bare(requests[s]) != _bare(s):
+        if not _same_instrument(requests[s], s):
             out[s] = requests[s]
     for role, ticker in entry["signal_symbols"].items():
         # Shared names are compared too: the role's own declared ticker can be
         # replaced even when the product/benchmark of that name is not (Codex C1).
         # A role declared as its own shared name is the same substitution as the
         # product/benchmark line above, so it is not repeated (Codex C2).
-        if role in names and _bare(ticker) == _bare(role):
+        if role in names and _same_instrument(ticker, role):
             continue
-        if _bare(requests[role]) != _bare(ticker):
+        if not _same_instrument(requests[role], ticker):
             out[f"{role} ({ticker})"] = requests[role]
     return out
 
@@ -592,6 +611,11 @@ def run_target_weight_backtest(config: dict, run_dir: str, run_id: str, fetcher)
     alt.ledger.to_csv(os.path.join(art_dir, "comparison_ledger.csv"), index_label="date", float_format="%.17g")
     runs[twp.GFV_AWARE].restrictions.to_csv(os.path.join(art_dir, "gfv_restricted_lots.csv"), index=False,
                                             float_format="%.17g")
+    # The lots come from the gfv_aware simulation, so their BUYs are in that
+    # run's fills, not in fills.csv when the headline is another mode (PR #489
+    # review F7). Written for every headline so the pair is always present.
+    runs[twp.GFV_AWARE].fills.to_csv(os.path.join(art_dir, "fills_gfv_aware.csv"), index=False,
+                                     float_format="%.17g")
     for mode in SETTLEMENT_ORDER:
         if mode != settlement:
             runs[mode].ledger.to_csv(os.path.join(art_dir, f"comparison_ledger_{mode}.csv"),
@@ -642,23 +666,38 @@ def _write_verdict(run_dir, run_id, summary, nav, daily):
     """llm_verdict.json in the shape report.py/LLM tooling already read."""
     full = summary["periods"]["Full period"]
     strat = full["Strategy"]
+    # A substituted benchmark or cash sleeve is keyed and worded by the
+    # instrument whose data was used (PR #489 review F6): "BEATS SPY" computed
+    # on QQQ data would be a false statement.
+    subs = summary.get("substitutions") or {}
     benchmarks = {}
+    primary_key = None
     for col in daily.columns[1:]:
         if "settlement" in col:
             continue
         bh = full[col]["total_return"]
         margin_pp = round((strat["total_return"] - bh) * 100, 4)
         beats = margin_pp > 0
-        label = col.replace(" (cash sleeve)", "")
+        logical = col.replace(" (cash sleeve)", "")
+        used = subs.get(logical)
+        key = used if used is not None else logical
+        name = f"{used} (substituted for {logical})" if used is not None else logical
         direction = f"+{margin_pp:.2f}pp" if beats else f"{margin_pp:.2f}pp"
-        benchmarks[label] = {"bh_return_pct": round(bh * 100, 4), "beats": bool(beats),
-                             "outperformance_pp": margin_pp,
-                             "cagr_pct": round(full[col]["cagr"] * 100, 4),
-                             "max_drawdown_pct": round(full[col]["max_drawdown"] * 100, 4),
-                             "verdict": (f"BEATS {label} by {direction}" if beats
-                                         else f"LAGS {label} by {direction}")}
-    primary = summary.get("benchmark")
+        detail = {"bh_return_pct": round(bh * 100, 4), "beats": bool(beats),
+                  "outperformance_pp": margin_pp,
+                  "cagr_pct": round(full[col]["cagr"] * 100, 4),
+                  "max_drawdown_pct": round(full[col]["max_drawdown"] * 100, 4),
+                  "verdict": (f"BEATS {name} by {direction}" if beats
+                              else f"LAGS {name} by {direction}")}
+        if used is not None:
+            detail.update({"instrument": used, "substituted_for": logical})
+        benchmarks[key] = detail
+        if logical == summary.get("benchmark"):
+            primary_key = key
+    primary = primary_key
     primary_detail = benchmarks.get(primary, {})
+    bench = summary.get("benchmark")
+    bench_sub = {bench: subs[bench]} if bench and bench in subs else {}
     try:
         from helpers.llm_verdict import compute_smoothness
         smooth = compute_smoothness(nav)
@@ -673,6 +712,7 @@ def _write_verdict(run_dir, run_id, summary, nav, daily):
         "benchmarks": benchmarks,
         f"beats_{(primary or 'benchmark').lower()}": primary_detail.get("beats"),
         "verdict": primary_detail.get("verdict", "No benchmark configured"),
+        "benchmark_substitution": bench_sub,
         "mc_verdict": "Not run (target-weight portfolio mode)",
         "wfa_verdict": "Not run (target-weight portfolio mode)",
         "curve_smoothness": smooth,

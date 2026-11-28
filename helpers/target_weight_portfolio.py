@@ -483,9 +483,11 @@ def simulate_target_weights(
         # Per-product miss (PR #489 review F2): the aggregate flag below compares
         # total risk weight / exposure only, so a blocked A -> B switch that still
         # holds 100% A reads as filled. Only rebalance sessions are judged: on
-        # the others the band rule chose not to trade.
-        product_miss = bool(rebalance and n_risk and np.any(
-            np.abs(q[:n_risk] * op[i, :n_risk] / after_open - weights[:n_risk]) > max(band, 1e-9)))
+        # the others the band rule chose not to trade. The cash sleeve is a
+        # product too (review F8): proceeds still waiting to settle are not in
+        # it, so an exit to cash can open well below the sleeve's target.
+        product_miss = bool(rebalance and np.any(
+            np.abs(q * op[i] / after_open - weights) > max(band, 1e-9)))
         values = q * cl[i]
         nav = float(values.sum()) + cash + pending
         close_exposure = (_exposure(values, nav) if coeffs is not None
