@@ -285,3 +285,145 @@ class TestMismatchWarningWording:
         assert "open-position P&L" in out
         assert "--equity" in out
         assert "not in dollars" not in out
+
+
+def _dated(*values):
+    return pd.Series(values, index=pd.date_range("2020-01-02", periods=len(values), freq="D"))
+
+
+class TestNonFiniteCurveIsUnverified:
+    """W3 (#506 review): inf - inf compared as a match, so a 1.00 -> 1.10 -> inf
+    curve with $10,000 of Profit was taken as $1 of capital."""
+
+    TRADES = pd.DataFrame({"Symbol": ["AAA"], "Profit": [10_000.0]})
+
+    def test_infinite_end_is_not_taken_as_capital(self, tmp_path, capsys):
+        assert report_cli._fallback_initial_capital(
+            _dated(1.00, 1.10, float("inf")), tmp_path / "x_equity.csv", self.TRADES) is None
+        out = capsys.readouterr().out
+        assert "could not verify starting capital from x_equity.csv" in out
+        assert "not finite" in out
+
+    @pytest.mark.parametrize("bad", [float("inf"), float("-inf")])
+    def test_any_nonfinite_point_is_inconclusive(self, bad):
+        # Ends reconcile ($100k change vs $100k Profit), but a curve with an
+        # infinite point is corrupt, so its scale is not trusted.
+        trades = pd.DataFrame({"Symbol": ["AAA"], "Profit": [100_000.0]})
+        assert report_cli._curve_is_in_dollars(
+            _dated(100_000.0, bad, 200_000.0), trades) == report_cli.CURVE_INCONCLUSIVE
+
+    def test_infinite_profit_is_inconclusive(self):
+        trades = pd.DataFrame({"Symbol": ["AAA"], "Profit": [float("inf")]})
+        assert report_cli._curve_is_in_dollars(
+            _dated(1.0, float("inf")), trades) == report_cli.CURVE_INCONCLUSIVE
+
+
+class TestExactDollarMatchIsAccepted:
+    """W5 (#506 review): a $1M -> $1.1M curve against exactly $100,000 of
+    Profit is a dollar curve; the 25% level slack called it inconclusive."""
+
+    def test_exact_ten_percent_match_is_dollars(self, tmp_path):
+        trades = pd.DataFrame({"Symbol": ["AAA"], "Profit": [100_000.0]})
+        assert report_cli._fallback_initial_capital(
+            _dated(1_000_000.0, 1_050_000.0, 1_100_000.0),
+            tmp_path / "x_equity.csv", trades) == pytest.approx(1_000_000.0)
+
+    def test_match_within_one_percent_is_dollars(self):
+        trades = pd.DataFrame({"Symbol": ["AAA"], "Profit": [100_000.0]})
+        assert report_cli._curve_is_in_dollars(
+            _dated(1_000_000.0, 1_100_500.0), trades) == report_cli.CURVE_DOLLARS
+
+    def test_end_to_end_exact_match_uses_curve_start(self, tmp_path, monkeypatch):
+        folder = tmp_path / "loose"
+        folder.mkdir()
+        pd.DataFrame([{"Symbol": "AAA", "Date": "2020-01-02", "Price": 100.0,
+                       "Ex. date": "2020-01-06", "Ex. Price": 110.0, "Profit": 100_000.0,
+                       "% Profit": 10.0, "Shares": 10_000}]).to_csv(folder / "Strat.csv", index=False)
+        _dated(1_000_000.0, 1_100_000.0).rename("Equity").rename_axis("Date").to_csv(
+            folder / "Strat_equity.csv")
+        assert _run(monkeypatch, [str(folder / "Strat.csv")]) == [pytest.approx(1_000_000.0)]
+
+    def test_loose_match_still_unverified(self):
+        # 8% realised vs a 20% move: not an exact match, so still inconclusive.
+        trades = pd.DataFrame({"Symbol": ["AAA"], "Profit": [8_000.0]})
+        assert report_cli._curve_is_in_dollars(
+            _dated(100_000.0, 120_000.0), trades) == report_cli.CURVE_INCONCLUSIVE
+
+    def test_break_even_still_inconclusive(self):
+        trades = pd.DataFrame({"Symbol": ["AAA", "BBB"], "Profit": [10_000.0, -10_000.0]})
+        assert report_cli._curve_is_in_dollars(
+            _dated(1.00, 1.10, 1.00), trades) == report_cli.CURVE_INCONCLUSIVE
+
+
+def _run_cfgs(monkeypatch, argv):
+    captured = []
+    monkeypatch.setattr(report_cli, "generate_trade_report",
+                        lambda df, out, name, cfg: captured.append(cfg))
+    monkeypatch.setattr(sys, "argv", ["report.py", *argv])
+    report_cli.main()
+    return captured
+
+
+def _write_break_even(folder, curve):
+    folder.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame([
+        {"Symbol": "AAA", "Date": "2020-01-02", "Price": 100.0, "Ex. date": "2020-01-03",
+         "Ex. Price": 110.0, "Profit": 10_000.0, "% Profit": 10.0, "Shares": 1_000},
+        {"Symbol": "BBB", "Date": "2020-01-03", "Price": 100.0, "Ex. date": "2020-01-06",
+         "Ex. Price": 90.0, "Profit": -10_000.0, "% Profit": -10.0, "Shares": 1_000},
+    ]).to_csv(folder / "Strat.csv", index=False)
+    _dated(*curve).rename("Equity").rename_axis("Date").to_csv(folder / "Strat_equity.csv")
+    return folder / "Strat.csv"
+
+
+class TestUnverifiedCurveKeptOutOfDollarFigures:
+    """W4 (#506 review): with --equity 100000, the normalised 1.00 -> 1.10 ->
+    1.00 curve still reached the PDF as dollar balances ($99,999 loss). A
+    curve feeds the report only when its scale is known."""
+
+    def test_equity_flag_drops_curve_on_another_scale(self, tmp_path, monkeypatch, capsys):
+        csv_path = _write_break_even(tmp_path / "loose", (1.00, 1.10, 1.00))
+        (cfg,) = _run_cfgs(monkeypatch, [str(csv_path), "--equity", "100000"])
+        assert cfg["INITIAL_EQUITY"] == 100_000.0
+        assert "PORTFOLIO_TIMELINE" not in cfg
+        out = capsys.readouterr().out
+        assert "not using Strat_equity.csv" in out
+
+    def test_equity_flag_keeps_curve_on_its_scale(self, tmp_path, monkeypatch):
+        csv_path = _write_break_even(tmp_path / "loose", (100_000.0, 110_000.0, 100_000.0))
+        (cfg,) = _run_cfgs(monkeypatch, [str(csv_path), "--equity", "100000"])
+        assert "PORTFOLIO_TIMELINE" in cfg
+
+    def test_default_fallback_drops_unverified_curve(self, tmp_path, monkeypatch):
+        csv_path = _write_break_even(tmp_path / "loose", (1.00, 1.10, 1.00))
+        (cfg,) = _run_cfgs(monkeypatch, [str(csv_path)])
+        assert cfg["INITIAL_EQUITY"] == INITIAL_EQUITY
+        assert "PORTFOLIO_TIMELINE" not in cfg
+
+    def test_verified_curve_is_kept(self, tmp_path, monkeypatch):
+        csv_path = _write_trades(tmp_path / "loose")
+        (cfg,) = _run_cfgs(monkeypatch, [str(csv_path)])
+        assert "PORTFOLIO_TIMELINE" in cfg
+
+    def test_snapshot_capital_keeps_matching_curve(self, tmp_path, monkeypatch):
+        run_dir = tmp_path / "run"
+        csv_path = _write_trades(run_dir / "analyzer_csvs" / "Port")
+        (run_dir / "config_snapshot.json").write_text(json.dumps({"initial_capital": CURVE_START}))
+        (cfg,) = _run_cfgs(monkeypatch, [str(csv_path)])
+        assert "PORTFOLIO_TIMELINE" in cfg
+
+    def test_batch_drops_curve_on_another_scale(self, tmp_path, monkeypatch, capsys):
+        run_dir = tmp_path / "run"
+        _write_break_even(run_dir / "analyzer_csvs" / "Port", (1.00, 1.10, 1.00))
+        (run_dir / "config_snapshot.json").write_text(json.dumps({"initial_capital": 100_000.0}))
+        (cfg,) = _run_cfgs(monkeypatch, ["--all", str(run_dir)])
+        assert cfg["INITIAL_EQUITY"] == 100_000.0
+        assert "PORTFOLIO_TIMELINE" not in cfg
+        assert "not using Strat_equity.csv" in capsys.readouterr().out
+
+    def test_batch_keeps_curve_on_its_scale(self, tmp_path, monkeypatch):
+        run_dir = tmp_path / "run"
+        _write_break_even(run_dir / "analyzer_csvs" / "Port", (100_000.0, 110_000.0, 100_000.0))
+        (run_dir / "config_snapshot.json").write_text(json.dumps({"initial_capital": 100_000.0}))
+        (cfg,) = _run_cfgs(monkeypatch, ["--all", str(run_dir)])
+        assert "PORTFOLIO_TIMELINE" in cfg

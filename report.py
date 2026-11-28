@@ -12,6 +12,7 @@ strategy name shared by two portfolios keeps both reports (#479).
 """
 import argparse
 import json
+import math
 import os
 import sys
 from pathlib import Path
@@ -144,11 +145,22 @@ def _load_initial_capital(run_dir: Path) -> float | None:
 #: (starting at 1.0 or 100) misses by orders of magnitude.
 _CURVE_PROFIT_REL_TOL = 0.5      # of the larger of |sum(Profit)| and |curve change|
 _CURVE_LEVEL_REL_TOL = 0.25      # of the curve's first point
+#: An exact match is accepted even inside the level slack: the change matches
+#: Profit to within _CURVE_EXACT_REL_TOL of Profit, and Profit is at least
+#: _CURVE_EXACT_MIN_REL of the first point. A normalised curve can only match
+#: dollar Profit that closely when both are near zero (break-even trades),
+#: which the minimum excludes.
+_CURVE_EXACT_REL_TOL = 0.01      # of |sum(Profit)|
+_CURVE_EXACT_MIN_REL = 0.01      # of the curve's first point
 
 #: Verdicts returned by :func:`_curve_is_in_dollars`.
 CURVE_DOLLARS = "dollars"
 CURVE_INCONCLUSIVE = "inconclusive"
 CURVE_MISMATCH = "mismatch"
+
+
+def _all_finite(values: "pd.Series") -> bool:
+    return bool(pd.Series(values, dtype=float).map(math.isfinite).all())
 
 
 def _curve_is_in_dollars(values: "pd.Series", trades_df: "pd.DataFrame | None") -> str:
@@ -163,28 +175,39 @@ def _curve_is_in_dollars(values: "pd.Series", trades_df: "pd.DataFrame | None") 
 
     Returns one of:
 
-    * ``CURVE_DOLLARS`` -- the change reconciles with Profit (or the trade log
-      has no usable Profit, so there is nothing to check against);
-    * ``CURVE_INCONCLUSIVE`` -- the change and Profit are both within the
-      level slack (a quarter of the first point). Inside it a curve of any
-      scale reconciles, e.g. break-even trades net to zero against both a
-      $100,000 -> $100,000 curve and a 1.00 -> 1.00 one, so the scale can't
-      be verified;
+    * ``CURVE_DOLLARS`` -- the change reconciles with Profit: exactly (within
+      1% of a Profit that is at least 1% of the first point), or within the
+      tolerances above (or the trade log has no usable Profit, so there is
+      nothing to check against);
+    * ``CURVE_INCONCLUSIVE`` -- the curve or the Profit total is not finite
+      (``inf - inf`` would otherwise compare as a match), or the change and
+      Profit are both within the level slack (a quarter of the first point)
+      without matching exactly. Inside it a curve of any scale reconciles,
+      e.g. break-even trades net to zero against both a $100,000 -> $100,000
+      curve and a 1.00 -> 1.00 one, so the scale can't be verified;
     * ``CURVE_MISMATCH`` -- the change does not match Profit: the curve may be
       normalised, or the trade log may exclude open-position P&L.
     """
+    if not _all_finite(values):
+        return CURVE_INCONCLUSIVE
     if trades_df is None or trades_df.empty or "Profit" not in trades_df.columns:
         return CURVE_DOLLARS
     profit = pd.to_numeric(trades_df["Profit"], errors="coerce").dropna()
     if profit.empty:
         return CURVE_DOLLARS
     total_profit = float(profit.sum())
+    if not math.isfinite(total_profit):
+        return CURVE_INCONCLUSIVE
+    first = abs(float(values.iloc[0]))
     change = float(values.iloc[-1] - values.iloc[0])
+    mismatch = abs(change - total_profit)
+    if (abs(total_profit) >= _CURVE_EXACT_MIN_REL * first
+            and mismatch <= _CURVE_EXACT_REL_TOL * abs(total_profit)):
+        return CURVE_DOLLARS
     evidence = max(abs(total_profit), abs(change))
-    level_slack = _CURVE_LEVEL_REL_TOL * abs(float(values.iloc[0]))
+    level_slack = _CURVE_LEVEL_REL_TOL * first
     if evidence <= level_slack:
         return CURVE_INCONCLUSIVE
-    mismatch = abs(change - total_profit)
     if mismatch <= max(_CURVE_PROFIT_REL_TOL * evidence, level_slack):
         return CURVE_DOLLARS
     return CURVE_MISMATCH
@@ -220,7 +243,11 @@ def _fallback_initial_capital(timeline: "pd.Series | None", equity_path: Path,
                 return capital
             change = float(values.iloc[-1] - values.iloc[0])
             total_profit = float(pd.to_numeric(trades_df["Profit"], errors="coerce").sum())
-            if verdict == CURVE_INCONCLUSIVE:
+            if not _all_finite(values):
+                reason = "it contains values that are not finite (inf)"
+            elif not math.isfinite(total_profit):
+                reason = "the trades' total Profit is not finite"
+            elif verdict == CURVE_INCONCLUSIVE:
                 reason = (f"its change ({change:,.2f}) and the trades' total Profit "
                           f"({total_profit:,.2f}) are both small next to its first point "
                           f"({capital:,.2f}), so a dollar curve and a normalised one "
@@ -236,6 +263,50 @@ def _fallback_initial_capital(timeline: "pd.Series | None", equity_path: Path,
           f"${INITIAL_EQUITY:,.0f}. Total return, CAGR, Calmar, drawdown %, turnover "
           f"and Monte Carlo figures all depend on it -- pass --equity <capital> "
           f"if the backtest used a different starting capital.")
+    return None
+
+
+def _known_capital(capital: float | None, wfa_inputs: "dict | None") -> float | None:
+    """Starting capital the curve can be checked against: the resolved one, else
+    the run's capital recorded in ``wfa_inputs.json`` (written by main.py)."""
+    if capital is not None:
+        return capital
+    if wfa_inputs and wfa_inputs.get("initial_capital") is not None:
+        return float(wfa_inputs["initial_capital"])
+    return None
+
+
+def _curve_for_report(timeline: "pd.Series | None", capital: float | None,
+                      equity_path: Path) -> "pd.Series | None":
+    """The equity curve to hand the report, or None when its scale is unknown.
+
+    The report reads the curve as dollar balances (equity chart, drawdown $,
+    P&L strip), so a curve on another scale -- e.g. normalised to 1.0 -- gives
+    wrong dollar figures even when the starting capital is right (#506 review,
+    W4). The curve is kept when it is finite and its first point is within the
+    level tolerance of ``capital``: the capital from ``--equity``,
+    ``config_snapshot.json`` or ``wfa_inputs.json``, or the curve's own first point once
+    :func:`_fallback_initial_capital` has verified it. With no known capital
+    (the default is being assumed) the scale is unverified, so the curve is
+    left out and the dollar figures come from the trade log.
+    """
+    if timeline is None:
+        return None
+    values = pd.to_numeric(timeline, errors="coerce").dropna()
+    if values.empty:
+        return timeline
+    first = float(values.iloc[0])
+    if capital is None:
+        why = "its scale could not be verified"
+    elif not _all_finite(values):
+        why = "it contains values that are not finite (inf)"
+    elif abs(first - capital) <= _CURVE_LEVEL_REL_TOL * abs(capital):
+        return timeline
+    else:
+        why = (f"its first point ({first:,.2f}) is not on the scale of the "
+               f"starting capital ({capital:,.2f})")
+    print(f"WARNING: not using {equity_path.name} for the report's dollar figures: "
+          f"{why}. They are computed from the trade log instead.")
     return None
 
 
@@ -551,16 +622,19 @@ def main():
             report_name = csv_file.stem
             print(f"Processing: {csv_file}")
             trades_df = pd.read_csv(csv_file)
-            portfolio_timeline = _load_equity_file(csv_file.parent / f"{csv_file.stem}_equity.csv")
+            _batch_equity_path = csv_file.parent / f"{csv_file.stem}_equity.csv"
+            portfolio_timeline = _load_equity_file(_batch_equity_path)
             this_config = {**config_params}
+            _capital = args.equity if args.equity is not None else initial_capital
+            if args.equity is None and initial_capital is None:
+                _capital = _fallback_initial_capital(
+                    portfolio_timeline, _batch_equity_path, trades_df)
+                if _capital is not None:
+                    this_config['INITIAL_EQUITY'] = _capital
+            portfolio_timeline = _curve_for_report(
+                portfolio_timeline, _known_capital(_capital, wfa_inputs), _batch_equity_path)
             if portfolio_timeline is not None:
                 this_config['PORTFOLIO_TIMELINE'] = portfolio_timeline
-            if args.equity is None and initial_capital is None:
-                _fallback = _fallback_initial_capital(
-                    portfolio_timeline, csv_file.parent / f"{csv_file.stem}_equity.csv",
-                    trades_df)
-                if _fallback is not None:
-                    this_config['INITIAL_EQUITY'] = _fallback
             _verdict_match = _match_strategy_verdict(_strategy_verdicts, csv_file.stem,
                                                     csv_file.parent.name)
             if _verdict_match is not None:
@@ -641,6 +715,11 @@ def main():
         portfolio_timeline = _load_equity_file(_equity_path)
         if args.equity is None and initial_capital is None:
             initial_capital = _fallback_initial_capital(portfolio_timeline, _equity_path, trades_df)
+        portfolio_timeline = _curve_for_report(
+            portfolio_timeline,
+            _known_capital(args.equity if args.equity is not None else initial_capital,
+                           wfa_inputs),
+            _equity_path)
         config_params = {
             **base_config,
             'BASE_OUTPUT_DIRECTORY': output_dir,
