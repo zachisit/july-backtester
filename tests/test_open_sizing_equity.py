@@ -122,6 +122,31 @@ def test_open_entry_ignores_nan_open_and_falls_back_to_prior_close():
     assert _trade(res, "BBB")["Shares"] == 525.0
 
 
+def test_open_entry_treats_zero_equity_open_as_missing():
+    # #494 review: the parquet corpus keeps equity bars with Open == 0 and a
+    # valid Close (UFMC-200512). A zero Open is a data gap, so it must fall back
+    # to the prior Close exactly like a NaN Open: 75,000 + 250 * 120 = 105,000
+    # -> 26,250 / 50 = 525 sh. Marking AAA at 0 gave 75,000 -> 375 sh.
+    for bad_open in (0.0, -1.0):
+        aaa = _frame([100, 100, 100, 100, 100, 100], [100, 100, 120, 200, 100, 100])
+        aaa.loc[_IDX[3], "Open"] = bad_open
+        bbb = _frame([50] * 6, [50] * 6)
+        res = _run({"AAA": aaa, "BBB": bbb},
+                   {"AAA": [1, 0, 0, 0, 0, 0], "BBB": [0, 0, 1, 0, 0, 0]}, alloc=0.25)
+        assert _trade(res, "BBB")["Shares"] == 525.0, bad_open
+
+
+def test_open_entry_falls_back_past_a_zero_prior_close():
+    # AAA has no d3 bar and its d2 Close is 0 (a bad print): the latest VALID
+    # prior Close is d1's 110 -> 75,000 + 250 * 110 = 102,500 -> 25,625 / 50 = 512.5 sh.
+    idx_aaa = _IDX.delete(3)
+    aaa = _frame([100, 100, 100, 100, 100], [100, 110, 0, 300, 300], idx=idx_aaa)
+    bbb = _frame([50] * 6, [50] * 6)
+    res = _run({"AAA": aaa, "BBB": bbb},
+               {"AAA": [1, 0, 0, 0, 0], "BBB": [0, 0, 1, 0, 0, 0]}, alloc=0.25)
+    assert _trade(res, "BBB")["Shares"] == 512.5
+
+
 def test_close_execution_still_sizes_from_close_marked_equity():
     # Under "close" the BBB order fills at the d2 close, after AAA's d2 Close is
     # known: AAA bought at d0 close 100 (250 sh), d2 close 200 ->

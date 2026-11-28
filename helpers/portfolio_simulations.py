@@ -819,17 +819,28 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
         prior = df.loc[:at_date, 'Close'].dropna()
         return prior.iloc[-1] if len(prior) else None
 
-    def _mtm_open(df, at_date):
+    def _mtm_open(df, at_date, positive_only=False):
         """Price used to mark a held position when sizing an order that fills at
         `at_date`'s Open (execution_time="open", issue #490): the bar's own Open
-        when present and non-NaN, else the most recent non-NaN Close strictly
+        when present and valid, else the most recent valid Close strictly
         BEFORE `at_date`, else None. Never reads `at_date`'s Close, which is not
-        known when an opening order is placed."""
+        known when an opening order is placed.
+
+        Valid means non-NaN, and also > 0 when ``positive_only`` is set (cash
+        equities). A zero Open on an equity bar is a data gap, not a price: the
+        parquet corpus keeps such bars with a valid Close (e.g. ``UFMC-200512``),
+        and marking the book at 0 under-sized every entry made that day (#494
+        review). Futures pass ``positive_only=False``: a back-adjusted
+        continuous series can legitimately trade at or below zero."""
+        def _ok(v):
+            return pd.notna(v) and (not positive_only or v > 0)
         if at_date in df.index:
             o = df.at[at_date, 'Open']
-            if pd.notna(o):
+            if _ok(o):
                 return o
         prior = df.loc[df.index < at_date, 'Close'].dropna()
+        if positive_only:
+            prior = prior[prior > 0]
         return prior.iloc[-1] if len(prior) else None
 
     _sbl_atr_cache: dict = {}
@@ -1203,15 +1214,19 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
         # still read after this bar's exits; that is pre-existing, see #495.)
         # Under "close" the fill is the bar's last print, so close-marked equity
         # is causally available and is kept unchanged.
-        _mark = _mtm_open if execution_time == "open" else _mtm_close
+        def _mark(symbol):
+            if execution_time != "open":
+                return _mtm_close(portfolio_data[symbol], date)
+            return _mtm_open(portfolio_data[symbol], date,
+                             positive_only=instruments[symbol].margin_mode == _inst.CASH_FULL)
         current_market_value = 0.0
         for symbol, pos in positions.items():
-            mark_price = _mark(portfolio_data[symbol], date)
+            mark_price = _mark(symbol)
             if mark_price is not None:
                 current_market_value += _equity_contribution(instruments[symbol], pos, mark_price, side="long")
 
         for symbol, spos in short_positions.items():
-            cur = _mark(portfolio_data[symbol], date)
+            cur = _mark(symbol)
             if cur is not None:
                 current_market_value += _inst.unrealized_pnl(
                     instruments[symbol], spos['shares'], spos['entry_price'], cur, side="short")
