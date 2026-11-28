@@ -31,7 +31,7 @@ from helpers.filename_utils import (
     filename_candidates as _filename_candidates,
     sanitize_symbol_for_filename as _sanitize_filename,
 )
-from helpers.ticker_normalizer import normalize_ticker
+from helpers.ticker_normalizer import _extract_canonical_name, normalize_ticker
 
 logger = logging.getLogger(__name__)
 
@@ -248,6 +248,60 @@ def _to_utc_index(df: pd.DataFrame) -> pd.DataFrame | None:
     return df
 
 
+def _index_canonical(symbol: str) -> str | None:
+    """Canonical index name for an index-PREFIXED request, else None.
+
+    Only ``I:``, ``$I:`` and ``^`` count: a bare ``VIX`` is a ticker as given,
+    and a literal ``$VIX`` already names the Norgate index file.
+    ``^GSPC`` -> ``SPX`` through the normaliser's alias table.
+    """
+    s = str(symbol).strip()
+    u = s.upper()
+    if not (u.startswith("I:") or u.startswith("$I:") or s.startswith("^")):
+        return None
+    name, _ = _extract_canonical_name(s)
+    return name or None
+
+
+def _has_dollar_index_files(parquet_dir: str) -> bool:
+    """True for a Norgate-convention folder, where indices are ``$NAME.parquet``
+    and a bare ``NAME.parquet`` is some other security (#521)."""
+    try:
+        return any(f.startswith("$") and f.lower().endswith(".parquet")
+                   for f in os.listdir(parquet_dir))
+    except OSError:
+        return False
+
+
+def _find_index_parquet(requested: str, canonical: str, parquet_dir: str) -> tuple[str | None, str]:
+    """Resolve an index-prefixed request whose literal spelling has no file (#521).
+
+    1. ``$<CANONICAL>`` -- the Norgate index spelling.
+    2. bare ``<CANONICAL>`` -- only when the folder has no ``$``-prefixed
+       files at all (the CSV convention, where the bare file IS the index).
+       In a Norgate-convention folder the bare file is an unrelated security
+       (``VIX.parquet`` is VIX the stock, ``TNX.parquet`` another equity), so
+       it is never used; the caller gets None and a warning instead.
+    """
+    dollar = f"${canonical}"
+    found = _find_parquet(dollar, parquet_dir)
+    if found is not None:
+        logger.debug(f"'{requested}' resolved to the index file '{dollar}'")
+        return found, dollar
+    if not _has_dollar_index_files(parquet_dir):
+        found = _find_parquet(canonical, parquet_dir)
+        if found is not None:
+            logger.info(f"'{requested}' resolved to '{canonical}.parquet' (no $-prefixed index "
+                        f"files in {parquet_dir}, so bare files are read as indices)")
+        return found, canonical
+    logger.warning(
+        f"Index '{requested}' not found: tried '{requested}' and '{dollar}'. "
+        f"'{canonical}.parquet' is NOT used: in this $-prefixed (Norgate) corpus a bare "
+        f"file is a different security (e.g. VIX.parquet is VIX the stock, not the CBOE "
+        f"index). Add '{dollar}.parquet' or request another symbol (#521).")
+    return None, dollar
+
+
 def get_price_data(symbol: str, start_date: str, end_date: str, config: dict):
     """
     Load OHLCV history for *symbol* from a local Parquet file.
@@ -267,11 +321,19 @@ def get_price_data(symbol: str, start_date: str, end_date: str, config: dict):
     parquet_dir = _resolve_dir(config)
     # Prefer the user's literal sanitized filename (I:VIX -> I_VIX.parquet),
     # then fall back to the provider-normalized convention (I:VIX -> VIX).
+    # An index-prefixed request (I:VIX, ^VIX) never falls back to a bare
+    # equity file in a Norgate-convention corpus (#521).
     requested_symbol = symbol
     filepath = _find_parquet(requested_symbol, parquet_dir)
     symbol = normalize_ticker(requested_symbol, "parquet")
-    if filepath is None and symbol != requested_symbol:
-        filepath = _find_parquet(symbol, parquet_dir)
+    if filepath is None:
+        canonical = _index_canonical(requested_symbol)
+        if canonical is not None:
+            filepath, symbol = _find_index_parquet(requested_symbol, canonical, parquet_dir)
+            if filepath is None:
+                return None
+        elif symbol != requested_symbol:
+            filepath = _find_parquet(symbol, parquet_dir)
 
     if filepath is None:
         logger.warning(

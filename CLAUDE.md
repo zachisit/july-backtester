@@ -466,6 +466,10 @@ printed extreme. The level is **static — it does not trail**.
 - **Date filter**: rows outside `[start_date, end_date]` are dropped; returns `None` if result is empty.
 - **Tests**: `tests/test_csv_service.py` — 32 tests, all using `tmp_path` real-file fixtures (no mocking of I/O).
 
+### Parquet: index prefixes never load a bare equity (#521)
+
+Under `data_provider = "parquet"`, an index-prefixed request (`I:VIX`, `$I:VIX`, `^VIX`, `^GSPC`) with no file under its literal spelling (`I_VIX.parquet`) tries the Norgate index spelling `$<CANONICAL>` (`$VIX`, `$SPX`). It falls back to the bare `<CANONICAL>.parquet` **only** in a folder with no `$`-prefixed files (the CSV convention, where the bare file is the index). In the Norgate corpus a bare file is another security: `VIX.parquet` is VIX the stock (from 2018, closes ~150), and `TNX.parquet` is an equity too. Before #521 the default `I:VIX` / `I:TNX` dependencies silently loaded those, so VIX-gated parquet runs before this fix read the wrong series. The corpus has no `$TNX`, so `I:TNX` now returns None with a warning rather than an equity. Bare requests (`VIX`) and literal `$VIX` are unchanged. Tests: `tests/test_parquet_service.py::TestIndexPrefixNeverLoadsBareEquity`.
+
 ### Wiring
 
 Both providers are wired in `services/__init__.py` (`get_data_service` factory — the one actually used by `main.py`) and `services/services.py` (the caching wrapper, not currently called by main but kept consistent). New `elif provider == "yahoo"` and `elif provider == "csv"` branches import from the new modules via lazy local imports.

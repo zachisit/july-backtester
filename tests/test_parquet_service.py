@@ -680,3 +680,59 @@ class TestDollarVixParquet:
         config = _config_for(tmp_path)
         result = get_price_data("$VIX", "2023-01-01", "2023-12-31", config)
         assert result is None
+
+
+# ---------------------------------------------------------------------------
+# TestIndexPrefixNeverLoadsBareEquity (#521)
+# ---------------------------------------------------------------------------
+
+class TestIndexPrefixNeverLoadsBareEquity:
+    """#521: under parquet, ``I:VIX`` with no ``I_VIX.parquet`` fell back to the
+    bare ``VIX.parquet`` -- in the Norgate corpus that is VIX the stock, while
+    the index is ``$VIX.parquet``. An index-prefixed request now tries the
+    ``$`` index spelling, and only uses the bare file in a folder that has no
+    ``$``-prefixed index files (the CSV convention, where bare IS the index).
+    """
+
+    @staticmethod
+    def _norgate_folder(tmp_path, with_dollar_vix=True):
+        _make_ohlcv_df(10).assign(Close=150.0).to_parquet(tmp_path / "VIX.parquet")  # the stock
+        if with_dollar_vix:
+            _make_ohlcv_df(10).assign(Close=16.0).to_parquet(tmp_path / "$VIX.parquet")  # the index
+        _make_ohlcv_df(10).assign(Close=5000.0).to_parquet(tmp_path / "$SPX.parquet")
+        return _config_for(tmp_path)
+
+    @pytest.mark.parametrize("request_symbol", ["I:VIX", "$I:VIX", "^VIX", "i:vix"])
+    def test_index_request_loads_dollar_index_not_bare_stock(self, tmp_path, request_symbol):
+        cfg = self._norgate_folder(tmp_path)
+        df = get_price_data(request_symbol, "2023-01-01", "2023-12-31", cfg)
+        assert df is not None
+        assert (df["Close"] == 16.0).all()
+
+    def test_yahoo_alias_maps_to_canonical_dollar_index(self, tmp_path):
+        cfg = self._norgate_folder(tmp_path)
+        df = get_price_data("^GSPC", "2023-01-01", "2023-12-31", cfg)
+        assert df is not None and (df["Close"] == 5000.0).all()
+
+    def test_norgate_folder_without_dollar_index_refuses_bare_stock(self, tmp_path, caplog):
+        cfg = self._norgate_folder(tmp_path, with_dollar_vix=False)
+        with caplog.at_level(logging.WARNING):
+            assert get_price_data("I:VIX", "2023-01-01", "2023-12-31", cfg) is None
+        assert "$VIX" in caplog.text and "VIX.parquet" in caplog.text
+
+    def test_csv_convention_folder_still_uses_bare_index(self, tmp_path):
+        # No $-prefixed files at all: bare VIX.parquet is the user's index file.
+        _make_ohlcv_df(10).assign(Close=16.0).to_parquet(tmp_path / "VIX.parquet")
+        df = get_price_data("I:VIX", "2023-01-01", "2023-12-31", _config_for(tmp_path))
+        assert df is not None and (df["Close"] == 16.0).all()
+
+    def test_bare_request_is_unchanged(self, tmp_path):
+        cfg = self._norgate_folder(tmp_path)
+        df = get_price_data("VIX", "2023-01-01", "2023-12-31", cfg)
+        assert df is not None and (df["Close"] == 150.0).all()
+
+    def test_literal_i_underscore_file_still_wins(self, tmp_path):
+        cfg = self._norgate_folder(tmp_path)
+        _make_ohlcv_df(10).assign(Close=17.0).to_parquet(tmp_path / "I_VIX.parquet")
+        df = get_price_data("I:VIX", "2023-01-01", "2023-12-31", cfg)
+        assert df is not None and (df["Close"] == 17.0).all()
