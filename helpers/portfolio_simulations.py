@@ -2789,7 +2789,8 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                 if inst.margin_mode != _inst.INITIAL_MARGIN:
                     capital_needed = _inst.margin_required(inst, shares, entry_price)
                     if capital_needed > _bp:
-                        shares = _bp / entry_price
+                        # Per-unit cost carries point_value (== entry_price at pv 1).
+                        shares = _bp / _inst.margin_required(inst, 1, entry_price)
                         _sizing_diag.record("clamped_by_cash", symbol)
 
                 # --- VOLUME-BASED LIQUIDITY FILTER ---

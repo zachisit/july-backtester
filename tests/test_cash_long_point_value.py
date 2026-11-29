@@ -284,3 +284,27 @@ class TestCashFullShortPointValueRejected:
                                 "commission_value": 1.0, "initial_margin_pct": 0.1}}})
         result, _ = _run([_bar(P)] * 6, [0, -2, 0, 0, -1, 0])
         assert result["trade_log"][0]["Trade"].startswith("Short")
+
+
+# --------------------------------------------------------------------------
+class TestCashPreClampScalesByPointValue:
+    """#525 C2: the full-notional cash pre-clamp divided buying power by the
+    raw quote. At point_value < 1 that undersized the order (1,000 units at
+    pv 0.5 when ~1,998 are affordable) and the later affordability check,
+    seeing an order that already fit, never grew it back."""
+
+    @pytest.mark.parametrize("pv", [0.5, 2.5])
+    def test_oversized_order_clamps_to_full_buying_power(self, frictionless, monkeypatch, pv):
+        # Codex's repro: 3,000 units wanted, more than $100k buys at either pv,
+        # so the pre-clamp fires. Correct clamp: cash / (price * pv + c).
+        monkeypatch.setitem(CONFIG, "position_sizing_method", "fixed_contracts")
+        monkeypatch.setitem(CONFIG, "fixed_contracts_per_trade", 3000)
+        monkeypatch.setitem(CONFIG, "instruments", {
+            "default_asset_class": "equity",
+            "overrides": {"T": {"point_value": pv, "commission_value": CV}}})
+        assert 3000 * (P * pv + CV) > CASH   # precondition: the clamp binds
+        result, _ = _run([_bar(P)] * 6, [0, 1, 0, 0, -1, 0])
+        trade, = result["trade_log"]
+        assert trade["Shares"] == pytest.approx(CASH / (P * pv + CV), rel=1e-12)
+        assert trade["Shares"] * P * pv + trade["Shares"] * CV <= CASH
+        _assert_books_close(result)
