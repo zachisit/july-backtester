@@ -273,7 +273,7 @@ class TestConfigEntryWiring:
 class TestBlockedEntriesCount:
     """W1 (PR #517 review): ``entry_gate_blocked_entries`` counts only buys the
     gate withheld that pass ``_do_buy``'s per-asset executability checks (a
-    valid exec-bar Open, a positive target, at least one unit after rounding).
+    valid exec-bar Open, a positive target, a positive quantity after rounding).
     A candidate that could not have filled anyway is not a blocked entry."""
 
     @staticmethod
@@ -298,6 +298,22 @@ class TestBlockedEntriesCount:
         assert gated["entry_gate_closed_rebalances"] == 1
         # ... so it blocked nothing.
         assert gated["entry_gate_blocked_entries"] == 0
+
+    def test_nullable_missing_open_is_skipped(self):
+        data, rank, gate = self._setup(c_open_nan=False)
+        switch = rotation.build_rebalance_dates(data, 10)[3]
+        dates = data["C"].index
+        exec_date = dates[dates > switch][0]
+        data["C"]["Open"] = data["C"]["Open"].astype("Float64")
+        data["C"].loc[exec_date, "Open"] = pd.NA
+
+        gated = rotation.run_rotation(data, rank, _cfg(), entry_gate=gate)
+        free = rotation.run_rotation(data, rank, _cfg())
+
+        assert gated["entry_gate_blocked_entries"] == 0
+        assert gated["trade_log"] == free["trade_log"]
+        pd.testing.assert_series_equal(gated["portfolio_timeline"], free["portfolio_timeline"])
+        assert min(_entry_dates(gated, "C")) > exec_date
 
     def test_executable_candidate_counted_once(self):
         data, rank, gate = self._setup(c_open_nan=False)
