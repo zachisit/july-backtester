@@ -171,10 +171,11 @@ def _normalise_ranking(raw) -> list:
 
 
 def _price(df: pd.DataFrame, date, col: str = "Close"):
-    """Price for *symbol* on *date*; NaN when the bar is absent."""
+    """Return the price on *date*, or NaN for a missing bar or quote."""
     if df is None or date not in df.index:
         return np.nan
-    return float(df.at[date, col])
+    value = df.at[date, col]
+    return np.nan if pd.isna(value) else float(value)
 
 
 def _carry_forward_close(df: pd.DataFrame, date) -> float:
@@ -257,7 +258,7 @@ def run_rotation(
 
         ``entry_gate_blocked_entries`` counts new-name buys withheld by a closed
         gate that pass ``_do_buy``'s per-asset checks: a valid exec-bar Open
-        (not NaN, > 0), a positive target weight, and at least one unit after
+        (not NaN, > 0), a positive target weight, and a positive quantity after
         rounding. Candidates that would have been skipped anyway (e.g. no Open
         on the exec bar) are not counted. Cash is not simulated, so a counted
         buy that available cash would have shrunk or blocked is still counted.
@@ -408,8 +409,8 @@ def run_rotation(
 
     def _buy_executable(sym, exec_date, target_dollars) -> bool:
         """True when ``_do_buy`` would pass its per-asset checks for this order:
-        a valid exec-bar Open (not NaN, > 0), a positive target, and at least one
-        unit after rounding at the full target. Cash is deliberately NOT checked
+        a valid exec-bar Open (not NaN, > 0), a positive target, and a positive
+        quantity after rounding at the full target. Cash is deliberately NOT checked
         (it depends on the other buys of the same rebalance). Used only to count
         ``entry_gate_blocked_entries`` (PR #517 review, W1)."""
         inst = insts[sym]
