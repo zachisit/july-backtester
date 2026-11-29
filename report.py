@@ -212,8 +212,11 @@ def _run_layout(csv_path) -> "tuple[Path | None, Path]":
                for parts in (Path(p).parts for p in paths)
                for i in reversed(range(len(parts) - 1))
                if (parts[i].lower() if _FOLD_CASE else parts[i]) == "analyzer_csvs"]
-    marked = [lay for lay in layouts if any((lay[0] / m).is_file() for m in _RUN_MARKERS)]
-    return (marked or layouts or [(None, Path())])[0]
+    # Stop at the first marked split: a later candidate (e.g. the archive a
+    # linked CSV points into) may hold a run file this user cannot stat.
+    marked = next((lay for lay in layouts
+                   if any((lay[0] / m).is_file() for m in _RUN_MARKERS)), None)
+    return marked or (layouts or [(None, Path())])[0]
 
 
 def _portfolio_subdir(csv_path) -> Path:

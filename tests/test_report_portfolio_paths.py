@@ -484,3 +484,69 @@ class TestRunLayoutPortability:
             assert out in batch
             assert cfg["NOISE_CSV_PATH"] == batch[out]["NOISE_CSV_PATH"] == str(
                 local_run / "noise_sample_data.csv")
+
+
+class TestRunLayoutStopsAtFirstMarkedRun:
+    """W1 (#482 review): a trade CSV that is itself a link into an archive run.
+    The local run (the path as given) holds valid settings; the archive run's
+    settings file cannot be read. The search must stop at the local run, as
+    ``main`` did, and never look at the archive's settings."""
+
+    def _linked_csv(self, tmp_path):
+        archive_run = _two_portfolio_run(tmp_path / "archive")
+        _snapshot_run(archive_run, capital=99_999.0)
+        local_run = tmp_path / "local" / "run"
+        (local_run / "analyzer_csvs" / "Portfolio_A").mkdir(parents=True)
+        _snapshot_run(local_run, capital=12_345.0)
+        csv = local_run / "analyzer_csvs" / "Portfolio_A" / f"{STRATEGY_STEM}.csv"
+        try:
+            os.symlink(archive_run / "analyzer_csvs" / "Portfolio_A" / f"{STRATEGY_STEM}.csv",
+                       csv)
+        except (OSError, NotImplementedError, AttributeError) as exc:
+            pytest.skip(f"cannot create symlinks here: {exc}")
+        return local_run, archive_run, csv
+
+    def _assert_uses_local_run(self, monkeypatch, local_run, csv):
+        assert report._run_layout(csv) == (local_run, Path("Portfolio_A"))
+        (out, _, cfg), = _capture(monkeypatch, [str(csv)])
+        assert out == str(local_run / "detailed_reports" / "Portfolio_A")
+        assert cfg["INITIAL_EQUITY"] == 12_345.0
+
+    def test_unreadable_archive_settings_mocked(self, tmp_path, monkeypatch):
+        """Works for any user (root included): checking the archive's settings
+        raises PermissionError, as stat does on a file the user cannot reach."""
+        local_run, archive_run, csv = self._linked_csv(tmp_path)
+        blocked = Path(os.path.realpath(archive_run))
+        real_is_file = Path.is_file
+
+        def is_file(self, *args, **kwargs):
+            if Path(os.path.abspath(self)).parent == blocked:
+                raise PermissionError(13, "Permission denied", str(self))
+            return real_is_file(self, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "is_file", is_file)
+        self._assert_uses_local_run(monkeypatch, local_run, csv)
+
+    @pytest.mark.skipif(os.name == "nt", reason="POSIX permission bits")
+    @pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0,
+                        reason="root ignores permission bits")
+    def test_unreadable_archive_settings_on_disk(self, tmp_path, monkeypatch):
+        """Same, with a real inaccessible file: the archive's
+        ``config_snapshot.json`` is a link into a folder with no permissions."""
+        local_run, archive_run, csv = self._linked_csv(tmp_path)
+        vault = tmp_path / "vault"
+        vault.mkdir()
+        snapshot = archive_run / "config_snapshot.json"
+        snapshot.rename(vault / "config_snapshot.json")
+        os.symlink(vault / "config_snapshot.json", snapshot)
+        vault.chmod(0)
+        try:
+            try:
+                snapshot.is_file()
+            except PermissionError:
+                pass
+            else:
+                pytest.skip("permission bits not enforced here")
+            self._assert_uses_local_run(monkeypatch, local_run, csv)
+        finally:
+            vault.chmod(0o700)
