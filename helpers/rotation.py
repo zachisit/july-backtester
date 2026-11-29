@@ -130,8 +130,12 @@ def _resolve_cash_yield(rcfg: dict, data: dict):
 def _cash_daily_series(mode, annual_rate, sweep_sym, sweep_df, all_dates) -> np.ndarray:
     """Per-master-date input for the idle-cash accrual.
 
-    * ``"fixed"``: the per-day rate ``(1 + annual) ** (1/252) - 1`` on every
-      bar after the first (``[0]`` is 0 — nothing elapses before the first bar).
+    * ``"fixed"``: the per-day rate ``(1 + annual) ** (1/252) - 1`` once per
+      trading session — on the first bar of each calendar date after the
+      first (``[0]`` is 0 — nothing elapses before the first bar). On daily
+      bars that is every bar after the first; on intraday bars the other bars
+      of a session carry 0, so a session earns one day's interest, not one
+      day's per bar (review W3).
     * ``"sweep"``: the sweep instrument's Close on each master date, NaN where
       it has no valid (positive, finite) bar. Sweep bars on dates outside the
       master calendar are ignored; their move is still captured at the next
@@ -141,7 +145,9 @@ def _cash_daily_series(mode, annual_rate, sweep_sym, sweep_df, all_dates) -> np.
     n = len(all_dates)
     if mode == "fixed":
         rates = np.zeros(n, dtype=float)
-        rates[1:] = (1.0 + annual_rate) ** (1.0 / _CASH_DAYS_PER_YEAR) - 1.0
+        days = pd.DatetimeIndex(all_dates).normalize()
+        new_session = np.asarray(days[1:] != days[:-1], dtype=bool)
+        rates[1:][new_session] = (1.0 + annual_rate) ** (1.0 / _CASH_DAYS_PER_YEAR) - 1.0
         return rates
     closes = pd.to_numeric(sweep_df["Close"], errors="coerce")
     closes = closes[np.isfinite(closes) & (closes > 0)]
@@ -313,9 +319,11 @@ def run_rotation(
     By default uninvested cash earns 0%. Two mutually exclusive ``rotation``
     keys make it earn a return (setting both raises ``ValueError``):
 
-    * ``cash_rate_annual`` — fixed annual rate, compounded per bar of the
-      master trading calendar at ``(1 + annual) ** (1/252) - 1`` (the engine's
-      short-borrow convention). Daily bars are assumed.
+    * ``cash_rate_annual`` — fixed annual rate, compounded once per trading
+      session (calendar date) of the master calendar at
+      ``(1 + annual) ** (1/252) - 1`` (the engine's short-borrow convention),
+      credited on the session's first bar — so intraday bars earn one day's
+      interest per session, not per bar.
     * ``cash_sweep_symbol`` — idle cash earns the close-to-close return of that
       instrument, whose OHLCV frame MUST be supplied in ``data`` (else
       ``ValueError``). It is removed from the tradeable universe before anything
@@ -326,7 +334,10 @@ def run_rotation(
       to the balance actually held on each gap day, credited on that bar (so a
       rebalance inside a gap is attributed correctly and the move is not lost).
       Dates before its first bar earn 0 with a one-time warning; dates after
-      its last bar earn 0.
+      its last bar earn 0. If cash spent inside a gap had already lost value,
+      the catch-up loss can leave cash negative: the loss is kept (not
+      clamped), one warning is logged and the result records
+      ``cash_shortfall_max`` / ``cash_shortfall_first_date``.
 
     Interest for master date *i* is earned on the cash balance held over it —
     on an execution day, the cash left after that day's Open fills — and is
@@ -334,15 +345,17 @@ def run_rotation(
     daily equity curve rises every day. It is not trade P&L: ``trade_log``
     Profit is unaffected and the total is reported as ``cash_interest_total``
     (plus ``cash_yield_mode``: ``"fixed"`` / ``"sweep"``). Both keys absent
-    or ``0`` / ``None`` is byte-for-byte the legacy behaviour (and the two
-    extra result keys are omitted). Drift trims are unchanged: a trim is
+    or ``0`` / ``None`` is byte-for-byte the legacy behaviour (and the
+    idle-cash result keys are omitted). Drift trims are unchanged: a trim is
     still driven only by ``drift_trim_pct``; interest simply raises equity and
     therefore every target dollar amount at the next rebalance.
 
     Returns
     -------
     dict | None
-        Pipeline-shaped result dict, or ``None`` when no trade ever closed.
+        Pipeline-shaped result dict, or ``None`` when no trade ever closed
+        (unless idle cash earns a return — then a cash-only run still returns
+        its equity curve and ``cash_interest_total``, with ``Trades == 0``).
     """
     params = dict(params or {})
     rcfg = get_rotation_config(config)
@@ -402,6 +415,12 @@ def run_rotation(
     cash_interest_total = 0.0
     sweep_last_close = None   # last valid sweep Close already accrued through
     sweep_gap_balances: list = []  # balances held over sweep-gap days, pending
+    # Funding shortfall (review W1): a sweep loss credited after a gap applies to
+    # balances held on the gap days; if that cash was spent inside the gap (at
+    # the then-unknown, lower value), cash goes negative. The loss is real, so it
+    # is kept — never clamped — but warned about once and recorded in the result.
+    cash_shortfall_max = 0.0
+    cash_shortfall_first_date = None
 
     def _sweep_interest(i: int) -> float:
         """Interest for master date *i* in sweep mode. A gap day (no valid
@@ -438,6 +457,7 @@ def run_rotation(
         execution — i.e. interest for an execution day is earned on the cash
         left idle after that day's Open fills."""
         nonlocal cash, accrued_upto, cash_interest_total
+        nonlocal cash_shortfall_max, cash_shortfall_first_date
         for i in range(accrued_upto, stop):
             if cash_mode == "fixed":
                 interest = cash * cash_series[i]
@@ -446,6 +466,18 @@ def run_rotation(
             cash += interest
             cash_interest_total += interest
             cash_path[i] = cash
+            if interest < 0 and cash < -(1e-6 + 1e-9 * initial_capital):
+                if cash_shortfall_first_date is None:
+                    cash_shortfall_first_date = all_dates[i]
+                    logger.warning(
+                        "[WARNING] rotation.cash_sweep_symbol '%s': a sweep loss "
+                        "credited on %s left cash at %.2f — cash spent during a "
+                        "sweep-price gap had already lost value. The loss is kept "
+                        "(cash is negative until the next sale); see "
+                        "cash_shortfall_max in the result.",
+                        sweep_sym, all_dates[i], cash,
+                    )
+                cash_shortfall_max = max(cash_shortfall_max, float(-cash))
         accrued_upto = max(accrued_upto, stop)
 
     def _mtm(date, col: str = "Close") -> float:
@@ -798,8 +830,11 @@ def run_rotation(
         _do_close_mtm(sym, terminal_date)
 
     pnl_list = [t["Profit"] for t in trade_log]
-    if not pnl_list:
+    if not pnl_list and not cash_mode:
         return None
+    # With idle cash earning a return (review W2), a run that never trades still
+    # has a result: the cash-only equity curve and the interest it earned. Trade
+    # statistics keep calculate_advanced_metrics' no-trade defaults.
 
     # --- Daily mark-to-market equity curve ----------------------------------
     # cash + live position MTM only change at rebalance dates, so each daily
@@ -818,7 +853,11 @@ def run_rotation(
         # Interest is NOT trade P&L: it is in cash / the equity curve / pnl_percent,
         # never in trade_log Profit or trade_pnl_list.
         extra = {"cash_interest_total": cash_interest_total,
-                 "cash_yield_mode": cash_mode}
+                 "cash_yield_mode": cash_mode,
+                 "cash_shortfall_max": cash_shortfall_max,
+                 "cash_shortfall_first_date": (cash_shortfall_first_date.isoformat()
+                                               if cash_shortfall_first_date is not None
+                                               else None)}
 
     return {
         **extra,

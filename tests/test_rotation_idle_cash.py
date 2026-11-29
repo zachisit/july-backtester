@@ -365,3 +365,93 @@ class TestConfig:
             assert res2["cash_interest_total"] > 0
         finally:
             _registry._REGISTRY.pop(name, None)
+
+
+# ---------------------------------------------------------------------------
+# Review fixes (WhizIkem, PR #518): W1 shortfall, W2 cash-only, W3 intraday
+# ---------------------------------------------------------------------------
+class TestReviewFixes:
+    def _gap_spend(self, caplog):
+        """Sweep flat at 100 then 99.5 from idx 32; bars 29-31 missing; the
+        only buy (top_n=1, equal weight -> all cash) fills at idx 31, inside
+        the gap. The loss for gap days 29-30 lands on cash that was spent."""
+        data = _two_fund_universe()
+        c = np.full(60, 100.0)
+        c[32:] = 99.5
+        sw = _make_df(c)
+        data["SWEEP"] = sw.drop(sw.index[29:32])
+        with caplog.at_level(logging.WARNING, logger="helpers.rotation"):
+            res = rotation.run_rotation(data, _rank_from(data["A"].index[30]),
+                                        _cfg(cash_sweep_symbol="SWEEP", drift_trim_pct=10.0))
+        return data, res
+
+    def test_w1_gap_spend_shortfall_kept_warned_and_recorded(self, caplog):
+        data, res = self._gap_spend(caplog)
+        (trade,) = res["trade_log"]
+        tl = res["portfolio_timeline"].to_numpy()
+        closes = data["A"]["Close"].to_numpy()
+        assert tl[31] - trade["Shares"] * closes[31] == pytest.approx(0.0, abs=1e-6)
+        # Loss attributed to the two gap days the cash was actually held.
+        g = 0.995 ** (1 / 4) - 1
+        B = tl[28]
+        expected = 0.0
+        for bal in (B, B, 0.0, 0.0):                # balances held over idx 29-32
+            expected += (bal + expected) * g
+        cash32 = tl[32] - trade["Shares"] * closes[32]
+        assert cash32 == pytest.approx(expected, rel=1e-9)
+        assert cash32 < 0                           # kept, never clamped
+        assert res["cash_shortfall_max"] == pytest.approx(-cash32, rel=1e-9)
+        assert res["cash_shortfall_first_date"] == data["A"].index[32].isoformat()
+        warns = [r for r in caplog.records if "left cash at" in r.getMessage()]
+        assert len(warns) == 1
+
+    def test_w1_no_shortfall_reports_zero(self):
+        data = _two_fund_universe()
+        data["SWEEP"] = _sweep_df()
+        res = rotation.run_rotation(data, _rank_from(data["A"].index[30]),
+                                    _cfg(cash_sweep_symbol="SWEEP"))
+        assert res["cash_shortfall_max"] == 0.0
+        assert res["cash_shortfall_first_date"] is None
+
+    @staticmethod
+    def _never(data, rebalance_date, **kw):
+        return {}
+
+    def test_w2_cash_only_fixed_rate_returns_result(self):
+        data = _two_fund_universe()
+        res = rotation.run_rotation(data, self._never, _cfg(cash_rate_annual=0.05))
+        assert res is not None
+        tl = res["portfolio_timeline"].to_numpy()
+        assert len(tl) == len(data["A"])
+        for i in range(len(tl)):
+            assert tl[i] == pytest.approx(C0 * (1 + DAILY_5PCT) ** i, rel=1e-12)
+        assert res["cash_interest_total"] == pytest.approx(tl[-1] - C0, rel=1e-12)
+        assert res["pnl_percent"] == pytest.approx(tl[-1] / C0 - 1, rel=1e-12)
+        assert res["Trades"] == 0
+        assert res["trade_log"] == [] and res["trade_pnl_list"] == []
+        assert res["cash_yield_mode"] == "fixed"
+
+    def test_w2_cash_only_sweep_returns_result(self):
+        data = _two_fund_universe()
+        data["SWEEP"] = _sweep_df()
+        res = rotation.run_rotation(data, self._never, _cfg(cash_sweep_symbol="SWEEP"))
+        s = data["SWEEP"]["Close"].to_numpy()
+        assert res["portfolio_timeline"].iloc[-1] == pytest.approx(C0 * s[-1] / s[0], rel=1e-12)
+        assert res["Trades"] == 0
+
+    def test_w2_legacy_no_trade_run_still_none(self):
+        assert rotation.run_rotation(_two_fund_universe(), self._never, _cfg()) is None
+
+    def test_w3_intraday_accrues_once_per_session(self):
+        # Two sessions of 300 one-minute bars each.
+        d1 = pd.date_range("2024-01-02 14:30", periods=300, freq="min")
+        d2 = pd.date_range("2024-01-03 14:30", periods=300, freq="min")
+        idx = d1.append(d2)
+        data = {"A": _make_df(np.full(len(idx), 100.0), index=idx)}
+        # A late buy (signal idx 450 -> fill 451) so a trade exists either way.
+        res = rotation.run_rotation(data, _rank_from(idx[450]),
+                                    _cfg(cash_rate_annual=0.05, rebalance_days=50))
+        tl = res["portfolio_timeline"].to_numpy()
+        assert np.all(tl[:300] == C0)                       # session 1: no day elapsed
+        assert np.all(tl[300:451] == pytest.approx(C0 * (1 + DAILY_5PCT), rel=1e-12))
+        assert res["cash_interest_total"] == pytest.approx(C0 * DAILY_5PCT, rel=1e-12)
