@@ -528,6 +528,11 @@ CONFIG = {
         "rebalance_schedule": None,  # None = every rebalance_days bars (default) |
                                    #   "month_end" | "quarter_end" (last trading day of
                                    #   Mar/Jun/Sep/Dec) | explicit list of signal dates
+                                   #   (a date with no time = that whole day: snaps to the
+                                   #   day's last bar, also on intraday data).
+                                   #   Non-default schedules hold CASH until the first
+                                   #   scheduled fill, and the regime gate is checked only
+                                   #   on signal dates. See helpers/rotation.build_rebalance_dates
         "weighting": "equal",      # "equal" (1/top_n) | "fixed_alloc" (allocation_per_trade)
         "sell_buffer_rank": 0,     # hysteresis: keep a holding while its rank
                                    #   <= top_n + sell_buffer_rank (reduces churn)

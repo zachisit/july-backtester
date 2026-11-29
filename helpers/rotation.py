@@ -71,7 +71,9 @@ logger = logging.getLogger(__name__)
 
 
 # ---------------------------------------------------------------------------
-# Config defaults (mirrored in config.py SECTION 30 / config_validator.KNOWN_KEYS)
+# Config defaults (mirrored in config.py SECTION 30). Only the top-level "rotation"
+# key is in config_validator.KNOWN_KEYS; its sub-keys are checked against this dict
+# by validate_rotation_config() (at config load and again in run_rotation).
 # ---------------------------------------------------------------------------
 _DEFAULT_ROTATION = {
     "enabled": False,
@@ -93,6 +95,33 @@ _DEFAULT_ROTATION = {
 # shortfall and far above FP residue at any scale.
 def _over_budget(cost: float, cash: float) -> bool:
     return cost - cash > 1e-6 + 1e-9 * abs(cash)
+
+
+def validate_rotation_config(rotation_cfg) -> list[str]:
+    """Static checks on a ``config["rotation"]`` sub-dict, needing no data.
+
+    Returns warning strings for (a) sub-keys that are not in :data:`_DEFAULT_ROTATION`
+    (a typo such as ``rebalance_shedule`` would otherwise silently fall back to the
+    21-bar stride) and (b) a ``rebalance_schedule`` value that
+    :func:`build_rebalance_dates` would reject. Used by
+    ``helpers.config_validator.validate_config`` so these fail at config load,
+    including under ``--dry-run``.
+    """
+    import difflib
+    out: list[str] = []
+    if not isinstance(rotation_cfg, dict):
+        return out
+    for key in rotation_cfg:
+        if key not in _DEFAULT_ROTATION:
+            close = difflib.get_close_matches(str(key), list(_DEFAULT_ROTATION), n=1, cutoff=0.6)
+            hint = f" -- did you mean 'rotation.{close[0]}'?" if close else ""
+            out.append(f"WARNING: unrecognised rotation sub-key 'rotation.{key}'{hint}")
+    sched = rotation_cfg.get("rebalance_schedule")
+    try:
+        _check_schedule_spec(sched)
+    except ValueError as exc:
+        out.append(f"WARNING: {exc}")
+    return out
 
 
 def get_rotation_config(config: dict) -> dict:
@@ -130,6 +159,41 @@ WEIGHTING_SCHEMES: dict[str, Callable] = {
 # Rebalance calendar
 # ---------------------------------------------------------------------------
 _CALENDAR_SCHEDULES = {"month_end": (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12), "quarter_end": (3, 6, 9, 12)}
+_KEY = "rotation.rebalance_schedule"
+
+
+def _check_schedule_spec(schedule) -> None:
+    """Raise ``ValueError`` for a schedule that can never be valid, whatever the data:
+    an unknown name, a scalar date (must be a list), an empty list, or a None/NaT/
+    unparseable entry. Data-dependent problems (dates outside the data) are handled
+    in :func:`build_rebalance_dates`."""
+    if schedule is None:
+        return
+    if isinstance(schedule, str):
+        if schedule not in _CALENDAR_SCHEDULES:
+            raise ValueError(
+                f"{_KEY} {schedule!r} is not recognised; use None, "
+                f"{sorted(_CALENDAR_SCHEDULES)} or a list of dates"
+            )
+        return
+    if isinstance(schedule, (pd.Timestamp, np.datetime64)) or hasattr(schedule, "year") \
+            or not hasattr(schedule, "__iter__"):
+        raise ValueError(
+            f"{_KEY} got a single {type(schedule).__name__} ({schedule!r}); an explicit "
+            f"schedule must be a list of dates, e.g. [{str(schedule)!r}]"
+        )
+    entries = list(schedule)
+    if not entries:
+        raise ValueError(f"{_KEY} is an empty list: no rebalance would ever run (use None for the default stride)")
+    for raw in entries:
+        if raw is None:
+            raise ValueError(f"{_KEY} contains None; every entry must be a date")
+        try:
+            d = pd.Timestamp(raw)
+        except (ValueError, TypeError) as exc:
+            raise ValueError(f"{_KEY} entry {raw!r} is not a date") from exc
+        if pd.isna(d):
+            raise ValueError(f"{_KEY} contains a missing date (NaT); every entry must be a date")
 
 
 def build_rebalance_dates(data: dict, rebalance_days: int, schedule=None) -> list:
@@ -145,13 +209,38 @@ def build_rebalance_dates(data: dict, rebalance_days: int, schedule=None) -> lis
       calendar month / of Mar, Jun, Sep, Dec. Calendar rules suit strategies
       whose holdings are re-formed on a calendar (index-style quarterly
       reconstitution); a trading-day stride drifts against the calendar.
-    * ``schedule=[dates]``: explicit signal dates. Each is snapped to the last
-      trading date on or before it; dates before the first bar are dropped and
-      duplicates collapse. ``rebalance_days`` is ignored for both non-stride modes.
+    * ``schedule=[dates]``: explicit signal dates. An entry with no time
+      component (``"2020-03-31"``, or a Timestamp at exactly midnight) means that
+      whole calendar day and snaps to the **last bar on or before the end of that
+      day**, so on intraday data it lands on that day's final bar, matching the
+      calendar modes. An entry with a time snaps to the last bar at or before that
+      instant. Dates before the first bar are dropped and dates after the last bar
+      collapse onto the terminal bar; both are logged at WARNING. Duplicates
+      collapse and the result is sorted. ``rebalance_days`` is ignored by both
+      non-stride modes.
 
-    A signal on the final bar executes nothing (there is no next bar), so a
-    calendar period whose last date is the data's last bar is a harmless no-op.
+    Return contract
+        A sorted list of calendar timestamps. **The final element may be the
+        data's terminal bar rather than a calendar period end.** If the data ends
+        mid-period, the calendar modes return that partial period's last bar (data
+        ending 2020-12-15 -> ``[..., 2020-09-30, 2020-12-15]``). Inside
+        :func:`run_rotation` a signal on the terminal bar executes nothing (there is
+        no next bar), so it is a harmless no-op there. Other consumers should drop
+        an element equal to the last bar if they need true period ends.
+
+    Calendar caveat
+        The calendar is the *union* of every symbol's index, so a single stray
+        non-session bar (e.g. a Sunday print on one symbol) becomes a trading date.
+        Calendar modes take each period's *maximum* date, so such a bar defines the
+        period end, and ``rank_fn`` is called on a date most symbols lack. Clean or
+        session-align mixed books (e.g. futures + equities) before using a calendar
+        schedule.
+
+    Raises
+        ``ValueError`` for an unknown name, a scalar date, an empty list, a
+        None/NaT/unparseable entry, or a tz-aware date on a tz-naive calendar.
     """
+    _check_schedule_spec(schedule)
     all_dates: set = set()
     for df in data.values():
         if df is not None and not df.empty:
@@ -169,27 +258,43 @@ def build_rebalance_dates(data: dict, rebalance_days: int, schedule=None) -> lis
 
     cal = pd.DatetimeIndex(trading_dates)
     if isinstance(schedule, str):
-        months = _CALENDAR_SCHEDULES.get(schedule)
-        if months is None:
-            raise ValueError(
-                f"rotation.rebalance_schedule {schedule!r} is not recognised; use None, "
-                f"{sorted(_CALENDAR_SCHEDULES)} or a list of dates"
-            )
+        months = _CALENDAR_SCHEDULES[schedule]
         last_of_month = pd.Series(cal, index=cal).groupby([cal.year, cal.month]).max()
         return [d for d in last_of_month.tolist() if d.month in months]
 
-    out: list = []
+    one_day = pd.Timedelta(days=1)
+    last = cal[-1]
+    out: set = set()
+    before, after = [], []
     for raw in schedule:
         d = pd.Timestamp(raw)
-        if cal.tz is not None and d.tz is None:
-            d = d.tz_localize(cal.tz)
-        i = cal.searchsorted(d, side="right") - 1
+        if d.tz is not None and cal.tz is None:
+            raise ValueError(
+                f"{_KEY} entry {raw!r} is tz-aware but the data calendar is tz-naive; "
+                f"pass naive dates (they are read in the data's own clock)"
+            )
+        if cal.tz is not None:
+            d = d.tz_localize(cal.tz) if d.tz is None else d.tz_convert(cal.tz)
+        whole_day = d == d.normalize()
+        if whole_day:
+            i = cal.searchsorted(d + one_day, side="left") - 1
+            beyond = d.normalize() > last.normalize()
+        else:
+            i = cal.searchsorted(d, side="right") - 1
+            beyond = d > last
         if i < 0:
+            before.append(str(raw))
             continue
-        snapped = cal[i]
-        if not out or snapped != out[-1]:
-            out.append(snapped)
-    return sorted(set(out))
+        if beyond:
+            after.append(str(raw))
+        out.add(cal[i])
+    if before:
+        logger.warning("[WARNING] %s: %d date(s) before the first bar were dropped: %s", _KEY, len(before), before)
+    if after:
+        logger.warning(
+            "[WARNING] %s: %d date(s) after the last bar (%s) collapse onto the terminal bar, "
+            "where a signal executes nothing: %s", _KEY, len(after), last, after)
+    return sorted(out)
 
 
 # ---------------------------------------------------------------------------
@@ -268,7 +373,11 @@ def run_rotation(
         whatever :func:`helpers.instruments.resolve_instrument` consumes.
     regime_gate : Callable, optional
         ``regime_gate(data, rebalance_date) -> bool``. When it returns ``False``
-        the book is fully liquidated to cash for that rebalance (risk-off).
+        the book is fully liquidated to cash for that rebalance (risk-off). The
+        gate is evaluated **only on signal dates**, so ``rotation.rebalance_schedule``
+        also sets the risk-off cadence: under ``"quarter_end"`` a gate that turns
+        off in early April is first acted on at the June quarter-end signal (fill on
+        the next bar). There is no separate gate cadence.
     params : dict, optional
         Static kwargs forwarded to ``rank_fn``.
 
@@ -276,6 +385,21 @@ def run_rotation(
     -------
     dict | None
         Pipeline-shaped result dict, or ``None`` when no trade ever closed.
+
+    Notes
+    -----
+    Cash before the first signal: the book is formed at the first signal's fill.
+    Under the default stride the first signal is the first bar, so the book is
+    invested from bar 2. Under a calendar or explicit schedule the run **holds
+    cash, at ``initial_capital``, until the first scheduled fill** (e.g. a
+    ``quarter_end`` run starting 1 Jan is flat until the first bar after 31 Mar).
+    That flat stretch is part of the returned timeline, so it feeds CAGR, Sharpe,
+    benchmark comparisons and any WFA in-sample window. This is the intended
+    index-style semantics.
+
+    A non-default schedule that resolves to **no executable signal** (every
+    date on or after the final bar) logs a WARNING and returns ``None``. A
+    malformed schedule raises ``ValueError`` (see :func:`build_rebalance_dates`).
     """
     params = dict(params or {})
     rcfg = get_rotation_config(config)
@@ -303,9 +427,21 @@ def run_rotation(
     # Per-symbol instrument metadata (tested cost/accounting primitives).
     insts = {sym: _inst.resolve_instrument(sym, config) for sym in data}
 
+    for msg in validate_rotation_config(config.get("rotation") or {}):
+        logger.warning("[WARNING] %s", msg.removeprefix("WARNING: "))
+
     rebalance_dates = build_rebalance_dates(data, rebalance_days, rebalance_schedule)
     if not rebalance_dates:
         return None
+    if rebalance_schedule is not None:
+        last_bar = max(d for df in data.values() if df is not None and not df.empty for d in df.index)
+        if not any(d < last_bar for d in rebalance_dates):
+            logger.warning(
+                "[WARNING] %s=%r resolves to no executable signal: every date is on or after "
+                "the final bar (%s), so the run cannot trade. Returning None; this is a "
+                "schedule/config problem, not a strategy with no trades.",
+                _KEY, rebalance_schedule, last_bar)
+            return None
 
     # Master daily calendar for the equity curve.
     all_dates = sorted({d for df in data.values()
@@ -709,7 +845,7 @@ def _build_daily_timeline(data, insts, snapshots, all_dates) -> pd.Series:
     for i, d in enumerate(dates):
         si = pos[i]
         if si < 0:
-            continue  # before the first rebalance (shouldn't happen: rebal[0]==dates[0])
+            continue  # unreachable: the seed snapshot at all_dates[0] covers days before the first fill (calendar/explicit schedules start in cash)
         _, cash, holdings = snapshots[si]
         val = cash
         for sym, shares in holdings.items():
