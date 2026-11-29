@@ -184,7 +184,8 @@ def test_exit_and_entry_bar_recorded_post_trade_at_close():
 # --- (c) non-finite prices are never a mark (#494 review W3) ---------------
 
 def _inf_book(open_d3=np.nan, close_d2=120.0, idx_drop=None):
-    aaa = _frame([100, 100, 100, 100, 100, 100], [100, 100, close_d2, 200, 100, 100])
+    # Float prices: pandas 3 refuses to write inf into an int64 column (#527).
+    aaa = _frame([100.0] * 6, [100.0, 100.0, close_d2, 200.0, 100.0, 100.0])
     aaa.loc[_IDX[3], "Open"] = open_d3
     bbb = _frame([50] * 6, [50] * 6)
     return _run({"AAA": aaa, "BBB": bbb},
@@ -212,7 +213,8 @@ def test_open_entry_falls_back_past_an_infinite_prior_close():
 def _futures_book(open_d3):
     # AAA is a future (point_value 1, initial margin) held from d1; BBB an
     # equity sized at the d3 open from equity that includes AAA's mark.
-    aaa = _frame([100, 100, 100, 100, 100, 100], [100, 100, 120, 200, 100, 100])
+    # Float prices: pandas 3 refuses to write inf into an int64 column (#527).
+    aaa = _frame([100.0] * 6, [100.0, 100.0, 120.0, 200.0, 100.0, 100.0])
     aaa.loc[_IDX[3], "Open"] = open_d3
     bbb = _frame([50] * 6, [50] * 6)
     signals = {s: pd.Series(v, index=_IDX, dtype=int) for s, v in
