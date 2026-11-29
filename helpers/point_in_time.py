@@ -871,6 +871,12 @@ PIT_PARQUET_SECURITY_OVERRIDES: dict[str, list[tuple[str, str, str]]] = {
     "ARNC": [("2004-01-01", "2020-04-01", "HWM")],        # Alcoa Inc -> Arconic -> Howmet
     "CBS": [(*_ALL, "PSKY")],                              # CBS -> ViacomCBS -> Paramount
     "VIAC": [(*_ALL, "PSKY")],
+    # Paramount Global traded as PARA 2022-02-16..2025-08-06, then became
+    # Paramount Skydance (PSKY, now SKYD). Bare PARA.parquet is the company
+    # that renamed BNZI -> PARA in 2026 (norgate-data#53); #523's rule that a
+    # rename target's bare file is no candidate before its rename date leaves
+    # the S&P spell unresolved without this.
+    "PARA": [("2022-02-16", "2025-08-08", "PSKY")],
     "CR": [("2004-01-01", "2023-04-03", "CXT")],          # Crane Co (pre-split) -> Crane NXT
     "FI": [(*_ALL, "FISV")],
     "HCP": [(*_ALL, "DOC")],                               # HCP -> Healthpeak -> DOC
@@ -894,6 +900,12 @@ PIT_PARQUET_SECURITY_OVERRIDES: dict[str, list[tuple[str, str, str]]] = {
     # tenure, but the corpus has no ATGE file and bare DV is DoubleVerify (2021+).
     # The history lives in DV-201705 (norgate-data#52); this needs that file.
     "ATGE": [("2004-01-01", "2017-05-23", "DV-201705")],
+    # Bed Bath & Beyond traded as BBBY until its 2023 bankruptcy; its history is
+    # BBBYQ-202309. Beyond Inc. (Overstock) took BBBY in 2025-08 and renamed it
+    # NXH, and _renames.json bounds that rename by old_since 2025-08-29, so
+    # without this the 2004-2017 S&P / NQ100 spells are unresolved, not wrong
+    # (#523; before #523 they silently traded NXH).
+    "BBBY": [("2004-01-01", "2023-09-29", "BBBYQ-202309")],
     # BK -> BNY (2026-05-21). Needed while the corpus held the rename as two
     # files (norgate-data#16); once repaired, BNY holds BK's whole history and
     # _renames.json resolves earlier dates too, so this stays correct either way.
@@ -907,14 +919,145 @@ PIT_PARQUET_SECURITY_OVERRIDES: dict[str, list[tuple[str, str, str]]] = {
 PIT_RESOLUTION_LAG_DAYS = 10
 
 
-def load_corpus_renames(config: dict | None) -> dict[str, str]:
-    """``{retired ticker: security that now holds its history}`` from the corpus.
+def _parse_day(value):
+    """``"YYYY-MM-DD"`` -> Timestamp; anything else -> ``None``."""
+    import pandas as pd
+
+    try:
+        return pd.Timestamp(str(value)[:10]) if value else None
+    except (TypeError, ValueError):
+        return None
+
+
+class CorpusRenames(dict):
+    """The corpus's ``_renames.json``, as both an undated and a dated map.
+
+    The ``dict`` itself is the **undated forward map** ``{retired ticker:
+    security that now holds its history}`` with chains followed. It answers
+    "where does this *file* live now", which is what step 0 of
+    :func:`resolve_security_id` asks of an override's target (``PSKY -> SKYD``,
+    ``IAC -> PPLI``): that target names a security, not a roster string, so its
+    lookup carries no date (#523 review).
+
+    :meth:`successor_on` answers the other question, step 2's "which file holds
+    what the roster meant by ticker T on date D". Since
+    zachisit/july-backtester-norgate-data#60 each entry records ``old_since``,
+    the day the renaming company took OLD (``null`` = it held OLD from the
+    start). ``OLD -> NEW`` applies only on ``old_since <= D < date + lag``.
+    Before ``old_since`` another company held OLD (``BBBY -> NXH`` is Beyond
+    Inc.'s 2026 rename; 1992-2023 BBBY is Bed Bath & Beyond). The lag is the
+    same index-date tolerance steps 1-3 use: an index change is often dated a
+    few days after the last trade under the old ticker, whose file the merge
+    deleted.
+
+    **Chains** (``A -> B`` then ``B -> C``): the second hop applies only if it
+    is dated after the first and its ``old_since`` is null or on or before the
+    first hop's ``date``, i.e. the same company still held B. Otherwise someone
+    took B later and its rename is not this file's (norgate-data#61 review).
+
+    **Pre-#60 entries** (no ``old_since`` key, or unparseable dates) keep
+    today's behaviour exactly: unbounded, chained unconditionally, and their
+    targets are not screened by :meth:`target_since`. The loader warns once.
+    """
+
+    def __init__(self, entries=()):
+        super().__init__()
+        self.entries: list[dict] = []
+        for e in entries:
+            try:
+                old, new = str(e["old"]).strip().upper(), str(e["new"]).strip()
+            except (KeyError, TypeError):
+                continue
+            date = _parse_day(e.get("date"))
+            dated = "old_since" in e and date is not None
+            old_since = _parse_day(e.get("old_since")) if dated else None
+            if dated and e.get("old_since") is not None and old_since is None:
+                dated = False                     # malformed bound: treat as pre-#60
+            self.entries.append({"old": old, "new": new, "raw_date": str(e.get("date", "")),
+                                 "date": date, "old_since": old_since, "dated": dated})
+        self.legacy_count = sum(1 for e in self.entries if not e["dated"])
+        # The forward map, built exactly as before #523 (latest entry per OLD
+        # wins), except that a dated later hop must pass the same-holder check.
+        latest: dict[str, dict] = {}
+        for e in sorted(self.entries, key=lambda e: e["raw_date"]):
+            latest[e["old"]] = e
+        for old, first in latest.items():
+            self[old] = self._follow(first, {old})
+        # Rule 3 (#523): a bare file that a dated rename created is not that
+        # ticker's file before the rename date (``GREE -> VIP`` made VIP.parquet
+        # Greenidge; 2013-2015 VIP is VimpelCom). Stamped targets (stale
+        # duplicates, ``SEE -> SEE-202604``) are not bare files.
+        from helpers.rule_based_universe import parse_security
+
+        self._target_since: dict[str, object] = {}
+        for e in self.entries:
+            if e["dated"] and parse_security(e["new"].upper())[1] is None:
+                key = e["new"].upper()
+                if key not in self._target_since or e["date"] > self._target_since[key]:
+                    self._target_since[key] = e["date"]
+
+    def _next_hop(self, target: str, prev: dict):
+        """The entry that moved the file under *target* on, after *prev* put it there."""
+        cands = [e for e in self.entries if e["old"] == target.upper()]
+        if not cands:
+            return None
+        if not prev["dated"] or all(not e["dated"] for e in cands):
+            # pre-#60 semantics: the latest entry for that ticker, unconditionally
+            return sorted(cands, key=lambda e: e["raw_date"])[-1]
+        since = prev["date"]
+        later = [e for e in cands
+                 if not e["dated"]
+                 or (e["date"] > since and (e["old_since"] is None or e["old_since"] <= since))]
+        return min(later, key=lambda e: e["raw_date"]) if later else None
+
+    def _follow(self, first: dict, seen: set) -> str:
+        hop, target = first, first["new"]
+        while target.upper() not in seen:
+            nxt = self._next_hop(target, hop)
+            if nxt is None:
+                break
+            seen.add(target.upper())
+            hop, target = nxt, nxt["new"]
+        return target
+
+    def successor_on(self, ticker: str, when, lag_days: int) -> str | None:
+        """The file holding what *ticker* meant on *when* (step 2), or ``None``."""
+        import pandas as pd
+
+        old = str(ticker).strip().upper()
+        cands = [e for e in self.entries if e["old"] == old]
+        if not cands:
+            return None
+        if all(not e["dated"] for e in cands):
+            return self.get(old)                  # pre-#60: today's undated map
+        lag = pd.Timedelta(days=lag_days)
+        hits = [e for e in cands
+                if not e["dated"]
+                or ((e["old_since"] is None or e["old_since"] <= when) and when < e["date"] + lag)]
+        strict = [e for e in hits if not e["dated"] or when < e["date"]]
+        pick = strict or hits
+        if len(pick) != 1:
+            # none covers the date, or the corpus records overlapping tenures
+            # for one ticker: refuse rather than pick a company
+            return None
+        return self._follow(pick[0], {old})
+
+    def target_since(self, security: str):
+        """Date a dated rename created bare file *security*, else ``None``."""
+        return self._target_since.get(str(security).upper())
+
+
+def load_corpus_renames(config: dict | None) -> CorpusRenames:
+    """The corpus's ``_renames.json`` as a :class:`CorpusRenames`.
 
     The parquet corpus records every ticker it retired in ``_renames.json``
     (zachisit/july-backtester-norgate-data#16, #18): a rename merges the history
     under the new ticker (``BK -> BNY``), and a stale duplicate maps to its dated
-    security (``SEE -> SEE-202604``). Chains are followed to the end
-    (``A -> B``, ``B -> C`` gives ``A -> C``). Absent or unreadable file -> ``{}``.
+    security (``SEE -> SEE-202604``). Chains are followed (``A -> B``, ``B -> C``
+    gives ``A -> C``, subject to the same-holder check). Absent or unreadable
+    file -> empty. A file whose entries predate ``old_since``
+    (norgate-data#60) logs ONE warning here and resolves as it did before #523.
+
     This is a **storage-location map**, not membership data. The dated roster is
     still the sole authority for whether the company belongs to the index on a
     date. Resolving a 2010 ``BK`` row to ``BNY.parquet`` does not put the future
@@ -929,16 +1072,18 @@ def load_corpus_renames(config: dict | None) -> dict[str, str]:
         with open(path, encoding="utf-8") as fh:
             entries = json.load(fh)
     except (OSError, ValueError):
-        return {}
-    direct = {str(e["old"]).upper(): str(e["new"]) for e in sorted(entries, key=lambda e: e.get("date", ""))}
-    out = {}
-    for old in direct:
-        seen, target = {old}, direct[old]
-        while target.upper() in direct and target.upper() not in seen:
-            seen.add(target.upper())
-            target = direct[target.upper()]
-        out[old] = target
-    return out
+        return CorpusRenames()
+    if not isinstance(entries, list):
+        return CorpusRenames()
+    renames = CorpusRenames(entries)
+    if renames.legacy_count:
+        logger.warning(
+            "%s: %d of %d rename(s) have no usable 'old_since' (pre norgate-data#60 format). "
+            "Those resolve undated, as before #523: a ticker another company held "
+            "earlier can resolve to the renamed company. Backfill the corpus with "
+            "norgate-data's scripts/rename_tenure.py.",
+            path, renames.legacy_count, len(renames.entries))
+    return renames
 
 
 def _ticker_spellings(ticker: str) -> list[str]:
@@ -961,35 +1106,45 @@ def _describe(candidates) -> list[str]:
     return [f"{sec} [{first.date()} .. {last.date()}]" for sec, first, last, _ in sorted(set(candidates))]
 
 
-def _resolve_bare(bare: str, when, candidate_map: dict, lag_days: int):
+def _resolve_bare(bare: str, when, candidate_map: dict, lag_days: int, renames=None):
     """Resolve one bare ticker on one date. Returns ``(security | None, candidates)``.
 
     The original #407 rule -- one covering span wins; several covering spans go
     to the ticker-tenure tie-break -- plus the lag window for a lone near-miss.
+    With *renames* (a :class:`CorpusRenames`), a bare file that a dated rename
+    created is no candidate more than ``lag_days`` before that rename (#523).
     """
     import pandas as pd
 
-    candidates = candidate_map.get(bare, [])
+    candidates = all_candidates = candidate_map.get(bare, [])
     if not candidates:
         return None, []
+    if isinstance(renames, CorpusRenames):
+        lag = pd.Timedelta(days=lag_days)
+        candidates = [c for c in candidates
+                      if c[0].upper() != bare.upper()
+                      or (since := renames.target_since(c[0])) is None
+                      or when >= since - lag]
+        if not candidates:
+            return None, all_candidates
 
     covering = [c for c in candidates if c[1] <= when <= c[2]]
     if len(covering) == 1:
-        return covering[0][0], candidates
+        return covering[0][0], all_candidates
     if covering:
         # Several spans cover the date -- decide by ticker tenure.
         eligible = [c for c in covering if c[3] >= when]
         if not eligible:
-            return None, candidates
+            return None, all_candidates
         earliest = min(c[3] for c in eligible)
         winners = [c[0] for c in eligible if c[3] == earliest]
-        return (winners[0] if len(winners) == 1 else None), candidates
+        return (winners[0] if len(winners) == 1 else None), all_candidates
 
     lag = pd.Timedelta(days=lag_days)
     near = [c for c in candidates if c[1] - lag <= when <= c[2] + lag]
     if len(near) == 1:
-        return near[0][0], candidates
-    return None, candidates
+        return near[0][0], all_candidates
+    return None, all_candidates
 
 
 def resolve_security_id(ticker: str, date, candidate_map: dict,
@@ -1010,11 +1165,16 @@ def resolve_security_id(ticker: str, date, candidate_map: dict,
     1. **The raw roster ticker**, in its own spelling and then the other
        share-class punctuation (``BRK.B`` / ``BRK-B``). The ticker the roster
        used *on that date* is the strongest evidence of which security it was.
+       A bare file that a dated corpus rename created (``GREE -> VIP``) is not
+       a candidate more than ``lag_days`` before that rename (#523).
     2. **The corpus's own storage-location map** (``_renames.json``, see
        :func:`load_corpus_renames`): a ticker the corpus retired resolves to the
        security/file that now holds its history -- the data source's record, so
-       it outranks the hand-kept alias table below. The dated roster still
-       controls membership; this step never adds a member.
+       it outranks the hand-kept alias table below. With a
+       :class:`CorpusRenames`, only inside the renaming company's tenure of
+       the old ticker: ``old_since <= date < rename date + lag_days`` (#523).
+       Step 0's lookup of an override's target stays undated. The dated roster
+       still controls membership; this step never adds a member.
     3. **The PIT_TICKER_NORMALISATION alias, only if (1) and (2) failed**, preferring the
        target's *live bare file*: Norgate back-fills a renamed security's whole
        history under its current ticker, so ``SYMC`` lives in ``GEN.parquet``.
@@ -1054,13 +1214,17 @@ def resolve_security_id(ticker: str, date, candidate_map: dict,
 
     # 1. raw roster ticker, both share-class spellings
     for bare in _ticker_spellings(raw):
-        sec, cands = _resolve_bare(bare, when, candidate_map, lag_days)
+        sec, cands = _resolve_bare(bare, when, candidate_map, lag_days, corpus_renames)
         seen += cands
         if sec is not None:
             return sec, _describe(seen)
 
-    # 2. the corpus's own record of tickers it retired
-    successor = (corpus_renames or {}).get(raw)
+    # 2. the corpus's own record of tickers it retired, inside the tenure of
+    #    the company that renamed it (old_since <= when < date + lag, #523)
+    if isinstance(corpus_renames, CorpusRenames):
+        successor = corpus_renames.successor_on(raw, when, lag_days)
+    else:
+        successor = (corpus_renames or {}).get(raw)
     if successor:
         bare = parse_security(successor)[0]
         exact = [c for c in candidate_map.get(bare, []) if c[0] == successor]
