@@ -206,7 +206,12 @@ class TestCurveScaleGuard:
 
     def test_missing_profit_column_keeps_curve(self, tmp_path):
         trades = pd.DataFrame([{"Symbol": "AAA", "EntryPrice": 100.0, "Shares": 10}])
-        assert self._fallback(tmp_path, self._curve(1.0, 1.5), trades) == pytest.approx(1.0)
+        assert self._fallback(tmp_path, self._curve(1_000.0, 1_500.0), trades) == pytest.approx(1_000.0)
+
+    def test_missing_profit_column_cannot_verify_small_curve(self, tmp_path, capsys):
+        trades = pd.DataFrame([{"Symbol": "AAA"}])
+        assert self._fallback(tmp_path, self._curve(1.0, 1.5), trades) is None
+        assert "below $1,000" in capsys.readouterr().out
 
     def test_end_to_end_normalised_curve_uses_default(self, tmp_path, monkeypatch, capsys):
         csv_path = _write_trades(tmp_path / "loose", curve_values=[1.0, 1.5])
@@ -443,6 +448,24 @@ class TestExactMatchNeedsAbsoluteScale:
         trades = pd.DataFrame({"Symbol": ["AAA"], "Profit": [1_000.0]})
         assert report_cli._curve_is_in_dollars(
             _dated(10_000.0, 11_000.0), trades) == report_cli.CURVE_DOLLARS
+
+    @pytest.mark.parametrize("batch", [False, True])
+    def test_large_move_below_floor_stays_unverified(self, tmp_path, monkeypatch, capsys, batch):
+        run_dir = tmp_path / "run"
+        csv_path = _write_trades(run_dir / "analyzer_csvs" / "Port", curve_values=[100.0, 150.0])
+        trades = pd.read_csv(csv_path)
+        trades["Profit"] = 50.0
+        trades.to_csv(csv_path, index=False)
+        args = ["--all", str(run_dir)] if batch else [str(csv_path)]
+
+        (cfg,) = _run_cfgs(monkeypatch, args)
+        assert cfg["INITIAL_EQUITY"] == INITIAL_EQUITY
+        assert "PORTFOLIO_TIMELINE" not in cfg
+        assert "below $1,000" in capsys.readouterr().out
+
+        (cfg,) = _run_cfgs(monkeypatch, [*args, "--equity", "100"])
+        assert cfg["INITIAL_EQUITY"] == 100.0
+        assert cfg["PORTFOLIO_TIMELINE"].tolist() == [100.0, 150.0]
 
 
 def _write_wfa_inputs(run_dir, capital):
