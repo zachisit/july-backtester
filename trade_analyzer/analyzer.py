@@ -299,7 +299,8 @@ def _run_analysis(trades_df_raw: pd.DataFrame, output_dir: str, report_name: str
             wfa_split_ratio = wfa_inputs.get('wfa_split_ratio', wfa_split_ratio)
         wfa_split_date, wfa_result = _compute_wfa(
             _raw_trades_for_wfa, trades_df, start_dt, end_dt, initial_equity,
-            wfa_split_ratio, wfa_inputs, config_params.get('PORTFOLIO_TIMELINE'),
+            wfa_split_ratio, wfa_inputs,
+            config_params.get('WFA_PORTFOLIO_TIMELINE', config_params.get('PORTFOLIO_TIMELINE')),
         )
 
         daily_equity, daily_returns = data_handler.calculate_daily_returns(trades_df, initial_equity)
