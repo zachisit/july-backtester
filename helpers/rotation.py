@@ -175,24 +175,36 @@ def _price(df: pd.DataFrame, date, col: str = "Close"):
     if df is None or date not in df.index:
         return np.nan
     value = df.at[date, col]
+    return _as_float(value)
+
+
+def _as_float(value) -> float:
+    """``float(value)``, with any missing scalar (float NaN, ``pd.NA``,
+    ``None``, ``NaT``) mapped to NaN so nullable dtypes cannot crash ``float()``."""
     return np.nan if pd.isna(value) else float(value)
 
 
 def _carry_forward_close(df: pd.DataFrame, date) -> float:
-    """Close on *date*, or the most recent prior Close when *date* has no bar
-    (calendar gap). NaN only when *date* precedes the symbol's first bar.
+    """Close on *date* when *date* has a bar; otherwise (calendar gap) the Close
+    of the most recent prior bar. Returns NaN when *date* precedes the symbol's
+    first bar, when *date* has a bar whose Close is missing (that bar's missing
+    Close is returned as NaN — it is NOT replaced by an earlier Close), or when
+    the most recent prior bar's Close is missing. A missing Close is any of
+    float NaN, ``pd.NA`` (nullable ``Float64``) or ``None`` (``object``); all
+    three yield NaN, so nullable dtypes behave exactly like float NaN.
 
-    This is the single carry-forward rule shared by the intraday MTM (`_mtm`)
-    and the daily equity curve (`_build_daily_timeline`) so the two never
-    disagree (finding F3). Falling back to the entry price — as an earlier draft
-    did — made the two equity computations diverge on a missing bar.
+    This is the single carry-forward rule shared by the intraday MTM (`_mtm`),
+    the daily equity curve (`_build_daily_timeline`), the `_do_sell` Open->Close
+    fallback and the end-of-backtest close, so the equity paths never disagree
+    (finding F3). Falling back to the entry price — as an earlier draft did —
+    made the two equity computations diverge on a missing bar.
     """
     if df is None:
         return np.nan
     if date in df.index:
-        return float(df.at[date, "Close"])
+        return _as_float(df.at[date, "Close"])
     prior = df.index[df.index <= date]
-    return float(df.at[prior[-1], "Close"]) if len(prior) else np.nan
+    return _as_float(df.at[prior[-1], "Close"]) if len(prior) else np.nan
 
 
 # ---------------------------------------------------------------------------
@@ -335,11 +347,14 @@ def run_rotation(
         inst = insts[sym]
         raw = _price(data[sym], exec_date, "Open")
         if np.isnan(raw) or raw <= 0:
-            # The symbol has no bar at exec_date — its data ended mid-backtest
-            # (delisting / provider dropout). Falling back to the same
-            # carry-forward Close that _mtm / _do_close_mtm already use still
-            # liquidates the position now, instead of leaving it an unkillable
-            # zombie that free-rides on a frozen mark until End of Backtest.
+            # No usable Open at exec_date: either the symbol has no bar there
+            # (its data ended mid-backtest — delisting / provider dropout) or the
+            # bar exists but its Open is missing (NaN / pd.NA / None) or <= 0.
+            # Falling back to the same carry-forward Close that _mtm /
+            # _do_close_mtm already use still liquidates the position now,
+            # instead of leaving it an unkillable zombie that free-rides on a
+            # frozen mark until End of Backtest. If that Close is also missing
+            # or <= 0 the sell is skipped for this rebalance.
             raw = _carry_forward_close(data[sym], exec_date)
             if np.isnan(raw) or raw <= 0:
                 return

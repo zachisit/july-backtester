@@ -324,3 +324,75 @@ class TestBlockedEntriesCount:
         # Sanity: the withheld buy is real — the ungated run buys C at the
         # switch rebalance, the gated run only one rebalance later.
         assert min(_entry_dates(free, "C")) < min(_entry_dates(gated, "C"))
+
+
+class TestNullableMissingClose:
+    """PR #517 review (follow-up to #532): a nullable-missing Close (``pd.NA`` in
+    a ``Float64`` column, or ``None`` in an ``object`` column) must behave
+    exactly like a float ``NaN`` Close in ``_carry_forward_close`` — which feeds
+    ``_mtm``, ``_build_daily_timeline`` and the ``_do_sell`` Open->Close
+    fallback — instead of crashing ``float()`` with a ``TypeError``."""
+
+    @staticmethod
+    def _setup():
+        base = np.arange(90, dtype=float)
+        data = {"A": _make_df(100 + base * 2.0), "B": _make_df(100 + base * 1.0),
+                "C": _make_df(100 + base * 0.5)}
+        rebal = rotation.build_rebalance_dates(data, 10)
+        switch = pd.Timestamp(rebal[3])
+        rank = _scripted_rank([(rebal[0], ["A", "B"]), (switch, ["A", "C"])])
+        dates = data["A"].index
+        sell_exec = dates[dates > switch][0]  # B is sold at this bar's Open
+        held_day = dates[15]                  # a held, non-rebalance day for A and B
+        assert held_day not in set(pd.DatetimeIndex(rebal))
+        return data, rank, sell_exec, held_day
+
+    @staticmethod
+    def _blank(data, cells, kind):
+        """Set ``(sym, date, col)`` cells missing: float NaN, Float64 pd.NA or
+        object None."""
+        for sym, _, col in cells:
+            if kind == "Float64":
+                data[sym][col] = data[sym][col].astype("Float64")
+            elif kind == "object":
+                data[sym][col] = data[sym][col].astype(object)
+        for sym, date, col in cells:
+            data[sym].loc[date, col] = {"nan": np.nan, "Float64": pd.NA,
+                                        "object": None}[kind]
+
+    def _run(self, cells, kind):
+        data, rank, _, _ = self._setup()
+        self._blank(data, cells, kind)
+        return rotation.run_rotation(data, rank, _cfg())
+
+    def _assert_same_as_float_nan(self, cells, kind):
+        ref = self._run(cells, "nan")
+        got = self._run(cells, kind)
+        pd.testing.assert_frame_equal(pd.DataFrame(got["trade_log"]),
+                                      pd.DataFrame(ref["trade_log"]))
+        pd.testing.assert_series_equal(got["portfolio_timeline"],
+                                       ref["portfolio_timeline"])
+        return got
+
+    @pytest.mark.parametrize("kind", ["Float64", "object"])
+    def test_held_through_name_missing_close(self, kind):
+        _, _, _, held_day = self._setup()
+        got = self._assert_same_as_float_nan([("A", held_day, "Close")], kind)
+        assert any(t["Symbol"] == "A" for t in got["trade_log"])
+
+    @pytest.mark.parametrize("kind", ["Float64", "object"])
+    def test_sold_name_missing_open_falls_back_to_close(self, kind):
+        # B: Close missing on a held day, Open missing at the sell bar -> the
+        # sell falls back to the (valid) carry-forward Close.
+        _, _, sell_exec, held_day = self._setup()
+        got = self._assert_same_as_float_nan(
+            [("B", held_day, "Close"), ("B", sell_exec, "Open")], kind)
+        exits = [pd.Timestamp(t["ExitDate"]) for t in got["trade_log"] if t["Symbol"] == "B"]
+        assert sell_exec in exits
+
+    @pytest.mark.parametrize("kind", ["Float64", "object"])
+    def test_sold_name_missing_open_and_close_at_sell_bar(self, kind):
+        # Fallback Close itself missing on the sell bar: same outcome as float NaN.
+        _, _, sell_exec, _ = self._setup()
+        self._assert_same_as_float_nan(
+            [("B", sell_exec, "Close"), ("B", sell_exec, "Open")], kind)
