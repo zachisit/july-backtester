@@ -253,3 +253,34 @@ class TestEndOfBacktest:
         assert mid == pytest.approx(CASH - SHARES * CV + 4.0 * SHARES * PV, rel=RTOL)
         assert _final(result) == pytest.approx(
             CASH - SHARES * CV + 8.0 * SHARES * PV, rel=RTOL)
+
+
+# --------------------------------------------------------------------------
+class TestCashFullShortPointValueRejected:
+    """#525 C1: the cash_full SHORT entry still reserves collateral as
+    shares * price (no multiplier), so pv != 1 shorts remain rejected while
+    longs are supported."""
+
+    def test_short_entry_rejected(self, frictionless):
+        with pytest.raises(ValueError, match="cash_full.*SHORT entries: T"):
+            _run([_bar(P)] * 6, [0, -2, 0, 0, -1, 0])
+
+    def test_long_only_signals_not_rejected(self, frictionless):
+        # -1 exits and fractional exits are not short entries.
+        result, _ = _run([_bar(P)] * 8, [0, 1, 0, -0.5, 0, -1, 0, 0])
+        assert len(result["trade_log"]) == 2
+
+    def test_unit_point_value_short_runs(self, frictionless, monkeypatch):
+        monkeypatch.setitem(CONFIG, "instruments", {
+            "default_asset_class": "equity",
+            "overrides": {"T": {"point_value": 1.0, "commission_value": CV}}})
+        result, _ = _run([_bar(P)] * 6, [0, -2, 0, 0, -1, 0])
+        assert result["trade_log"][0]["Trade"].startswith("Short")
+
+    def test_futures_short_not_rejected(self, frictionless, monkeypatch):
+        monkeypatch.setitem(CONFIG, "instruments", {
+            "default_asset_class": "equity",
+            "overrides": {"T": {"asset_class": "future", "point_value": 20.0,
+                                "commission_value": 1.0, "initial_margin_pct": 0.1}}})
+        result, _ = _run([_bar(P)] * 6, [0, -2, 0, 0, -1, 0])
+        assert result["trade_log"][0]["Trade"].startswith("Short")

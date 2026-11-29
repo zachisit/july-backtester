@@ -660,6 +660,18 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
     # instrument reproduces the engine's prior arithmetic byte-for-byte (see
     # helpers/instruments.py); futures branch on margin_mode / integer_units.
     instruments = {sym: _inst.resolve_instrument(sym, CONFIG) for sym in portfolio_data}
+    # cash_full LONGS price point_value on entry, exits and marks. The cash_full
+    # SHORT entry still budgets and reserves collateral as shares * price with
+    # no multiplier, so point_value != 1 shorts stay rejected (#510 W2, #525 C1).
+    _bad_pv_short = sorted(
+        s for s, i in instruments.items()
+        if i.margin_mode == _inst.CASH_FULL and i.point_value != 1.0
+        and s in signals and (signals[s] == -2).any())
+    if _bad_pv_short:
+        raise ValueError(
+            "point_value != 1 is not supported for cash_full (cash-funded) "
+            f"SHORT entries: {', '.join(_bad_pv_short)}. Longs are supported; "
+            "use an initial_margin (futures) instrument to short a multiplier.")
 
     cash = initial_capital
     reserved_margin = 0.0  # initial margin reserved by open futures positions (buying-power)
