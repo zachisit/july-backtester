@@ -1011,10 +1011,26 @@ class CorpusRenames(dict):
         return min(later, key=lambda e: e["raw_date"]) if later else None
 
     def _follow(self, first: dict, seen: set) -> str:
+        """Follow the file from *first*'s target through later hops.
+
+        A dated hop after a dated hop is taken only if it is strictly later
+        (:meth:`_next_hop`), so dated chains terminate on their own and may
+        revisit a ticker: ``A -> E``, ``E -> A``, ``A -> B`` ends at B, as
+        norgate-data's reference ``successor_on`` does (norgate-data#61). The
+        visited-ticker stop applies only to hops involving a pre-#60 entry,
+        which carry no usable date order (unchanged from before #523).
+        """
         hop, target = first, first["new"]
-        while target.upper() not in seen:
+        seen = set(seen)
+        # Belt and braces: non-monotonic hops each add a new ticker to *seen*,
+        # monotonic runs each consume strictly later entries, so no reachable
+        # chain is longer than this.
+        for _ in range((len(self.entries) + 1) ** 2):
             nxt = self._next_hop(target, hop)
             if nxt is None:
+                break
+            monotonic = hop["dated"] and nxt["dated"] and nxt["date"] > hop["date"]
+            if not monotonic and target.upper() in seen:
                 break
             seen.add(target.upper())
             hop, target = nxt, nxt["new"]

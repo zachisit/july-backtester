@@ -270,3 +270,179 @@ class TestPARA:
         monkeypatch.delitem(pit.PIT_PARQUET_SECURITY_OVERRIDES, "PARA", raising=False)
         assert resolve_security_id("PARA", "2023-06-30", self._m(),
                                    corpus_renames=self._r(renames))[0] is None
+
+
+# ---------------------------------------------------------------------------
+# Loop-back chains: follow hops in date order, as norgate-data's reference does
+# ---------------------------------------------------------------------------
+
+def _no_hang(fn, seconds=5):
+    """Run *fn*; fail instead of hanging if it loops (SIGALRM where available)."""
+    import signal
+
+    if not hasattr(signal, "SIGALRM"):
+        return fn()
+
+    def _boom(signum, frame):
+        raise AssertionError(f"did not terminate within {seconds}s")
+
+    old = signal.signal(signal.SIGALRM, _boom)
+    signal.alarm(seconds)
+    try:
+        return fn()
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, old)
+
+
+class TestLoopBackChains:
+    """``A -> E``, ``E -> A``, ``A -> B``: one company that went back to its old
+    ticker and renamed again. Hops are taken in date order (each later than the
+    last), which is what ends the chain; revisiting A is not a cycle."""
+
+    def _entries(self):
+        return [{"old": "AAA", "new": "EEE", "date": "2010-01-04", "old_since": None},
+                {"old": "EEE", "new": "AAA", "date": "2015-01-05", "old_since": "2010-01-04"},
+                {"old": "AAA", "new": "BBB", "date": "2020-01-06", "old_since": "2015-01-05"}]
+
+    def test_loop_back_chain_resolves_to_the_final_ticker(self, renames):
+        r = renames(self._entries())
+        assert r.successor_on("AAA", pd.Timestamp("2009-06-30"), 0) == "BBB"
+        m = _map([("BBB", "1995-01-03", "2026-11-13")])
+        assert resolve_security_id("AAA", "2009-06-30", m, corpus_renames=r)[0] == "BBB"
+
+    def test_intermediate_dates(self, renames):
+        r = renames(self._entries())
+        assert r.successor_on("EEE", pd.Timestamp("2012-06-29"), 0) == "BBB"   # while it was EEE
+        assert r.successor_on("AAA", pd.Timestamp("2012-06-29"), 0) is None    # AAA was free then
+        assert r.successor_on("AAA", pd.Timestamp("2017-06-30"), 0) == "BBB"   # back under AAA
+        assert r.successor_on("AAA", pd.Timestamp("2021-06-30"), 0) is None    # AAA free again
+        assert r["AAA"] == "BBB" and r["EEE"] == "BBB"                         # undated forward map
+
+    def test_same_date_loop_terminates(self, renames):
+        r = renames([{"old": "AAA", "new": "BBB", "date": "2020-01-06", "old_since": None},
+                     {"old": "BBB", "new": "AAA", "date": "2020-01-06", "old_since": None}])
+        assert _no_hang(lambda: r.successor_on("AAA", pd.Timestamp("2019-06-28"), 0)) == "BBB"
+        assert _no_hang(lambda: r["AAA"]) == "BBB"
+
+    def test_backwards_dated_loop_terminates(self, renames):
+        r = renames([{"old": "AAA", "new": "BBB", "date": "2020-01-06", "old_since": None},
+                     {"old": "BBB", "new": "AAA", "date": "2012-01-03", "old_since": None},
+                     {"old": "AAA", "new": "BBB", "date": "2008-01-02", "old_since": None}])
+        # BBB -> AAA (2012), then the only strictly later AAA hop (2020) -> BBB; stop
+        assert _no_hang(lambda: r.successor_on("BBB", pd.Timestamp("2010-06-30"), 0)) == "BBB"
+        # AAA -> BBB (2020); BBB -> AAA is dated earlier, so it is never followed
+        assert _no_hang(lambda: r.successor_on("AAA", pd.Timestamp("2015-06-30"), 0)) == "BBB"
+
+    def test_undated_loop_still_stops_on_the_visited_ticker(self, renames):
+        r = renames([{"old": "AAA", "new": "BBB", "date": "2020-01-06"},
+                     {"old": "BBB", "new": "AAA", "date": "2021-01-04"}])
+        assert _no_hang(lambda: (r["AAA"], r["BBB"])) == ("AAA", "BBB")
+
+
+# Verbatim copy of the reference semantics: zachisit/july-backtester-norgate-data
+# scripts/renames.py::entry_problems and ::successor_on at norgate-data@328ab110
+# (PR #61). Do not edit; the cross-check below asserts the resolver agrees with it.
+
+def _ref_entry_problems(e: dict) -> list[str]:
+    tag = f"{e.get('old')} -> {e.get('new')}"
+    if "old_since" not in e:
+        return [f"{tag}: no old_since (the date the company took {e.get('old')}); "
+                f"without it consumers map every earlier use of {e.get('old')} to {e.get('new')}"]
+    since = e["old_since"]
+    if since is None:
+        return []
+    try:
+        ok = isinstance(since, str) and len(since) == 10 and str(pd.Timestamp(since).date()) == since
+    except (ValueError, TypeError):
+        ok = False
+    if not ok:
+        return [f"{tag}: old_since {since!r} is not a YYYY-MM-DD date"]
+    if since >= str(e.get("date", "")):
+        return [f"{tag}: old_since {since} is not before the rename date {e.get('date')}"]
+    return []
+
+
+def _ref_successor_on(entries: list[dict], ticker: str, when) -> str | None:
+    day = str(pd.Timestamp(when).date())
+    hits = []
+    for e in entries:
+        if e["old"].upper() != ticker.upper():
+            continue
+        problems = _ref_entry_problems(e)
+        if problems:
+            raise ValueError("; ".join(problems))
+        if (e["old_since"] is None or e["old_since"] <= day) and day < e["date"]:
+            hits.append(e)
+    if not hits:
+        return None
+    if len(hits) > 1:
+        raise ValueError(f"{ticker} on {day} matches {len(hits)} renames: {[h['new'] for h in hits]}")
+    target, since = hits[0]["new"], hits[0]["date"]
+    while True:
+        later = []
+        for e in entries:
+            if e["old"].upper() != target.upper() or e["date"] <= since:
+                continue
+            problems = _ref_entry_problems(e)
+            if problems:
+                raise ValueError("; ".join(problems))
+            if e["old_since"] is None or e["old_since"] <= since:
+                later.append(e)
+        if not later:
+            return target
+        later.sort(key=lambda e: e["date"])
+        target, since = later[0]["new"], later[0]["date"]
+
+
+def _ref_or_refused(entries, ticker, when):
+    try:
+        return _ref_successor_on(entries, ticker, when)
+    except ValueError:            # overlapping tenures: the resolver refuses (None)
+        return None
+
+
+def _synthetic_chains(n, seed=523):
+    import random
+
+    rng = random.Random(seed)
+    tickers = ["AAA", "BBB", "CCC", "DDD", "EEE"]
+    dates = [f"{y}-06-01" for y in range(2004, 2027, 2)]
+    out = [
+        # hand-written shapes first: loop-back, same-holder, recycled, same-date, backwards
+        [{"old": "AAA", "new": "EEE", "date": "2010-06-01", "old_since": None},
+         {"old": "EEE", "new": "AAA", "date": "2014-06-01", "old_since": "2010-06-01"},
+         {"old": "AAA", "new": "BBB", "date": "2020-06-01", "old_since": "2014-06-01"}],
+        [{"old": "AAA", "new": "BBB", "date": "2010-06-01", "old_since": None},
+         {"old": "BBB", "new": "CCC", "date": "2020-06-01", "old_since": "2018-06-01"}],
+        [{"old": "AAA", "new": "BBB", "date": "2010-06-01", "old_since": None},
+         {"old": "BBB", "new": "AAA", "date": "2010-06-01", "old_since": None}],
+        [{"old": "AAA", "new": "BBB", "date": "2020-06-01", "old_since": None},
+         {"old": "BBB", "new": "AAA", "date": "2012-06-01", "old_since": None},
+         {"old": "AAA", "new": "BBB", "date": "2008-06-01", "old_since": None}],
+    ]
+    while len(out) < n:
+        chain = []
+        for _ in range(rng.randint(1, 6)):
+            old, new = rng.sample(tickers, 2)
+            di = rng.randrange(1, len(dates))
+            since = None if rng.random() < 0.4 else dates[rng.randrange(0, di)]
+            chain.append({"old": old, "new": new, "date": dates[di], "old_since": since})
+        out.append(chain)
+    return out
+
+
+def test_chain_following_agrees_with_norgate_data_reference(renames):
+    queries = [pd.Timestamp(f"{y}-{md}") for y in range(2003, 2028) for md in ("01-15", "06-01", "09-15")]
+    checked = disagreements = 0
+    for chain in _synthetic_chains(400):
+        r = renames(chain)
+        for t in ("AAA", "BBB", "CCC", "DDD", "EEE"):
+            for q in queries:
+                want = _ref_or_refused(chain, t, q)
+                got = _no_hang(lambda: r.successor_on(t, q, 0))
+                checked += 1
+                if got != want:
+                    disagreements += 1
+                    assert got == want, (chain, t, str(q.date()))
+    assert checked > 100_000 and disagreements == 0
