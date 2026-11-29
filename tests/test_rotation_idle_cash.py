@@ -439,6 +439,22 @@ class TestReviewFixes:
         assert res["portfolio_timeline"].iloc[-1] == pytest.approx(C0 * s[-1] / s[0], rel=1e-12)
         assert res["Trades"] == 0
 
+    def test_c1_cash_only_equity_metrics_from_curve(self):
+        """codex C1: a cash-only run must report drawdown/Sharpe from its equity
+        curve, not calculate_advanced_metrics' empty-pnl_list defaults."""
+        data = _two_fund_universe()
+        t = np.arange(60, dtype=float)
+        c = 100.0 + 5.0 * np.sin(t / 6.0)              # sweep that falls and rises
+        data["SWEEP"] = _make_df(c)
+        res = rotation.run_rotation(data, self._never, _cfg(cash_sweep_symbol="SWEEP"))
+        tl = res["portfolio_timeline"]
+        dd = abs(((tl - tl.cummax()) / tl.cummax()).min())
+        assert dd > 0.05
+        assert res["max_drawdown"] == pytest.approx(dd, rel=1e-12)
+        assert res["sharpe_ratio"] != 0
+        assert res["win_rate"] == 0 and res["profit_factor"] == 0
+        assert res["avg_trade_duration"] == 0
+
     def test_w2_legacy_no_trade_run_still_none(self):
         assert rotation.run_rotation(_two_fund_universe(), self._never, _cfg()) is None
 

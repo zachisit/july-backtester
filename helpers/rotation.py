@@ -845,7 +845,15 @@ def run_rotation(
 
     from helpers.simulations import calculate_advanced_metrics  # lazy (CONFIG import)
     duration_list = [t["HoldDuration"] for t in trade_log]
-    metrics = calculate_advanced_metrics(pnl_list, timeline.dropna(), duration_list)
+    if pnl_list:
+        metrics = calculate_advanced_metrics(pnl_list, timeline.dropna(), duration_list)
+    else:
+        # Cash-only run (idle-cash mode, review W2 / codex C1): the helper returns
+        # its defaults outright for an empty pnl_list, so feed it a neutral
+        # placeholder to get the equity-curve metrics (drawdown, Sharpe, Calmar,
+        # recovery), then restore the no-trade defaults for trade statistics.
+        metrics = calculate_advanced_metrics([0.0], timeline.dropna(), duration_list)
+        metrics.update({"win_rate": 0, "profit_factor": 0, "avg_trade_duration": 0})
     final_pnl_percent = (timeline.dropna().iloc[-1] / initial_capital) - 1
 
     extra = {}
