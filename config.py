@@ -524,20 +524,25 @@ CONFIG = {
         "enabled": False,          # master switch for the rotation capability
         "rank_strategy": None,     # name of a @register_rotation plugin to run
         "top_n": 5,                # number of names held at once
-        "rebalance_days": 21,      # forced rebalance interval (trading days)
+        "rebalance_days": 21,      # forced rebalance interval (trading days); read only
+                                   #   when rebalance_schedule is None
         "rebalance_schedule": None,  # None = every rebalance_days bars (default) |
                                    #   "month_end" | "quarter_end" (last trading day of
                                    #   Mar/Jun/Sep/Dec) | explicit list of signal dates
                                    #   (a date with no time = that whole day: snaps to the
                                    #   day's last bar, also on intraday data).
                                    #   Non-default schedules hold CASH until the first
-                                   #   scheduled fill, and the regime gate is checked only
-                                   #   on signal dates. See helpers/rotation.build_rebalance_dates
+                                   #   scheduled fill. See helpers/rotation.build_rebalance_dates
         "weighting": "equal",      # "equal" (1/top_n) | "fixed_alloc" (allocation_per_trade)
         "sell_buffer_rank": 0,     # hysteresis: keep a holding while its rank
                                    #   <= top_n + sell_buffer_rank (reduces churn)
         "drift_trim_pct": 0.0,     # trim a position only when its weight drifts
                                    #   more than this fraction above target (0 = always)
+        "gate_cadence": None,      # when the regime gate is evaluated: None = signal dates
+                                   #   only (default, unchanged) | "daily" = every bar,
+                                   #   acting only on a change: off -> liquidate at the next
+                                   #   Open; back on -> re-rank that bar, re-form at the next
+                                   #   Open. No change = no trades. See run_rotation(regime_gate)
     },
 
     # Scale-invariant RELATIVE position cap (issue #293): the largest fraction of
