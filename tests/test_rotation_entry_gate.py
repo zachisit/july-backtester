@@ -268,3 +268,43 @@ class TestConfigEntryWiring:
         assert calls
         assert "entry_gate_closed_rebalances" in res
         assert res["entry_gate_closed_rebalances"] > 0
+
+
+class TestBlockedEntriesCount:
+    """W1 (PR #517 review): ``entry_gate_blocked_entries`` counts only buys the
+    gate withheld that pass ``_do_buy``'s per-asset executability checks (a
+    valid exec-bar Open, a positive target, at least one unit after rounding).
+    A candidate that could not have filled anyway is not a blocked entry."""
+
+    @staticmethod
+    def _setup(c_open_nan):
+        data = {s: _make_df(np.full(90, 100.0)) for s in "ABC"}
+        if c_open_nan:
+            data["C"]["Open"] = np.nan  # C never has a usable opening price
+        rebal = rotation.build_rebalance_dates(data, 10)
+        switch = pd.Timestamp(rebal[3])
+        rank = _scripted_rank([(rebal[0], ["A", "B"]), (switch, ["A", "C"])])
+        # Gate closed on exactly one rebalance: the one where C first ranks.
+        gate = lambda d, dt: pd.Timestamp(dt) != switch
+        return data, rank, gate
+
+    def test_unexecutable_candidate_not_counted(self):
+        data, rank, gate = self._setup(c_open_nan=True)
+        gated = rotation.run_rotation(data, rank, _cfg(), entry_gate=gate)
+        free = rotation.run_rotation(data, rank, _cfg())
+        # Whiz's case: the gate changes nothing (C can never be bought) ...
+        assert gated["trade_log"] == free["trade_log"]
+        assert not any(t["Symbol"] == "C" for t in gated["trade_log"])
+        assert gated["entry_gate_closed_rebalances"] == 1
+        # ... so it blocked nothing.
+        assert gated["entry_gate_blocked_entries"] == 0
+
+    def test_executable_candidate_counted_once(self):
+        data, rank, gate = self._setup(c_open_nan=False)
+        gated = rotation.run_rotation(data, rank, _cfg(), entry_gate=gate)
+        free = rotation.run_rotation(data, rank, _cfg())
+        assert gated["entry_gate_closed_rebalances"] == 1
+        assert gated["entry_gate_blocked_entries"] == 1
+        # Sanity: the withheld buy is real — the ungated run buys C at the
+        # switch rebalance, the gated run only one rebalance later.
+        assert min(_entry_dates(free, "C")) < min(_entry_dates(gated, "C"))

@@ -251,9 +251,18 @@ def run_rotation(
         exception in ``entry_gate`` logs a warning and fails open (entries
         allowed), exactly like ``regime_gate``. When a gate is supplied the
         result carries ``entry_gate_closed_rebalances`` (rebalances on which it
-        returned ``False``) and ``entry_gate_blocked_entries`` (new-name buys it
-        suppressed); with ``entry_gate=None`` (default) behaviour and the result
-        dict are unchanged.
+        returned ``False``) and ``entry_gate_blocked_entries``; with
+        ``entry_gate=None`` (default) behaviour and the result dict are
+        unchanged.
+
+        ``entry_gate_blocked_entries`` counts new-name buys withheld by a closed
+        gate that pass ``_do_buy``'s per-asset checks: a valid exec-bar Open
+        (not NaN, > 0), a positive target weight, and at least one unit after
+        rounding. Candidates that would have been skipped anyway (e.g. no Open
+        on the exec bar) are not counted. Cash is not simulated, so a counted
+        buy that available cash would have shrunk or blocked is still counted.
+        Blocked drift top-ups are not counted. A name withheld on several closed
+        rebalances counts once per rebalance.
 
     Returns
     -------
@@ -396,6 +405,20 @@ def run_rotation(
             "shares": shares, "entry_price": entry_price,
             "entry_date": exec_date, "cost_basis": total_cost,
         }
+
+    def _buy_executable(sym, exec_date, target_dollars) -> bool:
+        """True when ``_do_buy`` would pass its per-asset checks for this order:
+        a valid exec-bar Open (not NaN, > 0), a positive target, and at least one
+        unit after rounding at the full target. Cash is deliberately NOT checked
+        (it depends on the other buys of the same rebalance). Used only to count
+        ``entry_gate_blocked_entries`` (PR #517 review, W1)."""
+        inst = insts[sym]
+        raw = _price(data[sym], exec_date, "Open")
+        if np.isnan(raw) or raw <= 0 or target_dollars <= 0:
+            return False
+        entry_price = _inst.apply_slippage(inst, raw, "buy")
+        units = _inst.round_units(inst, target_dollars / (entry_price * inst.point_value))
+        return units > 0
 
     def _do_add(sym, exec_date, target_dollars):
         """Top up an UNDER-weight holding back toward its target (drift add — the
@@ -648,7 +671,11 @@ def run_rotation(
                 if w <= 0:
                     continue
                 if not entries_open:
-                    gate_blocked_entries += 1
+                    # Count only buys that could have filled (W1): a candidate
+                    # _do_buy would skip anyway (e.g. no exec-bar Open) is not
+                    # an entry the gate blocked.
+                    if _buy_executable(sym, exec_date, equity_now * w):
+                        gate_blocked_entries += 1
                     continue
                 _do_buy(sym, exec_date, equity_now * w)
 
