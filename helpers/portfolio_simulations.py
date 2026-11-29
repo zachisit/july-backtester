@@ -660,6 +660,19 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
     # instrument reproduces the engine's prior arithmetic byte-for-byte (see
     # helpers/instruments.py); futures branch on margin_mode / integer_units.
     instruments = {sym: _inst.resolve_instrument(sym, CONFIG) for sym in portfolio_data}
+    # A cash_full instrument debits full notional at entry through
+    # margin_required (which applies point_value), but every cash_full long
+    # exit credits shares * exit_price with no multiplier. point_value != 1
+    # on cash_full therefore leaks cash on every round trip ($100 quote,
+    # point_value 2.5: a flat trade ended at $39,972 instead of $99,960).
+    # Reject the setting rather than price one side of it (#510 review).
+    _bad_pv = sorted(s for s, i in instruments.items()
+                     if i.margin_mode == _inst.CASH_FULL and i.point_value != 1.0)
+    if _bad_pv:
+        raise ValueError(
+            "point_value != 1 is not supported for cash_full (cash-funded) "
+            f"instruments: {', '.join(_bad_pv)}. Use point_value 1.0, or an "
+            "initial_margin (futures) instrument for a multiplier.")
 
     cash = initial_capital
     reserved_margin = 0.0  # initial margin reserved by open futures positions (buying-power)
@@ -2856,7 +2869,13 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                         _sizing_diag.record("clamped_by_cash", symbol)
                         # Largest size the cash covers, from the per-unit cost.
                         _unit_cost = _entry_cost(1.0)
-                        shares = _bp / _unit_cost if _unit_cost > 0 else 0.0
+                        # Re-apply the instrument's rounding rule to the clamped
+                        # size: round_units ran above on the pre-clamp size, so
+                        # an integer_units override was left fractional here
+                        # (999.50025 shares at $100 + $0.05). Identity for
+                        # fractional-unit equities.
+                        shares = (_inst.round_units(inst, _bp / _unit_cost)
+                                  if _unit_cost > 0 else 0.0)
                         if shares <= 0:  # Cannot afford even a fraction of a share
                             _cand(symbol, "long", signal_date, False, "cash")
                             continue
@@ -2865,8 +2884,11 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                         # round a fully affordable trade a few ULPs above cash
                         # (#488). Step down to a representable size that really
                         # fits, rather than rejecting the entire entry or overdrawing.
+                        # Whole-unit instruments step down one unit, as the
+                        # futures branch does, so the size stays whole.
                         while total_cost > _bp:
-                            shares = float(np.nextafter(shares, 0.0))
+                            shares = (shares - 1.0 if inst.integer_units
+                                      else float(np.nextafter(shares, 0.0)))
                             total_cost = _entry_cost(shares)
                     can_afford = _bp >= total_cost and shares > 0.001
 

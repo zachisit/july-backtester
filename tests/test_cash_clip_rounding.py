@@ -13,6 +13,8 @@ fits, so the entry fills and cash never goes negative. These tests pin that
 behaviour on the long path, the equity short path and a two-symbol switch.
 """
 
+import math
+
 import pandas as pd
 import pytest
 
@@ -203,3 +205,91 @@ class TestLongClipUsesInstrumentCost:
         # shares * |override - global|.
         final_equity = result["portfolio_timeline"].iloc[-1]
         assert final_equity == pytest.approx(CASH + trade["Profit"], rel=CASH_RTOL)
+
+
+# --------------------------------------------------------------------------
+# (e) #510 review W1: an integer_units instrument stays whole after the cash
+#     clamp. round_units ran on the pre-clamp size only, so the clamp handed
+#     back cash / unit_cost unrounded (999.50025 shares at $100 + $0.05).
+# --------------------------------------------------------------------------
+# (price, commission_value, expected whole units)
+INTEGER_CLAMP_CASES = [
+    # Whiz's repro: 100_000 / 100.05 = 999.50025 -> 999.
+    (100.0, 0.05, 999.0),
+    # floor(cash / (p + c)) = 101 lands 1.5e-11 above cash in doubles, so the
+    # step-down must drop a whole unit (100), not a ULP (100.99999999999999).
+    (990.0490099009902, 0.05, 100.0),
+]
+
+
+class TestIntegerUnitsClampStaysWhole:
+    @pytest.mark.parametrize("price, commission_value, expected", INTEGER_CLAMP_CASES)
+    @pytest.mark.parametrize("execution_time", ["open", "close"])
+    def test_clamped_size_is_whole_and_fits(
+            self, frictionless, monkeypatch, price, commission_value, expected,
+            execution_time):
+        # Precondition: the all-in size really is cash-clamped, and either the
+        # raw clamp is fractional (re-rounding) or its floor overshoots cash
+        # (whole-unit step-down), so each case exercises the new code.
+        assert CASH / price * (price + commission_value) > CASH
+        raw = CASH / (price + commission_value)
+        whole = math.floor(raw)
+        assert raw != whole or whole * price + whole * commission_value > CASH
+        monkeypatch.setitem(CONFIG, "execution_time", execution_time)
+        monkeypatch.setitem(CONFIG, "instruments", {"overrides": {"T": {
+            "commission_value": commission_value, "integer_units": True,
+        }}})
+        dates = pd.bdate_range("2024-01-02", periods=6)
+        sig = pd.Series([0, 1, 0, 0, -1, 0], index=dates)
+        result = run_portfolio_simulation(
+            {"T": _flat(dates, price)}, {"T": sig}, CASH, 1.0,
+            None, None, None, {"type": "none"})
+        assert result is not None and result["trade_log"], "all-in entry was dropped"
+        trade, = result["trade_log"]
+        shares = trade["Shares"]
+        assert shares == expected
+        assert shares * trade["EntryPrice"] + shares * commission_value <= CASH
+        assert trade["Profit"] == pytest.approx(-2 * shares * commission_value, abs=1e-9)
+        final_equity = result["portfolio_timeline"].iloc[-1]
+        assert final_equity == pytest.approx(CASH + trade["Profit"], rel=CASH_RTOL)
+
+
+# --------------------------------------------------------------------------
+# (f) #510 review W2: point_value != 1 on a cash_full instrument is rejected.
+#     Entry debits notional * point_value; every cash_full long exit credits
+#     shares * price with no multiplier, so the setting leaked cash on each
+#     round trip ($99,960 expected, $39,972 booked on a flat trade).
+# --------------------------------------------------------------------------
+class TestCashFullPointValueRejected:
+    def _run(self, override):
+        dates = pd.bdate_range("2024-01-02", periods=6)
+        sig = pd.Series([0, 1, 0, 0, -1, 0], index=dates)
+        CONFIG["instruments"] = {"overrides": {"T": override}}
+        return run_portfolio_simulation(
+            {"T": _flat(dates, 100.0)}, {"T": sig}, CASH, 1.0,
+            None, None, None, {"type": "none"})
+
+    @pytest.mark.parametrize("override", [
+        {"point_value": 2.5},                                   # Whiz's repro
+        {"point_value": 0.5, "commission_value": 0.05},
+        # A future forced onto cash_full keeps its multiplier: same mismatch.
+        {"asset_class": "future", "point_value": 20.0, "margin_mode": "cash_full"},
+    ])
+    def test_rejected(self, frictionless, monkeypatch, override):
+        monkeypatch.setitem(CONFIG, "instruments", {})
+        with pytest.raises(ValueError, match="point_value != 1 is not supported for cash_full"):
+            self._run(override)
+
+    def test_unit_point_value_still_runs(self, frictionless, monkeypatch):
+        monkeypatch.setitem(CONFIG, "instruments", {})
+        result = self._run({"point_value": 1.0, "commission_value": 0.05})
+        trade, = result["trade_log"]
+        assert result["portfolio_timeline"].iloc[-1] == pytest.approx(
+            CASH + trade["Profit"], rel=CASH_RTOL)
+
+    def test_futures_multiplier_unaffected(self, frictionless, monkeypatch):
+        # initial_margin instruments price point_value on both sides already.
+        monkeypatch.setitem(CONFIG, "instruments", {})
+        result = self._run({"asset_class": "future", "point_value": 20.0,
+                            "commission_value": 1.0, "initial_margin_pct": 0.1})
+        assert result is not None and result["trade_log"]
