@@ -292,3 +292,157 @@ class TestCorpusRenames:
         m = _map([("BK", "2027-01-04", "2027-06-30"), ("BNY", "1990-01-02", "2026-09-28")])
         assert resolve_security_id("BK", "2027-03-01", m, corpus_renames={"BK": "BNY"})[0] == "BK"
         assert resolve_security_id("BK", "2010-03-01", m, corpus_renames={"BK": "BNY"})[0] == "BNY"
+
+
+class TestDatedCorpusRenames:
+    """#523: a rename applies only inside the old ticker's tenure.
+
+    ``_renames.json`` entries carry ``old_since`` (norgate-data#60/#61), the day
+    the renamed company took OLD. Recycled tickers otherwise hand one company's
+    index membership to another.
+    """
+
+    # BBBY: Bed Bath & Beyond until 2023 (BBBYQ-202309); Beyond Inc. took BBBY on
+    # 2025-08-29 and renamed to NXH on 2026-08-17. NXH holds Beyond's history.
+    BBBY = {"old": "BBBY", "new": "NXH", "date": "2026-08-17", "old_since": "2025-08-29"}
+    # GREE -> VIP: VIP.parquet is Greenidge. VIP 2013-2015 was VimpelCom, now VEON.
+    GREE = {"old": "GREE", "new": "VIP", "date": "2026-07-24", "old_since": None}
+
+    def _renames(self, tmp_path, entries):
+        (tmp_path / "corpus").mkdir(parents=True, exist_ok=True)
+        (tmp_path / "corpus" / "_renames.json").write_text(__import__("json").dumps(entries))
+        return pit.load_corpus_renames(_cfg(tmp_path, "2004-01-02", "2026-11-13"))
+
+    def _m(self):
+        return _map([
+            ("BBBYQ-202309", "1992-06-05", "2023-09-29"),
+            ("NXH", "2002-05-30", "2026-11-13"),
+            ("VIP", "2000-07-19", "2026-11-13"),   # Greenidge, incl. its predecessor
+            ("VEON", "1996-11-15", "2026-11-13"),
+        ])
+
+    def test_bbby_before_beyond_took_the_ticker_is_not_nxh(self, tmp_path):
+        renames = self._renames(tmp_path, [self.BBBY])
+        assert resolve_security_id("BBBY", "2010-06-30", self._m(),
+                                   corpus_renames=renames)[0] == "BBBYQ-202309"
+
+    def test_bbby_rename_alone_no_longer_covers_bed_bath_dates(self, tmp_path, monkeypatch):
+        # Without the dated override the member is unresolved -- never NXH.
+        monkeypatch.delitem(pit.PIT_PARQUET_SECURITY_OVERRIDES, "BBBY")
+        renames = self._renames(tmp_path, [self.BBBY])
+        assert resolve_security_id("BBBY", "2010-06-30", self._m(),
+                                   corpus_renames=renames)[0] is None
+
+    def test_bbby_inside_beyonds_tenure_is_nxh(self, tmp_path):
+        renames = self._renames(tmp_path, [self.BBBY])
+        assert resolve_security_id("BBBY", "2026-01-02", self._m(),
+                                   corpus_renames=renames)[0] == "NXH"
+
+    def test_vip_before_the_rename_that_created_its_file_is_veon(self, tmp_path):
+        renames = self._renames(tmp_path, [self.GREE])
+        assert resolve_security_id("VIP", "2014-06-30", self._m(),
+                                   corpus_renames=renames)[0] == "VEON"
+
+    def test_vip_after_the_rename_is_the_renamed_file(self, tmp_path):
+        renames = self._renames(tmp_path, [self.GREE])
+        assert resolve_security_id("VIP", "2026-09-01", self._m(),
+                                   corpus_renames=renames)[0] == "VIP"
+
+    def test_vip_through_the_membership_schedule(self, tmp_path):
+        _write_parquet(tmp_path / "corpus", "VIP", "2000-07-19", "2026-11-13")
+        _write_parquet(tmp_path / "corpus", "VEON", "1996-11-15", "2026-11-13")
+        self._renames(tmp_path, [self.GREE])
+        _write_nq_yaml(tmp_path / "nq_repo", 2014, ["VIP"], quote=True)
+        cfg = _cfg(tmp_path, "2014-01-02", "2014-12-31")
+        schedule = build_membership_schedule("nq100", "2014-01-02", "2014-12-31", cfg)
+        assert pit_members_on(schedule, "2014-06-30") == frozenset({"VEON"})
+
+    def test_new_ticker_listed_a_few_days_early_still_resolves(self, tmp_path):
+        renames = self._renames(tmp_path, [self.GREE])
+        assert resolve_security_id("VIP", "2026-07-20", self._m(),
+                                   corpus_renames=renames)[0] == "VIP"
+
+    def test_lower_bound_is_strict(self, tmp_path):
+        renames = self._renames(tmp_path, [self.BBBY])
+        assert renames.successor_on("BBBY", "2025-08-28") is None
+        assert renames.successor_on("BBBY", "2025-08-29") == "NXH"
+
+    def test_upper_bound_ends_at_the_rename_date_plus_lag(self, tmp_path):
+        renames = self._renames(tmp_path, [self.BBBY])
+        assert renames.successor_on("BBBY", "2026-08-16") == "NXH"
+        assert renames.successor_on("BBBY", "2026-08-17") is None          # reference rule
+        assert renames.successor_on("BBBY", "2026-08-20", lag_days=10) == "NXH"
+        assert renames.successor_on("BBBY", "2026-08-27", lag_days=10) is None
+
+    def test_null_old_since_has_no_lower_bound(self, tmp_path):
+        renames = self._renames(tmp_path, [{"old": "BK", "new": "BNY", "date": "2026-05-21",
+                                            "old_since": None}])
+        m = _map([("BNY", "1990-01-02", "2026-09-28")])
+        assert resolve_security_id("BK", "1995-06-30", m, corpus_renames=renames)[0] == "BNY"
+
+    def test_later_hops_of_the_same_file_are_unconditional(self, tmp_path):
+        # A -> B in 2020; that file (now B) is renamed B -> C in 2024. B's own
+        # old_since (2020) does not bound following the A hop from 2010.
+        renames = self._renames(tmp_path, [
+            {"old": "A", "new": "B", "date": "2020-03-02", "old_since": None},
+            {"old": "B", "new": "C", "date": "2024-03-01", "old_since": "2020-03-02"},
+        ])
+        assert renames.successor_on("A", "2010-06-30") == "C"
+        assert renames.successor_on("B", "2010-06-30") is None
+
+    def test_stale_duplicate_with_null_old_since_still_resolves(self, tmp_path):
+        renames = self._renames(tmp_path, [{"old": "SEE", "new": "SEE-202604", "date": "2026-04-02",
+                                            "old_since": None}])
+        m = _map([("SEE-202604", "1990-01-02", "2026-04-08")])
+        assert resolve_security_id("SEE", "2015-06-30", m, corpus_renames=renames)[0] == "SEE-202604"
+        # Only a rename to a bare ticker creates a bare file; this one hides nothing.
+        assert not renames.is_future_rename_target("SEE", "2015-06-30")
+        assert not renames.is_future_rename_target("SEE-202604", "2015-06-30")
+
+    def test_old_format_keeps_undated_behaviour_and_warns_once(self, tmp_path, caplog, monkeypatch):
+        monkeypatch.delitem(pit.PIT_PARQUET_SECURITY_OVERRIDES, "BBBY")
+        old_format = [{k: v for k, v in e.items() if k != "old_since"} for e in (self.BBBY, self.GREE)]
+        with caplog.at_level("WARNING", logger="helpers.point_in_time"):
+            renames = self._renames(tmp_path, old_format)
+            m = self._m()
+            # today's behaviour: unbounded rename, and the bare VIP file wins
+            assert resolve_security_id("BBBY", "2010-06-30", m, corpus_renames=renames)[0] == "NXH"
+            assert resolve_security_id("VIP", "2014-06-30", m, corpus_renames=renames)[0] == "VIP"
+            assert resolve_security_id("BBBY", "2012-06-29", m, corpus_renames=renames)[0] == "NXH"
+        warnings = [r for r in caplog.records if "old_since" in r.getMessage()]
+        assert len(warnings) == 1
+        assert "2 of 2" in warnings[0].getMessage()
+
+    def test_backfilled_file_does_not_warn(self, tmp_path, caplog):
+        with caplog.at_level("WARNING", logger="helpers.point_in_time"):
+            self._renames(tmp_path, [self.BBBY, self.GREE])
+        assert not [r for r in caplog.records if "old_since" in r.getMessage()]
+
+    def test_malformed_old_since_falls_back_to_undated(self, tmp_path, caplog):
+        with caplog.at_level("WARNING", logger="helpers.point_in_time"):
+            renames = self._renames(tmp_path, [dict(self.BBBY, old_since="2027-01-01")])
+        assert renames.successor_on("BBBY", "2010-06-30") == "NXH"
+        assert len([r for r in caplog.records if "old_since" in r.getMessage()]) == 1
+
+    def test_plain_dict_renames_keep_the_old_contract(self):
+        assert resolve_security_id("BBBY", "2026-01-02", self._m(),
+                                   corpus_renames={"BBBY": "NXH"})[0] == "NXH"
+
+    def test_two_renames_covering_one_date_are_ignored_not_guessed(self, tmp_path):
+        renames = self._renames(tmp_path, [
+            {"old": "X", "new": "Y", "date": "2020-01-02", "old_since": None},
+            {"old": "X", "new": "Z", "date": "2022-01-03", "old_since": None},
+        ])
+        assert renames.successor_on("X", "2019-06-28") is None
+        assert renames.successor_on("X", "2021-06-30") == "Z"
+
+    def test_para_before_the_banzai_rename_is_paramount(self, tmp_path):
+        # BNZI -> PARA created bare PARA.parquet; Paramount Global's history is
+        # PSKY's file, since renamed PSKY -> SKYD.
+        renames = self._renames(tmp_path, [
+            {"old": "BNZI", "new": "PARA", "date": "2026-08-07", "old_since": None},
+            {"old": "PSKY", "new": "SKYD", "date": "2026-10-06", "old_since": None},
+        ])
+        m = _map([("PARA", "2021-02-12", "2026-11-13"), ("SKYD", "1990-06-14", "2026-11-13")])
+        assert resolve_security_id("PARA", "2023-06-30", m, corpus_renames=renames)[0] == "SKYD"
+        assert resolve_security_id("PARA", "2026-09-01", m, corpus_renames=renames)[0] == "PARA"
