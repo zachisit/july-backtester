@@ -929,6 +929,33 @@ def _parse_day(value):
         return None
 
 
+def _old_since_problem(e: dict) -> str | None:
+    """Why a *present* ``old_since`` is unusable, or ``None`` (absent, null or valid).
+
+    Mirrors norgate-data's ``scripts/renames.py::entry_problems`` for a key that
+    is there: a YYYY-MM-DD string before ``date``. Absent = pre-#60 format and
+    ``null`` = "no earlier holder" are both well-formed and handled elsewhere.
+    """
+    import pandas as pd
+
+    if "old_since" not in e or e["old_since"] is None:
+        return None
+    since = e["old_since"]
+    try:
+        ok = isinstance(since, str) and len(since) == 10 and str(pd.Timestamp(since).date()) == since
+    except (ValueError, TypeError):
+        ok = False
+    if not ok:
+        return f"old_since {since!r} is not a YYYY-MM-DD date"
+    if since >= str(e.get("date", "")):
+        return f"old_since {since} is not before the rename date {e.get('date')!r}"
+    return None
+
+
+class _RefusedRename(Exception):
+    """A resolution would apply a malformed ``_renames.json`` entry."""
+
+
 class CorpusRenames(dict):
     """The corpus's ``_renames.json``, as both an undated and a dated map.
 
@@ -955,34 +982,58 @@ class CorpusRenames(dict):
     first hop's ``date``, i.e. the same company still held B. Otherwise someone
     took B later and its rename is not this file's (norgate-data#61 review).
 
-    **Pre-#60 entries** (no ``old_since`` key, or unparseable dates) keep
-    today's behaviour exactly: unbounded, chained unconditionally, and their
-    targets are not screened by :meth:`target_since`. The loader warns once.
+    **Pre-#60 entries** (no ``old_since`` key, or an unparseable ``date``)
+    keep today's behaviour exactly: unbounded, chained unconditionally, and
+    their targets are not screened by :meth:`target_since`. The loader warns
+    once. ``old_since: null`` is not pre-#60: it is a dated entry with no lower
+    bound.
+
+    **Malformed entries** (``old_since`` present, not null, and not a
+    YYYY-MM-DD date before ``date``; norgate-data's ``entry_problems()``
+    refuses them) are corrupt records, not old ones. Their tenure is unknown,
+    so they are never applied: a ticker with one resolves to nothing in step 2
+    and in the forward map (so step 0 refuses an override target that has
+    one), and a chain whose next hop would be one is refused rather than
+    stopped or followed, as the reference ``successor_on`` raises. Their
+    targets are still screened by :meth:`target_since` (that only removes
+    candidates). The loader warns once, naming them (#524 review).
     """
 
     def __init__(self, entries=()):
         super().__init__()
         self.entries: list[dict] = []
+        self.malformed: list[str] = []            # "OLD -> NEW: why", for the loader's warning
         for e in entries:
             try:
                 old, new = str(e["old"]).strip().upper(), str(e["new"]).strip()
             except (KeyError, TypeError):
                 continue
             date = _parse_day(e.get("date"))
-            dated = "old_since" in e and date is not None
+            problem = _old_since_problem(e)
+            dated = "old_since" in e and date is not None and problem is None
             old_since = _parse_day(e.get("old_since")) if dated else None
-            if dated and e.get("old_since") is not None and old_since is None:
-                dated = False                     # malformed bound: treat as pre-#60
+            if problem:
+                self.malformed.append(f"{old} -> {new}: {problem}")
             self.entries.append({"old": old, "new": new, "raw_date": str(e.get("date", "")),
-                                 "date": date, "old_since": old_since, "dated": dated})
-        self.legacy_count = sum(1 for e in self.entries if not e["dated"])
+                                 "date": date, "old_since": old_since, "dated": dated,
+                                 "malformed": problem is not None})
+        self.legacy_count = sum(1 for e in self.entries if not e["dated"] and not e["malformed"])
+        self._malformed_olds = {e["old"] for e in self.entries if e["malformed"]}
         # The forward map, built exactly as before #523 (latest entry per OLD
         # wins), except that a dated later hop must pass the same-holder check.
+        # A ticker whose resolution would apply a malformed entry is left out
+        # and listed in ``refused`` (step 0 checks it).
+        self.refused: set[str] = set()
         latest: dict[str, dict] = {}
         for e in sorted(self.entries, key=lambda e: e["raw_date"]):
             latest[e["old"]] = e
         for old, first in latest.items():
-            self[old] = self._follow(first, {old})
+            try:
+                if old in self._malformed_olds:
+                    raise _RefusedRename(old)
+                self[old] = self._follow(first, {old})
+            except _RefusedRename:
+                self.refused.add(old)
         # Rule 3 (#523): a bare file that a dated rename created is not that
         # ticker's file before the rename date (``GREE -> VIP`` made VIP.parquet
         # Greenidge; 2013-2015 VIP is VimpelCom). Stamped targets (stale
@@ -991,7 +1042,8 @@ class CorpusRenames(dict):
 
         self._target_since: dict[str, object] = {}
         for e in self.entries:
-            if e["dated"] and parse_security(e["new"].upper())[1] is None:
+            if ((e["dated"] or (e["malformed"] and e["date"] is not None))
+                    and parse_security(e["new"].upper())[1] is None):
                 key = e["new"].upper()
                 if key not in self._target_since or e["date"] > self._target_since[key]:
                     self._target_since[key] = e["date"]
@@ -999,6 +1051,15 @@ class CorpusRenames(dict):
     def _next_hop(self, target: str, prev: dict):
         """The entry that moved the file under *target* on, after *prev* put it there."""
         cands = [e for e in self.entries if e["old"] == target.upper()]
+        if not cands:
+            return None
+        # A malformed entry that could be the next hop: whether the same company
+        # still held *target* is unknown, so neither stopping nor following is
+        # safe. Like the reference, only hops dated after *prev* are inspected.
+        if any(e["malformed"] and (not prev["dated"] or e["date"] is None or e["date"] > prev["date"])
+               for e in cands):
+            raise _RefusedRename(target)
+        cands = [e for e in cands if not e["malformed"]]
         if not cands:
             return None
         if not prev["dated"] or all(not e["dated"] for e in cands):
@@ -1042,8 +1103,8 @@ class CorpusRenames(dict):
 
         old = str(ticker).strip().upper()
         cands = [e for e in self.entries if e["old"] == old]
-        if not cands:
-            return None
+        if not cands or old in self._malformed_olds:
+            return None                           # malformed: refuse, leave for review
         if all(not e["dated"] for e in cands):
             return self.get(old)                  # pre-#60: today's undated map
         lag = pd.Timedelta(days=lag_days)
@@ -1056,7 +1117,10 @@ class CorpusRenames(dict):
             # none covers the date, or the corpus records overlapping tenures
             # for one ticker: refuse rather than pick a company
             return None
-        return self._follow(pick[0], {old})
+        try:
+            return self._follow(pick[0], {old})
+        except _RefusedRename:
+            return None
 
     def target_since(self, security: str):
         """Date a dated rename created bare file *security*, else ``None``."""
@@ -1073,6 +1137,8 @@ def load_corpus_renames(config: dict | None) -> CorpusRenames:
     gives ``A -> C``, subject to the same-holder check). Absent or unreadable
     file -> empty. A file whose entries predate ``old_since``
     (norgate-data#60) logs ONE warning here and resolves as it did before #523.
+    Entries with a present but malformed ``old_since`` log ONE further warning
+    naming them, and are refused (see :class:`CorpusRenames`).
 
     This is a **storage-location map**, not membership data. The dated roster is
     still the sole authority for whether the company belongs to the index on a
@@ -1099,6 +1165,11 @@ def load_corpus_renames(config: dict | None) -> CorpusRenames:
             "earlier can resolve to the renamed company. Backfill the corpus with "
             "norgate-data's scripts/rename_tenure.py.",
             path, renames.legacy_count, len(renames.entries))
+    if renames.malformed:
+        logger.warning(
+            "%s: %d of %d rename(s) have a malformed 'old_since' and are refused, not applied "
+            "(norgate-data's entry_problems() rejects them; fix the record): %s",
+            path, len(renames.malformed), len(renames.entries), "; ".join(renames.malformed))
     return renames
 
 
@@ -1217,6 +1288,9 @@ def resolve_security_id(ticker: str, date, candidate_map: dict,
             # Overrides name a security identity, while _renames.json names its
             # current storage file.  A later corpus rename (PSKY -> SKYD,
             # IAC -> PPLI) must not invalidate an older reviewed override.
+            # A target whose rename record is malformed is refused (#524).
+            if isinstance(corpus_renames, CorpusRenames) and target.upper() in corpus_renames.refused:
+                return None, _describe(seen)
             storage_target = (corpus_renames or {}).get(target.upper(), target)
             bare = parse_security(storage_target)[0]
             match = [c for c in candidate_map.get(bare, []) if c[0] == storage_target]

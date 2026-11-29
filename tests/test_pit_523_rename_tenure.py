@@ -446,3 +446,132 @@ def test_chain_following_agrees_with_norgate_data_reference(renames):
                     disagreements += 1
                     assert got == want, (chain, t, str(q.date()))
     assert checked > 100_000 and disagreements == 0
+
+
+# ---------------------------------------------------------------------------
+# A present but malformed old_since is a corrupt record: refused, not unbounded
+# (Shardul's #524 review). Missing key = pre-#60 format (unbounded, as today);
+# null = "no earlier holder" (unbounded by design); anything else that is not a
+# YYYY-MM-DD date before ``date`` is what norgate-data's entry_problems()
+# refuses, and the resolver refuses it too.
+# ---------------------------------------------------------------------------
+
+_BAD_OLD_SINCE = ["2025-8-29x", "2025-08-29T00:00:00", "garbage", "", 20250829,
+                  "2026-08-17", "2026-09-01"]   # last two: not before the rename date
+
+
+def _malformed_warnings(caplog):
+    return [rec for rec in caplog.records if "malformed" in rec.getMessage()]
+
+
+class TestMalformedOldSince:
+
+    def test_shardul_repro_resolves_to_nothing(self):
+        r = pit.CorpusRenames([{"old": "BBBY", "new": "NXH", "date": "2026-08-17",
+                                "old_since": "2025-8-29x"}])
+        assert r.successor_on("BBBY", pd.Timestamp("2010-06-30"), 10) is None
+
+    @pytest.mark.parametrize("bad", _BAD_OLD_SINCE)
+    def test_refused_on_every_date(self, bad):
+        # Its tenure is unknown, so no date is safe: not 2010 (Bed Bath & Beyond),
+        # and not just before the rename either. Left for review.
+        r = pit.CorpusRenames([dict(_bbby_entry(), old_since=bad)])
+        for day in ("2010-06-30", "2025-12-31", "2026-08-14", "2026-08-20"):
+            assert r.successor_on("BBBY", pd.Timestamp(day), 10) is None, day
+        assert "BBBY" not in r
+
+    def test_end_to_end_without_the_override_is_unresolved(self, renames, monkeypatch):
+        monkeypatch.delitem(pit.PIT_PARQUET_SECURITY_OVERRIDES, "BBBY", raising=False)
+        r = renames([dict(_bbby_entry(), old_since="2025-8-29x")])
+        assert resolve_security_id("BBBY", "2010-06-30", _bbby_map(), corpus_renames=r)[0] is None
+
+    def test_null_old_since_stays_unbounded(self, renames, caplog):
+        caplog.set_level(logging.WARNING, logger="helpers.point_in_time")
+        r = renames([dict(_bbby_entry(), old_since=None)])
+        assert r.successor_on("BBBY", pd.Timestamp("2010-06-30"), 10) == "NXH"
+        assert r["BBBY"] == "NXH"
+        assert not _malformed_warnings(caplog)
+
+    def test_missing_key_stays_unbounded(self, renames, monkeypatch, caplog):
+        monkeypatch.delitem(pit.PIT_PARQUET_SECURITY_OVERRIDES, "BBBY", raising=False)
+        caplog.set_level(logging.WARNING, logger="helpers.point_in_time")
+        # a corrupt record elsewhere in the file does not change the old format
+        r = renames([_bbby_entry(old_since=False),
+                     {"old": "QQQQ", "new": "ZZZZ", "date": "2020-01-06", "old_since": "bad"}])
+        assert r.successor_on("BBBY", pd.Timestamp("2010-06-30"), 10) == "NXH"
+        assert resolve_security_id("BBBY", "2010-06-30", _bbby_map(), corpus_renames=r)[0] == "NXH"
+        assert r.legacy_count == 1           # the malformed entry is not counted as pre-#60
+
+    def test_malformed_chain_hop_is_not_followed(self, renames):
+        # AAA -> BBB is clean; BBB -> CCC has a corrupt bound, so whether the same
+        # company still held BBB is unknown. Neither BBB nor CCC is safe.
+        r = renames([{"old": "AAA", "new": "BBB", "date": "2010-03-01", "old_since": None},
+                     {"old": "BBB", "new": "CCC", "date": "2020-06-01", "old_since": "2010-3-01x"}])
+        assert r.successor_on("AAA", pd.Timestamp("2009-06-30"), 0) is None
+        assert "AAA" not in r and "BBB" not in r
+        m = _map([("BBB", "1990-01-02", "2026-09-28"), ("CCC", "1990-01-02", "2026-09-28")])
+        assert resolve_security_id("AAA", "2009-06-30", m, corpus_renames=r)[0] is None
+
+    def test_malformed_hop_dated_before_the_chain_is_ignored(self, renames):
+        # The reference only inspects hops dated after the one that put the file
+        # under BBB; an earlier corrupt BBB record is not on this file's path.
+        r = renames([{"old": "AAA", "new": "BBB", "date": "2010-03-01", "old_since": None},
+                     {"old": "BBB", "new": "CCC", "date": "2008-06-02", "old_since": "bad"}])
+        assert r.successor_on("AAA", pd.Timestamp("2009-06-30"), 0) == "BBB"
+
+    def test_override_target_with_a_malformed_rename_is_refused(self, renames, monkeypatch):
+        monkeypatch.setitem(pit.PIT_PARQUET_SECURITY_OVERRIDES, "OLDCO",
+                            [("2004-01-01", "2026-12-31", "MID")])
+        m = _map([("MID", "1990-01-02", "2026-11-13"), ("FINAL", "1990-01-02", "2026-11-13")])
+        r = renames([{"old": "MID", "new": "FINAL", "date": "2026-10-06", "old_since": "2015-1-02"}])
+        assert resolve_security_id("OLDCO", "2010-06-30", m, corpus_renames=r)[0] is None
+
+    def test_rule_3_still_screens_a_malformed_renames_target(self, renames):
+        # GREE -> VIP made the bare VIP file even if its bound is corrupt; it is
+        # still no candidate for 2014 VIP (VimpelCom).
+        r = renames([{"old": "GREE", "new": "VIP", "date": "2026-07-24", "old_since": "bad"}])
+        assert r.target_since("VIP") == pd.Timestamp("2026-07-24")
+        assert resolve_security_id("VIP", "2014-06-30", _vip_map(), corpus_renames=r)[0] == "VEON"
+
+    def test_warns_once_per_load_naming_the_entries(self, renames, caplog):
+        caplog.set_level(logging.WARNING, logger="helpers.point_in_time")
+        r = renames([dict(_bbby_entry(), old_since="2025-8-29x"),
+                     {"old": "GREE", "new": "VIP", "date": "2026-07-24", "old_since": 20250101},
+                     {"old": "BK", "new": "BNY", "date": "2026-05-21", "old_since": None}])
+        for day in ("2010-06-30", "2026-01-02", "2026-08-20"):
+            resolve_security_id("BBBY", day, _bbby_map(), corpus_renames=r)
+            resolve_security_id("GREE", day, _vip_map(), corpus_renames=r)
+        warned = _malformed_warnings(caplog)
+        assert len(warned) == 1
+        msg = warned[0].getMessage()
+        assert "BBBY -> NXH" in msg and "2025-8-29x" in msg
+        assert "GREE -> VIP" in msg and "20250101" in msg
+        assert "BK -> BNY" not in msg
+        # no pre-#60 warning: every entry has the key
+        assert not [rec for rec in caplog.records if "pre norgate-data#60" in rec.getMessage()]
+
+    def test_clean_file_does_not_warn(self, renames, caplog):
+        caplog.set_level(logging.WARNING, logger="helpers.point_in_time")
+        renames([_bbby_entry(), {"old": "BK", "new": "BNY", "date": "2026-05-21", "old_since": None}])
+        assert not _malformed_warnings(caplog)
+
+
+def test_malformed_entries_agree_with_norgate_data_reference():
+    """Where the reference raises on a corrupt record, the resolver returns None."""
+    import random
+
+    rng = random.Random(5241)
+    queries = [pd.Timestamp(f"{y}-{md}") for y in range(2003, 2028) for md in ("01-15", "09-15")]
+    checked = refused = 0
+    for chain in _synthetic_chains(300, seed=5240):
+        chain = [dict(e, old_since=rng.choice(_BAD_OLD_SINCE)) if rng.random() < 0.25 else e
+                 for e in chain]
+        r = pit.CorpusRenames(chain)
+        for t in ("AAA", "BBB", "CCC", "DDD", "EEE"):
+            for q in queries:
+                want = _ref_or_refused(chain, t, q)
+                got = _no_hang(lambda: r.successor_on(t, q, 0))
+                checked += 1
+                refused += want is None
+                assert got == want, (chain, t, str(q.date()))
+    assert checked > 10_000 and refused > 0
