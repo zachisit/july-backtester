@@ -73,6 +73,34 @@ def cast_value(s: str) -> Any:
     return s
 
 
+class OverrideError(ValueError):
+    """A ``--set KEY=VALUE`` value could not be parsed for a structured key."""
+
+
+#: --set keys whose value is JSON, with the required top-level type and an example (#487).
+_JSON_SET_KEYS = {
+    "portfolio_cost_bps": (dict, '{"VIXY": 20, "SVXY": 20, "SGOV": 5}'),
+    "portfolio_symbol_map": (dict, '{"vix": "$VIX", "vix3m": "$VIX3M"}'),
+    "portfolio_settlement_rules": (list, '[["1900-01-01", 2], ["2024-05-28", 1]]'),
+}
+
+
+def _parse_json_override(key: str, raw: str):
+    """Decode a structured ``--set`` value; a clear :class:`OverrideError` otherwise."""
+    import json
+    kind, example = _JSON_SET_KEYS[key]
+    what = "object" if kind is dict else "array"
+    try:
+        value = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise OverrideError(f"--set {key}=... is not valid JSON ({exc.msg} at column {exc.colno}). "
+                            f"Expected a JSON {what}, e.g. --set '{key}={example}'") from exc
+    if not isinstance(value, kind):
+        raise OverrideError(f"--set {key}=... must be a JSON {what}, e.g. --set '{key}={example}'; "
+                            f"got {raw.strip()!r}")
+    return value
+
+
 # ---------------------------------------------------------------------------
 # Parser builder
 # ---------------------------------------------------------------------------
@@ -293,6 +321,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Cap the simulation pool at N workers (each holds a copy of the data). 1 = serial",
     )
 
+    parser.add_argument(
+        "--portfolio-strategy", dest="portfolio_strategy", metavar="NAME",
+        help="Run a fully funded target-weight portfolio strategy (e.g. "
+             "\"VIX eVRP Dual (SGOV funded)\") instead of portfolios x strategies",
+    )
+
     # ---- ESCAPE HATCH ----
     parser.add_argument(
         "--set", dest="overrides", action="append", metavar="KEY=VALUE",
@@ -323,6 +357,7 @@ _DIRECT_KEYS = [
     "save_individual_trades", "save_only_filtered_trades",
     "noise_injection_pct", "rolling_sharpe_window",
     "export_ml_features", "upload_to_s3", "max_workers",
+    "portfolio_strategy",
 ]
 
 
@@ -378,7 +413,10 @@ def apply_overrides(config_dict: dict, args: argparse.Namespace) -> dict:
             print(f"[WARNING] --set value ignored (no '='): {item!r}", file=sys.stderr)
             continue
         k, v = item.split("=", 1)
-        config_dict[k.strip()] = cast_value(v.strip())
+        if k.strip() in _JSON_SET_KEYS:
+            config_dict[k.strip()] = _parse_json_override(k.strip(), v)
+        else:
+            config_dict[k.strip()] = cast_value(v.strip())
 
     return config_dict
 
@@ -422,7 +460,7 @@ _SECTIONS: list[tuple[str, str, list[dict]]] = [
         {
             "flag": "--end <YYYY-MM-DD>",
             "config_key": "end_date",
-            "desc": "Backtest end date. Defaults to today.",
+            "desc": "Backtest end date. Defaults to end_date in config.py (a fixed date, not today).",
             "options": None,
             "example": "python main.py --end 2023-12-31",
         },
@@ -490,6 +528,28 @@ _SECTIONS: list[tuple[str, str, list[dict]]] = [
             "options": None,
             "example": 'python main.py --strategies "SMA Crossover (20d/50d)"',
         },
+        {
+            "flag": "--portfolio-strategy <NAME>",
+            "config_key": "portfolio_strategy",
+            "desc": (
+                "Run a @register_target_weight plugin through the fully funded\n"
+                "      target-weight engine INSTEAD of portfolios x strategies (#487).\n"
+                "      See docs/TARGET_WEIGHT_PORTFOLIOS.md."
+            ),
+            "options": None,
+            "example": 'python main.py --portfolio-strategy "VIX eVRP Dual (SGOV funded)"',
+        },
+        {
+            "flag": "--set entry_priority=<str>",
+            "config_key": "entry_priority",
+            "desc": (
+                "Order of same-bar entries when cash or caps bind. \"score\" uses the\n"
+                "      strategy's entry_score column (#500). Per-bar caps:\n"
+                "      max_new_positions_per_bar, max_new_risk_per_bar (None = no limit)."
+            ),
+            "options": "alphabetical | signal_date | random_seed | score",
+            "example": "python main.py --set entry_priority=score --set max_new_positions_per_bar=3",
+        },
     ]),
     ("costs", "EXECUTION & COSTS", [
         {
@@ -548,6 +608,26 @@ _SECTIONS: list[tuple[str, str, list[dict]]] = [
             "options": None,
             "example": "python main.py --volume-impact 0.1",
         },
+        {
+            "flag": "--set position_sizing_method=<str>",
+            "config_key": "position_sizing_method",
+            "desc": (
+                "How entries are sized. \"fixed_risk\" (#501) risks risk_per_trade of\n"
+                "      equity through the position's real stop (needs a stop with a level)."
+            ),
+            "options": "fixed | kelly | vol_parity | risk_parity | risk_pct_capped | fixed_contracts | fixed_risk",
+            "example": "python main.py --set position_sizing_method=fixed_risk --set risk_per_trade=0.005",
+        },
+        {
+            "flag": "--set universe_min_price=<float>",
+            "config_key": "universe_min_price",
+            "desc": (
+                "rule: universes only. Price screen on adjusted closes; default 0.0 = off\n"
+                "      since 1.17.0 (was 5.0). A positive value is look-ahead and logs a WARNING."
+            ),
+            "options": None,
+            "example": "python main.py --set universe_min_price=5.0",
+        },
     ]),
     ("stop", "STOP LOSS", [
         {
@@ -561,6 +641,18 @@ _SECTIONS: list[tuple[str, str, list[dict]]] = [
             ),
             "options": "none | pct:<value> | atr:<period>:<multiplier>",
             "example": "python main.py --stop pct:0.05 pct:0.10 atr:14:3.0",
+        },
+        {
+            "flag": "--set gap_below_stop_on_entry=<str>",
+            "config_key": "gap_below_stop_on_entry",
+            "desc": (
+                "Entry whose fill is already through its atr / signal_bar /\n"
+                "      signal_bar_low stop (#499). Stops anchored to the fill (percentage,\n"
+                "      points, trailing_atr) never trigger it. signal_bar, signal_bar_low,\n"
+                "      points, trailing_atr and time_stop are set in config.py."
+            ),
+            "options": "skip | exit_at_open | ignore",
+            "example": "python main.py --set gap_below_stop_on_entry=ignore",
         },
     ]),
     ("filtering", "FILTERING", [
