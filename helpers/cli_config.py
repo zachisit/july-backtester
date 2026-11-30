@@ -460,7 +460,7 @@ _SECTIONS: list[tuple[str, str, list[dict]]] = [
         {
             "flag": "--end <YYYY-MM-DD>",
             "config_key": "end_date",
-            "desc": "Backtest end date. Defaults to today.",
+            "desc": "Backtest end date. Defaults to end_date in config.py (a fixed date, not today).",
             "options": None,
             "example": "python main.py --end 2023-12-31",
         },
@@ -528,6 +528,28 @@ _SECTIONS: list[tuple[str, str, list[dict]]] = [
             "options": None,
             "example": 'python main.py --strategies "SMA Crossover (20d/50d)"',
         },
+        {
+            "flag": "--portfolio-strategy <NAME>",
+            "config_key": "portfolio_strategy",
+            "desc": (
+                "Run a @register_target_weight plugin through the fully funded\n"
+                "      target-weight engine INSTEAD of portfolios x strategies (#487).\n"
+                "      See docs/TARGET_WEIGHT_PORTFOLIOS.md."
+            ),
+            "options": None,
+            "example": 'python main.py --portfolio-strategy "VIX eVRP Dual (SGOV funded)"',
+        },
+        {
+            "flag": "--set entry_priority=<str>",
+            "config_key": "entry_priority",
+            "desc": (
+                "Order of same-bar entries when cash or caps bind. \"score\" uses the\n"
+                "      strategy's entry_score column (#500). Per-bar caps:\n"
+                "      max_new_positions_per_bar, max_new_risk_per_bar (None = no limit)."
+            ),
+            "options": "alphabetical | signal_date | random_seed | score",
+            "example": "python main.py --set entry_priority=score --set max_new_positions_per_bar=3",
+        },
     ]),
     ("costs", "EXECUTION & COSTS", [
         {
@@ -586,6 +608,26 @@ _SECTIONS: list[tuple[str, str, list[dict]]] = [
             "options": None,
             "example": "python main.py --volume-impact 0.1",
         },
+        {
+            "flag": "--set position_sizing_method=<str>",
+            "config_key": "position_sizing_method",
+            "desc": (
+                "How entries are sized. \"fixed_risk\" (#501) risks risk_per_trade of\n"
+                "      equity through the position's real stop (needs a stop with a level)."
+            ),
+            "options": "fixed | kelly | vol_parity | risk_parity | risk_pct_capped | fixed_contracts | fixed_risk",
+            "example": "python main.py --set position_sizing_method=fixed_risk --set risk_per_trade=0.005",
+        },
+        {
+            "flag": "--set universe_min_price=<float>",
+            "config_key": "universe_min_price",
+            "desc": (
+                "rule: universes only. Price screen on adjusted closes; default 0.0 = off\n"
+                "      since 1.17.0 (was 5.0). A positive value is look-ahead and logs a WARNING."
+            ),
+            "options": None,
+            "example": "python main.py --set universe_min_price=5.0",
+        },
     ]),
     ("stop", "STOP LOSS", [
         {
@@ -599,6 +641,17 @@ _SECTIONS: list[tuple[str, str, list[dict]]] = [
             ),
             "options": "none | pct:<value> | atr:<period>:<multiplier>",
             "example": "python main.py --stop pct:0.05 pct:0.10 atr:14:3.0",
+        },
+        {
+            "flag": "--set gap_below_stop_on_entry=<str>",
+            "config_key": "gap_below_stop_on_entry",
+            "desc": (
+                "Entry whose fill is already through its atr / signal_bar stop (#499).\n"
+                "      Other stop types (signal_bar, signal_bar_low, points, trailing_atr)\n"
+                "      and time_stop are set in config.py."
+            ),
+            "options": "skip | exit_at_open | ignore",
+            "example": "python main.py --set gap_below_stop_on_entry=ignore",
         },
     ]),
     ("filtering", "FILTERING", [
