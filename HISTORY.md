@@ -1,5 +1,7 @@
 # Release History
 
+Dates are GitHub release dates; v1.6.1 and v1.7.0, which have tags but no GitHub release, use their tag dates. A few releases were published a day after tagging.
+
 ## [1.17.0] — Unreleased
 
 Not yet tagged. `version.py` already reads `1.17.0` (bumped in #475); the date is set when the release is cut. This section covers everything merged since [v1.16.0](docs/releases/v1.16.0.md).
@@ -20,14 +22,14 @@ Not yet tagged. `version.py` already reads `1.17.0` (bumped in #475); the date i
 ### New (opt-in; existing configs unchanged)
 
 - **Target-weight multi-asset portfolio mode** (`portfolio_strategy`, #487/#489). A separate engine for fully funded multi-asset baskets, run through the normal `main.py` / `report.py` flow. Prior-close target weights execute at the next open with a signed-exposure band, a cash sleeve, per-symbol bps costs and no borrowing or shorting. Settlement is modelled (`settled_only`, `gfv_aware` for the Reg T cash-account rule, and `immediate`), and every run reports all three. Strategies register with `register_target_weight`; `report.py` renders a NAV-based tearsheet. Ships the `vix_evrp_sgov` plugin. Per-symbol strategies never reach this path, and their behaviour is unchanged.
-- **Rotation `entry_gate`** (#515/#517). `run_rotation(..., entry_gate=...)`, or `register_rotation(entry_gate=...)`, takes a callable with the `regime_gate` contract. When it returns `False` on a rebalance, sells run as normal and held names keep their weights, but no new names are bought (their slots stay in cash) and drift top-ups are blocked. `regime_gate=False` still liquidates and takes precedence. Only a real bool is a verdict: a non-bool or raising gate logs a warning, fails open and is counted in `entry_gate_errors`. With a gate supplied the result also carries `entry_gate_closed_rebalances` and `entry_gate_blocked_entries`. `entry_gate=None` is byte-for-byte unchanged, result keys included.
+- **Rotation `entry_gate`** (#515/#517). `run_rotation(..., entry_gate=...)`, or `register_rotation(entry_gate=...)`, takes a callable with the `regime_gate` contract. When it returns `False` on a rebalance, sells run as normal and held names keep the target weights they would have had un-gated, so withheld slots stay in cash rather than being re-spread. No new names are bought and drift top-ups are blocked; over-weight trims still run. `regime_gate=False` still liquidates and takes precedence. Only a real bool is a verdict: a non-bool or raising gate logs a warning, fails open and is counted in `entry_gate_errors`. With a gate supplied the result also carries `entry_gate_closed_rebalances` and `entry_gate_blocked_entries`. `entry_gate=None` is byte-for-byte unchanged, result keys included.
 - **`fixed_risk` sizing, a `signal_bar_low` stop and a session-count `time_stop`** (#501/#503). `signal_bar_low` is the raw low minus an offset, rounded to cents, with an optional ATR trail. A cash-clamped `fixed_risk` entry can still come out fractional until #507 is fixed.
 - **`entry_priority: "score"` and per-bar entry limits** (`max_new_positions_per_bar`, `max_new_risk_per_bar`), plus an optional entry-candidate log and shadow returns for skipped candidates (#500/#504). The default ordering is unchanged. Once cash or the caps bind, the score decides which trades are taken, not just their order.
 - **New sizing condition `sbl_adjusted_fallback`** (#511/#512). Each `signal_bar_low` entry whose stop came from the adjusted Low (no `raw_low` in `signal_aux` and no `Low_raw` / `raw_low` column) is counted in `sizing_diagnostics` and in the run's "Position sizing" report. The once-per-symbol warning stays, and stop levels are unchanged. Only entries whose level took effect are counted: under `gap_below_stop_on_entry: "ignore"`, an entry whose level was discarded is not counted (#513/#514).
 
 ### Fixes
 
-- **`report.py` no longer silently assumes $50,000 of capital** for a trades CSV with no `config_snapshot.json` (#505/#506). A trade log from a $1M backtest used to report roughly double its true CAGR, with no warning. Capital now resolves as `--equity` > `config_snapshot.json` > `wfa_inputs.json` > the companion `<stem>_equity.csv` (only when its change reconciles with the trades' total Profit) > the default, the last with a WARNING. Runs with a snapshot or `--equity` are unchanged.
+- **`report.py` no longer silently assumes $50,000 of capital** for a trades CSV with no `config_snapshot.json` (#505/#506). A trade log from a $1M backtest used to report roughly double its true CAGR, with no warning. Capital now resolves as `--equity` > `config_snapshot.json` > `wfa_inputs.json` > the companion `<stem>_equity.csv` (only when its change reconciles with the trades' total Profit and its first point is at least $1,000) > the default, the last with a WARNING. The walk-forward checks the curve against the run's own saved capital, independently of `--equity`. Runs with a snapshot or `--equity` are unchanged.
 - **Rotation handles nullable missing quotes** (#532, merged with #517). A `pd.NA` or `None` Open or Close (nullable `Float64` / `object` columns) behaves exactly like a float NaN instead of raising `TypeError`.
 - PIT rosters: dashed share-class spellings (`BRK-B`) resolve to the corpus's dotted files (#485/#486); ATGE's 2009–2012 S&P tenure resolves to DeVry (`DV-201705`, #498).
 - The tearsheet's walk-forward reuses `main.py`'s inputs, so it matches the terminal verdict (#477/#478).
@@ -106,6 +108,8 @@ Engine correctness: the 12-bug audit, ATR signal-bar anchors and data-quality ch
 
 Survivorship-free data and cross-sectional rotation. Release notes: [v1.14.0](https://github.com/zachisit/july-backtester/releases/tag/v1.14.0).
 
+**Results change** for survivorship universes that include `CON`, `PRN` or `NUL`: pre-guard files for those delisted names were read as missing (#345/#351).
+
 - **Cross-sectional rotation** as a strategy kind: `register_rotation`, a rotation-aware engine path and `custom_strategies/momentum_rotation_example.py` (#296).
 - **Rule-based point-in-time universes** built from liquidity, price and listing status (#292); PIT aliases (#297).
 - **`data_provider: "merged"`**, a unified Norgate + Polygon provider (#199). Its backing corpus has known `1e-06` sentinel bars (#350); treat merged-provider output as unvalidated until that is resolved.
@@ -125,6 +129,8 @@ Release notes: [v1.13.0](https://github.com/zachisit/july-backtester/releases/ta
 
 v3 PDF tearsheet. Release notes: [v1.12.0](https://github.com/zachisit/july-backtester/releases/tag/v1.12.0).
 
+**Results change** (engine) for survivorship-free runs: forced-exit enforcement was corrected (#217). PDF Sharpe/Sortino also change (#250, below).
+
 - **`report.py` defaults to a dense 2-page tearsheet** (#248/#249): KPI tiles, full metrics, trailing returns, a monthly P&L strip and six small-multiple charts. The 14-page layout remains as `--layout classic`. New `trade_analyzer/metrics_v3.py` (Omega, Gain/Pain, Ulcer, Serenity, Recovery Factor and more).
 - **Results change (PDF Sharpe/Sortino):** the daily equity series is built on business days, fixing a 365-vs-252 annualization mismatch that roughly halved reported Sharpe (#250).
 - Loud warning when a `I:VIX` / `I:TNX` dependency fails to fetch (#262); asset-class smoothness verdict profiles (#237); `mc_sampling="auto"` (#243).
@@ -141,7 +147,9 @@ Futures exit and execution (#234). Release notes: [v1.11.0](https://github.com/z
 
 ## [1.10.0] — 2026-07-25
 
-Futures support. Release notes: [v1.10.0](https://github.com/zachisit/july-backtester/releases/tag/v1.10.0). The equity path is byte-for-byte unchanged, enforced by a golden-master suite.
+Futures support. Release notes: [v1.10.0](https://github.com/zachisit/july-backtester/releases/tag/v1.10.0). The default equity path is byte-for-byte unchanged, enforced by a golden-master suite.
+
+**Results change** for `include_delisted=True` runs: survivorship force-close had been silently disabled (#231/#232, under Fixes below).
 
 - **Instrument-metadata layer** (`helpers/instruments.py`, #229/#230): per-symbol point value, tick size, margin mode, cost model, integer units, borrow and calendar.
 - **Futures execution**: initial-margin accounting, whole contracts, `$/point` P&L, `{"type": "points"}` stops, per-contract commission, tick slippage, no borrow on shorts.
@@ -152,6 +160,8 @@ Futures support. Release notes: [v1.10.0](https://github.com/zachisit/july-backt
 ## [1.9.0] — 2026-07-15
 
 Release notes: [v1.9.0](https://github.com/zachisit/july-backtester/releases/tag/v1.9.0).
+
+**Results change** for survivorship / delisted runs (actual last close, recomputed equity curve; #147, #149, #154) and on days when signals compete for cash (deterministic same-day entry order, #160).
 
 - **Point-in-time universes**: `pit:nq100` / `pit:sp500` with per-date membership gating and delisted-ticker handling (#166, #187, #198).
 - **Position-sizing framework**: Kelly and risk-based sizing (#66, #78). **OHLCV quality-score gate** (#77). **Deterministic same-day entry order** (#160).
@@ -168,6 +178,8 @@ Release notes: [v1.8.2](https://github.com/zachisit/july-backtester/releases/tag
 ## [1.8.1] — 2026-05-23
 
 Release notes: [v1.8.1](https://github.com/zachisit/july-backtester/releases/tag/v1.8.1).
+
+**Results change** versus 1.8.0 for VIX-dependent strategies on the parquet provider.
 
 - **Fix:** 1.8.0's parquet ticker alias also turned `$VIX` into `VIX`, so `dependencies=["vix"]` silently loaded an unrelated stock series. Only the Polygon `I:` prefix is stripped now; `$VIX` and `^VIX` are preserved.
 
@@ -221,7 +233,7 @@ Release notes: [v1.5.1](https://github.com/zachisit/july-backtester/releases/tag
 Release notes: [v1.5.0](https://github.com/zachisit/july-backtester/releases/tag/v1.5.0).
 
 - **`--version`**; `version.py` is the single source of truth (#120).
-- **Cache fix:** a cached file whose first bar lags the requested start by more than 30 days is treated as a miss, so a plan upgrade is picked up (#123/#125).
+- **Cache fix:** a cached file whose first bar lags the requested start by more than 30 days is treated as a miss, so a plan upgrade is picked up (#123/#125). Runs that had been served a truncated cache get the full history, so their results can change.
 - README strategy-authoring guide (#126/#127).
 
 ## [1.4.0] — 2026-04-10
