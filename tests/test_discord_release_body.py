@@ -1,0 +1,80 @@
+"""Tests for .github/scripts/discord_release_body.py (#543): Markdown tables in a
+release body are rewritten as bullets for Discord embeds, which don't render
+tables."""
+
+import importlib.util
+import os
+
+_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_spec = importlib.util.spec_from_file_location(
+    "discord_release_body", os.path.join(_ROOT, ".github", "scripts", "discord_release_body.py"))
+drb = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(drb)
+
+
+TABLE = """\
+## Upgrade
+
+| Setting or behavior | v1.17.0 behavior | Compatibility option |
+| --- | --- | --- |
+| `rule:` price screen | `universe_min_price` defaults to `0.0`. | Set `universe_min_price: 5.0`. |
+| Sizing at the open | Sized from open-marked equity. | None. |
+
+Use the pinned requirements."""
+
+
+def test_table_becomes_bullets_with_header_labelled_extra_columns():
+    out = drb.convert_tables(TABLE)
+    assert "|" not in out
+    assert "• **`rule:` price screen**: `universe_min_price` defaults to `0.0`." in out
+    assert "  ↳ *Compatibility option:* Set `universe_min_price: 5.0`." in out
+    assert "• **Sizing at the open**: Sized from open-marked equity." in out
+    assert "  ↳ *Compatibility option:* None." in out
+    # The header and separator rows are not emitted as data.
+    assert "Setting or behavior" not in out and "---" not in out
+
+
+def test_text_outside_tables_is_unchanged():
+    out = drb.convert_tables(TABLE)
+    assert out.startswith("## Upgrade\n\n")
+    assert out.endswith("\n\nUse the pinned requirements.")
+
+
+def test_body_without_tables_passes_through():
+    body = "# Title\n\n- **bold** item with `code`\n\nA paragraph | with a pipe."
+    assert drb.convert_tables(body) == body
+
+
+def test_pipe_inside_inline_code_or_escaped_is_not_a_column():
+    row = "| `a|b` | x \\| y | z |"
+    assert drb.split_row(row) == ["`a|b`", "x | y", "z"]
+    out = drb.convert_tables("| H1 | H2 | H3 |\n|---|:---:|---:|\n" + row)
+    assert out == "• **`a|b`**: x | y\n  ↳ *H3:* z"
+
+
+def test_two_column_table_and_empty_cells():
+    out = drb.convert_tables("| A | B |\n| --- | --- |\n| one | |\n| two | 2 |")
+    assert out == "• **one**\n• **two**: 2"
+
+
+def test_truncation_is_codepoint_safe_and_noted():
+    body = "é" * 5000
+    out = drb.prepare(body, limit=3500)
+    assert out.startswith("é" * 3500)
+    assert out.endswith(drb.TRUNCATED_NOTE)
+    assert len(out) == 3500 + len(drb.TRUNCATED_NOTE)
+
+
+def test_short_body_not_truncated_and_empty_body_safe():
+    assert drb.prepare("short") == "short"
+    assert drb.prepare("") == ""
+
+
+def test_v1170_release_notes_have_no_table_rows_left():
+    path = os.path.join(_ROOT, "docs", "releases", "v1.17.0.md")
+    if not os.path.exists(path):
+        return
+    with open(path, encoding="utf-8") as fh:
+        out = drb.convert_tables(fh.read())
+    assert not any(line.lstrip().startswith("|") for line in out.splitlines())
+    assert "  ↳ *Compatibility option:* Set `gap_below_stop_on_entry: \"ignore\"`." in out
