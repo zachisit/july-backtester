@@ -57,6 +57,22 @@ def _dependency_warning_for_failed_fetch(symbol: str, dependencies: dict) -> str
     )
 
 
+def _comparison_fetch_symbol(symbol: str, provider: str) -> str:
+    """The spelling main.py passes to the fetcher for a comparison/dependency symbol.
+
+    Parquet gets the symbol UNCHANGED (#521, PR #522 review). The parquet
+    reader resolves index prefixes itself (``I:VIX`` -> ``I_VIX`` -> ``$VIX``,
+    and bare only when ``parquet_bare_index_files`` is set). Pre-normalising
+    here stripped ``I:`` and handed it a bare ``VIX``, which it then took as a
+    plain ticker: VIX the stock, not the index. Every other provider keeps
+    the provider spelling it always got.
+    """
+    from helpers.ticker_normalizer import normalize_ticker
+    if str(provider).lower() == "parquet":
+        return symbol
+    return normalize_ticker(symbol, provider)
+
+
 def _pick_reference_df(comparison_dfs: dict) -> pd.DataFrame:
     """Return the reference DataFrame used to derive the actual data period.
 
@@ -899,7 +915,6 @@ def main():
 
     # --- FETCHING DEPENDENCY & BENCHMARK DATA ---
     from helpers.comparison_tickers import parse_comparison_tickers
-    from helpers.ticker_normalizer import normalize_ticker
 
     try:
         comparison_config = parse_comparison_tickers(CONFIG)
@@ -911,7 +926,7 @@ def main():
         _dependency_symbols = set(comparison_config["dependencies"].values())
         _comparison_windows = {}
         for symbol in comparison_config["all_symbols"]:
-            normalized = normalize_ticker(symbol, CONFIG["data_provider"])
+            normalized = _comparison_fetch_symbol(symbol, CONFIG["data_provider"])
             fetch_start = (_warmup_fetch_start(CONFIG["start_date"], CONFIG)
                            if symbol in _dependency_symbols else CONFIG["start_date"])
             df = data_fetcher(normalized, fetch_start, CONFIG["end_date"], CONFIG)
