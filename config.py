@@ -353,7 +353,8 @@ CONFIG = {
     # ============================================================
     # SECTION 25: POSITION SIZING
     # ============================================================
-    # Position sizing method: "fixed", "kelly", "vol_parity", "risk_parity"
+    # Position sizing method: "fixed", "kelly", "vol_parity", "risk_parity",
+    # "risk_pct_capped", "fixed_contracts", "fixed_risk"
     "position_sizing_method": "fixed",
 
     # Fixed method: % of equity per trade (used by "fixed" method)
