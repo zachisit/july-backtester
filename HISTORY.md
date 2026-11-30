@@ -2,9 +2,9 @@
 
 Dates are GitHub release dates; v1.6.1 and v1.7.0, which have tags but no GitHub release, use their tag dates. A few releases were published a day after tagging.
 
-## [1.17.0] — Unreleased
+## [1.17.0] — 2026-11-30
 
-Not yet tagged. `version.py` already reads `1.17.0` (bumped in #475); the date is set when the release is cut. This section covers everything merged since [v1.16.0](docs/releases/v1.16.0.md).
+Full release notes: [v1.17.0](docs/releases/v1.17.0.md). Covers everything merged since [v1.16.0](docs/releases/v1.16.0.md).
 
 **Results change.** Re-run affected backtests before comparing with older results.
 
@@ -29,6 +29,8 @@ Not yet tagged. `version.py` already reads `1.17.0` (bumped in #475); the date i
 
 ### Fixes
 
+- **A cash-clamped long entry is priced with the instrument's own costs** (#496/#510). The clamp and its #488 step-down used `shares * price + shares * commission_per_share`, while the fill debits `margin_required()` + `commission()`. A per-symbol `commission_value` override therefore sized the clamp off the global commission and debited a different cost from the commission the trade log booked. Every candidate size is now priced through the same helpers. Default equities are bit-identical (golden master unchanged). **Results change** only for cash-clamped entries on symbols with a commission override. An `integer_units` instrument stays whole after the clamp and steps down one unit at a time.
+- **A `cash_full` instrument with `point_value` other than 1 now raises `ValueError`** (#510). The entry debited `notional × point_value` but every `cash_full` long exit credited `shares × price`, so each round trip leaked cash. Equities (1.0) and futures (`initial_margin`) are unaffected. A config that set a multiplier on a cash-funded instrument now stops at startup; use `point_value: 1.0`, or an `initial_margin` (futures) instrument for a multiplier.
 - **`report.py` no longer silently assumes $50,000 of capital** for a trades CSV with no `config_snapshot.json` (#505/#506). A trade log from a $1M backtest used to report roughly double its true CAGR, with no warning. Capital now resolves as `--equity` > `config_snapshot.json` > `wfa_inputs.json` > the companion `<stem>_equity.csv` (only when its change reconciles with the trades' total Profit and its first point is at least $1,000) > the default, the last with a WARNING. The walk-forward checks the curve against the run's own saved capital, independently of `--equity`. Runs with a snapshot or `--equity` are unchanged.
 - **Rotation handles nullable missing quotes** (#532, merged with #517). A `pd.NA` or `None` Open or Close (nullable `Float64` / `object` columns) behaves exactly like a float NaN instead of raising `TypeError`.
 - PIT rosters: dashed share-class spellings (`BRK-B`) resolve to the corpus's dotted files (#485/#486); ATGE's 2009–2012 S&P tenure resolves to DeVry (`DV-201705`, #498).
@@ -46,6 +48,19 @@ Not yet tagged. `version.py` already reads `1.17.0` (bumped in #475); the date i
 
 - Cash-clip rounding fills are pinned for all-in, short and switch entries (#488/#493, tests only).
 - The optional private-strategies submodule pin was bumped (#473).
+
+### Documentation
+
+- `HISTORY.md` backfilled with v1.4.0–v1.15.0, which had been missing (#534/#535).
+- Pre-release docs audit of README, `CLAUDE.md`, `docs/`, the `config.py` comments and `--help-config` against the code (#539/#540): 24 stale, shifted or missing items fixed. Among them: `report.py`'s capital default, the stop-check and gap-fill guidance, the WFA OOS definitions, the `htb_rate_annual` and `end_date` defaults, and new docs for the rotation `entry_gate` and the 1.17.0 sizing and stop keys.
+
+### Verification
+
+Release commit `59ce8111` on `main`:
+
+- **CI** (`Tests`, pinned `requirements.txt`, pandas 2.2.3): passed.
+- **Full suite, local** (macOS, Python 3.12): **4,210 passed, 9 skipped, 11 expected failures, 2 failed**. The 2 failures are `tests/test_open_sizing_equity.py::test_open_entry_treats_infinite_open_as_missing` and `::test_futures_keep_finite_zero_and_negative_opens_but_not_inf`. They occur only under pandas 3 (the local environment has 3.0.3) and are test-fixture issues, not engine behaviour; #529 fixes them. Under the pinned pandas 2.2.3 they pass, as CI shows.
+- **Slow tests** (`-m slow`): **9 passed**.
 
 ## [1.16.0] — 2026-10-24
 
