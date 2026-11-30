@@ -100,6 +100,9 @@ CONFIG = {
     "allocation_per_trade": 0.10,   # fraction of equity per position
     "max_pct_adv": 0.05,            # max order size as % of 20-day avg daily volume
     "execution_time": "open",       # "open" = next-day open fill
+    # Under "open", entries are sized (and heat-checked) from equity marked at
+    # the fill bar's Open: held positions at that Open, or the prior Close when
+    # it is missing (#494). Before 1.17.0 the held book was marked at the Close.
     "roc_thresholds": [0.0, 0.5],
 
     # ============================================================
@@ -115,6 +118,11 @@ CONFIG = {
     #     "bars_back" (default 0) walks the anchor further back: 1 = the bar
     #     BEFORE the trigger, for setups that defend the level preceding the
     #     reversal bar rather than the reversal bar itself.
+    # Also: {"type": "signal_bar_low", ...} (raw-low structural stop with an
+    #     optional ATR trail, issue #501; see the "fixed_risk" block in SECTION 25
+    #     and docs/README_full.md), "points" and "trailing_atr". The session-count
+    #     "time_stop" and the entry-day "gap_below_stop_on_entry" are set in
+    #     SECTION 28.
     "stop_loss_configs": [
         {"type": "none"},
     ],
@@ -241,7 +249,9 @@ CONFIG = {
     #                     every hold bar entry-eligible under this mode.
     #
     # DEFAULT FLIPPED TO "edge" (#401). Under "level" a forward-filled state
-    # series re-enters on the SAME BAR a stop closed the position — measured
+    # series re-entered on the SAME BAR a stop closed the position (under
+    # execution_time="open" the open_exec_same_bar_reentry_guard, #483, now
+    # refuses that re-entry; "close" runs are not guarded) — measured
     # 2 trades where the strategy emitted one decision — and WHICH bar gets
     # taken becomes a function of book size. 29 of 50 functions in
     # helpers/indicators.py forward-fill, so the default library is hold-state
@@ -296,7 +306,8 @@ CONFIG = {
     # When False (default), terminal summary tables show a compact
     # 7-column view: Strategy, P&L (%), vs. SPY (B&H), Sharpe,
     # Max DD, MC Score, WFA Verdict.
-    # When True, all 23 columns are displayed.
+    # When True, two more tables are printed: Extended Metrics and Robustness
+    # (benchmark columns beyond the first depend on the benchmarks configured).
     # Override at runtime with: python main.py --verbose
     "verbose_output": False,
     "exclude_open_positions": False,
@@ -342,7 +353,8 @@ CONFIG = {
     # ============================================================
     # SECTION 25: POSITION SIZING
     # ============================================================
-    # Position sizing method: "fixed", "kelly", "vol_parity", "risk_parity"
+    # Position sizing method: "fixed", "kelly", "vol_parity", "risk_parity",
+    # "risk_pct_capped", "fixed_contracts", "fixed_risk"
     "position_sizing_method": "fixed",
 
     # Fixed method: % of equity per trade (used by "fixed" method)
@@ -508,7 +520,7 @@ CONFIG = {
     # (gap or not). Set "open" to apply stop_gap_fill to armed trails too.
     "stop_gap_fill_armed_trail": "level",
     # Entry-day gap through the initial stop (issue #499). A structural stop
-    # (atr / signal_bar) is fixed before the fill; when the fill (the open under
+    # (atr / signal_bar / signal_bar_low) is fixed before the fill; when the fill (the open under
     # execution_time="open") is already AT OR BEYOND it, the stop was gapped
     # through before it could rest. "skip" (default) = no trade, counted in
     # sizing_diagnostics as skipped_gap_below_stop. "exit_at_open" = take the
@@ -566,6 +578,9 @@ CONFIG = {
     # is "a ranking function + this config": the framework owns top-N selection,
     # weighting, rebalance/trim/add mechanics and all cost/accounting (reusing
     # helpers/instruments.py); the plugin supplies only the ranking (the alpha).
+    # Gates are plugin arguments, not keys here: @register_rotation(regime_gate=...)
+    # liquidates on False; entry_gate=... (#517) keeps holdings but buys nothing
+    # new on False. See helpers/rotation.run_rotation.
     # DISABLED by default -> existing runs are completely unaffected.
     "rotation": {
         "enabled": False,          # master switch for the rotation capability
