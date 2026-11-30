@@ -30,6 +30,7 @@ Not yet tagged. `version.py` already reads `1.17.0` (bumped in #475); the date i
 ### Fixes
 
 - **`report.py` no longer silently assumes $50,000 of capital** for a trades CSV with no `config_snapshot.json` (#505/#506). A trade log from a $1M backtest used to report roughly double its true CAGR, with no warning. Capital now resolves as `--equity` > `config_snapshot.json` > `wfa_inputs.json` > the companion `<stem>_equity.csv` (only when its change reconciles with the trades' total Profit and its first point is at least $1,000) > the default, the last with a WARNING. The walk-forward checks the curve against the run's own saved capital, independently of `--equity`. Runs with a snapshot or `--equity` are unchanged.
+- **A broken rotation `regime_gate` is visible in the result** (#533). With a `regime_gate` supplied, the result carries `regime_gate_errors`: rebalances on which the gate raised or returned a missing scalar (NaN, `pd.NA`, `None`, `NaT`) or a non-scalar (a Series, an array, a list). Each logs one warning. Verdicts are unchanged: the gate still decides by `bool()` and fails open on an exception, and ints and other scalars are verdicts, not errors (`0` still closes). Trades and equity curves are byte-identical to before. A gated run with no trades still returns `None`, but now logs its gate counters (`regime_gate_errors` and/or the `entry_gate_*` keys) once at WARNING, attached to the record as `rotation_gate_counters`.
 - **Rotation handles nullable missing quotes** (#532, merged with #517). A `pd.NA` or `None` Open or Close (nullable `Float64` / `object` columns) behaves exactly like a float NaN instead of raising `TypeError`.
 - PIT rosters: dashed share-class spellings (`BRK-B`) resolve to the corpus's dotted files (#485/#486); ATGE's 2009–2012 S&P tenure resolves to DeVry (`DV-201705`, #498).
 - The tearsheet's walk-forward reuses `main.py`'s inputs, so it matches the terminal verdict (#477/#478).
@@ -40,7 +41,6 @@ Not yet tagged. `version.py` already reads `1.17.0` (bumped in #475); the date i
 
 - #507: a cash-clamped long entry is not rounded to whole units (fractional shares under `fixed_risk`).
 - #508: no as-of-date price screen for `rule:` universes yet.
-- #533: a broken `regime_gate` (NaN or non-bool return) is not yet visible in the rotation result.
 
 ### Internal
 

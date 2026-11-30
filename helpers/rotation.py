@@ -193,6 +193,17 @@ def _gate_verdict(value) -> bool | None:
     return None
 
 
+def _regime_gate_error(value) -> bool:
+    """True when a ``regime_gate`` return is a counted gate error (issue #533):
+    a missing scalar (float NaN, ``pd.NA``, ``None``, ``NaT``) or a non-scalar
+    (a Series, an ndarray -- including a 0-d one -- a list, ...). Ints and other
+    non-missing scalars are NOT errors: ``bool()`` of them is the verdict, as it
+    always was. Classification only -- it never changes the verdict."""
+    if not pd.api.types.is_scalar(value):
+        return True
+    return bool(pd.isna(value))
+
+
 def _carry_forward_close(df: pd.DataFrame, date) -> float:
     """Close on *date* when *date* has a bar; otherwise (calendar gap) the Close
     of the most recent prior bar. Returns NaN when *date* precedes the symbol's
@@ -251,6 +262,18 @@ def run_rotation(
     regime_gate : Callable, optional
         ``regime_gate(data, rebalance_date) -> bool``. When it returns ``False``
         the book is fully liquidated to cash for that rebalance (risk-off).
+        The verdict is ``bool()`` of the return value, and an exception (from
+        the call or from ``bool()``) fails open (risk-on). Ints and other
+        non-missing scalars are verdicts, not errors (``0`` closes, ``1`` opens),
+        so existing gates keep their results. When a gate is supplied the result
+        carries ``regime_gate_errors`` (issue #533): the number of rebalances on
+        which the gate raised or returned a missing scalar (NaN, ``pd.NA``,
+        ``None``, ``NaT``) or a non-scalar (a Series, an ndarray, a list...).
+        Counting never changes the verdict: NaN stays risk-on (``bool(nan)``),
+        ``None`` stays risk-off (``bool(None)``), ``pd.NA`` and a Series stay
+        risk-on (``bool()`` raises). Each counted error logs one warning. With
+        ``regime_gate=None`` (default) the key is absent and the result is
+        unchanged.
     params : dict, optional
         Static kwargs forwarded to ``rank_fn``.
     entry_gate : Callable, optional
@@ -294,6 +317,17 @@ def run_rotation(
     -------
     dict | None
         Pipeline-shaped result dict, or ``None`` when no trade ever closed.
+
+        A gate closed for the whole run (or one whose errors leave no trade)
+        still returns ``None``: callers test ``is None`` for "nothing to
+        report", so the contract is kept (issue #533). Instead, when a gate was
+        supplied and the run reached the end with no trade, the gate counters
+        that would have gone in the result (``regime_gate_errors`` and/or the
+        three ``entry_gate_*`` keys) are logged once at WARNING, and the same
+        dict is attached to that log record as ``rotation_gate_counters`` so a
+        logging handler can read it without parsing text. The early ``None``
+        returns (empty ``data``, no rebalance dates) never call a gate and log
+        nothing.
     """
     params = dict(params or {})
     rcfg = get_rotation_config(config)
@@ -339,6 +373,7 @@ def run_rotation(
     gate_closed_rebalances = 0
     gate_blocked_entries = 0
     gate_errors = 0
+    regime_gate_errors = 0
 
     def _mtm(date, col: str = "Close") -> float:
         """Equity = cash + live position value at *date*. ``col`` selects the
@@ -598,11 +633,24 @@ def run_rotation(
         # signal bar, so there is no look-ahead into the execution bar.
         risk_on = True
         if regime_gate is not None:
+            # Verdict unchanged (issue #533, Option 1): bool() of the return,
+            # risk-on if the call or bool() raises. Errors are only counted.
+            regime_error = False
             try:
-                risk_on = bool(regime_gate(data, signal_date))
+                raw = regime_gate(data, signal_date)
+                regime_error = _regime_gate_error(raw)
+                if regime_error:
+                    logger.warning("[WARNING] rotation regime_gate returned %s (%r), not a "
+                                   "usable verdict; counted as a gate error, verdict "
+                                   "unchanged", type(raw).__name__, raw)
+                risk_on = bool(raw)
             except Exception as exc:  # a bad gate must not corrupt the whole run
-                logger.warning("[WARNING] rotation regime_gate raised: %s", exc)
+                if not regime_error:  # one warning per error (a Series lands here too)
+                    logger.warning("[WARNING] rotation regime_gate raised: %s", exc)
+                regime_error = True
                 risk_on = True
+            if regime_error:
+                regime_gate_errors += 1
 
         if not risk_on:
             # Risk-off: liquidate everything to cash at the execution bar.
@@ -731,8 +779,22 @@ def run_rotation(
     for sym in list(positions.keys()):
         _do_close_mtm(sym, terminal_date)
 
+    gate_counters = {}
+    if regime_gate is not None:
+        gate_counters["regime_gate_errors"] = regime_gate_errors
+    if entry_gate is not None:
+        gate_counters["entry_gate_closed_rebalances"] = gate_closed_rebalances
+        gate_counters["entry_gate_blocked_entries"] = gate_blocked_entries
+        gate_counters["entry_gate_errors"] = gate_errors
+
     pnl_list = [t["Profit"] for t in trade_log]
     if not pnl_list:
+        if gate_counters:
+            # The None contract is kept (issue #533); the gate counters that
+            # would explain an empty run go to the log instead, also attached
+            # to the record as ``rotation_gate_counters`` for handlers.
+            logger.warning("[WARNING] rotation produced no trades; gate counters: %s",
+                           gate_counters, extra={"rotation_gate_counters": dict(gate_counters)})
         return None
 
     # --- Daily mark-to-market equity curve ----------------------------------
@@ -755,10 +817,7 @@ def run_rotation(
         "initial_capital": initial_capital,
         "portfolio_timeline": timeline.dropna(),
     }
-    if entry_gate is not None:
-        result["entry_gate_closed_rebalances"] = gate_closed_rebalances
-        result["entry_gate_blocked_entries"] = gate_blocked_entries
-        result["entry_gate_errors"] = gate_errors
+    result.update(gate_counters)
     return result
 
 
