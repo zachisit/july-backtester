@@ -42,18 +42,18 @@ FIXED = {"position_sizing_method": "fixed"}
 STOP10 = {"type": "percentage", "value": 0.10}
 
 
-def _flat(px, n=5):
+def _flat(px, n=5, volume=1e9):
     idx = pd.bdate_range("2024-01-02", periods=n)
     idx.name = "Datetime"
     c = np.full(n, float(px))
     return pd.DataFrame({"Open": c, "High": c, "Low": c, "Close": c,
-                         "Volume": 1e9}, index=idx)
+                         "Volume": float(volume)}, index=idx)
 
 
-def _run(prices, cfg_over, alloc=0.10, side=1, capital=1_000.0):
+def _run(prices, cfg_over, alloc=0.10, side=1, capital=1_000.0, volumes=None):
     data, sigs = {}, {}
     for sym, px in prices.items():
-        df = _flat(px)
+        df = _flat(px, volume=(volumes or {}).get(sym, 1e9))
         data[sym] = df
         s = pd.Series(0.0, index=df.index)
         s.iloc[0] = side
@@ -98,14 +98,19 @@ class TestFixedRiskLong:
         assert _shares(res) == {"AAA": 16.0, "BBB": 16.0, "DDD": 8.0}
 
     def test_commission_clamp_whole_and_within_cash(self):
-        # Commission pushes the pre-clamped count over cash, exercising the
-        # cash_full re-clamp + one-unit step-down.
-        res = _run({"AAA": 30, "BBB": 30, "CCC": 20}, {**FIXED_RISK,
+        # Commission pushes the early-clamped count over cash, so the separate
+        # final-affordability clamp (cash_full re-clamp + one-unit step-down)
+        # must run. AAA/BBB: 16 * 30.5 = 488 each -> $24 left. CCC at $12:
+        # early clamp floor(24/12) = 2 shares, which cost 2 * 12.5 = $25 > $24;
+        # the final clamp gives floor(24/12.5) = 1. Two cash-clamp records
+        # (early + final), both on CCC. (#507 review: at $20 the early clamp
+        # already gave 1 share and the final clamp never ran.)
+        res = _run({"AAA": 30, "BBB": 30, "CCC": 12}, {**FIXED_RISK,
                    "commission_per_share": 0.5})
         sh = _shares(res)
         assert all(float(v).is_integer() for v in sh.values()), sh
-        # AAA/BBB: 16 * 30.5 = 488 each -> 24 left; CCC: floor(24/20.5) = 1.
         assert sh["CCC"] == 1.0
+        assert res["sizing_diagnostics"]["clamped_by_cash"] == 2
 
 
 class TestFixedLongUnchanged:
@@ -131,3 +136,59 @@ class TestFixedRiskShort:
         assert all(float(v).is_integer() for v in sh.values()), sh
         assert sh["CCC"] == 1.0
         assert sh["DDD"] == 2.0
+
+
+# #507 review (P2): the ADV cap runs after the cash clamp and could cut a
+# cash-clamped whole count back to a fraction (1 -> 0.5 shares, filled).
+ADV = {**FIXED_RISK, "max_pct_adv": 0.001}
+SHORT_ADV = {**ADV, "short_margin_requirement": 1.0}
+
+
+class TestCashThenAdvLong:
+    def test_combined_caps_stay_whole(self):
+        # $40 left after AAA/BBB. CCC at $5 sizes 100 -> cash clamp 8 whole
+        # -> ADV 2,500 * 0.001 = 2.5 -> floored to 2 (pre-fix 2.5 filled).
+        res = _run({"AAA": 30, "BBB": 30, "CCC": 5}, ADV,
+                   volumes={"CCC": 2_500})
+        assert _shares(res)["CCC"] == 2.0
+        d = res["sizing_diagnostics"]
+        assert d["clamped_by_cash"] >= 1 and d["clamped_by_adv"] >= 1
+
+    def test_reviewer_repro_floors_to_zero_refused_adv(self):
+        # Shardul's repro: CCC at $31, ADV 500 * 0.001 = 0.5. Cash clamps to
+        # 1 share, ADV cuts to 0.5 -> 0 whole units -> refused "adv" (pre-fix
+        # 0.5 shares filled).
+        res = _run({"AAA": 30, "BBB": 30, "CCC": 31}, ADV,
+                   volumes={"CCC": 500})
+        assert "CCC" not in _shares(res)
+        c = _cands(res)
+        assert bool(c.loc["CCC", "Taken"]) is False
+        assert c.loc["CCC", "skipped_reason"] == "adv"
+
+    def test_adv_only_cut_unchanged(self):
+        # No cash bind (one $30 name, 16 shares = $480 of $1,000): the ADV-only
+        # cut keeps its existing fractional size 7,500 * 0.001 = 7.5.
+        res = _run({"AAA": 30}, ADV, volumes={"AAA": 7_500})
+        assert _shares(res)["AAA"] == 7.5
+        assert res["sizing_diagnostics"].get("clamped_by_cash", 0) == 0
+
+
+class TestCashThenAdvShort:
+    def test_combined_caps_stay_whole(self):
+        res = _run({"AAA": 30, "BBB": 30, "CCC": 5}, SHORT_ADV, side=-2,
+                   volumes={"CCC": 2_500})
+        assert _shares(res)["CCC"] == 2.0
+        d = res["sizing_diagnostics"]
+        assert d["clamped_by_cash"] >= 1 and d["clamped_by_adv"] >= 1
+
+    def test_reviewer_repro_floors_to_zero_refused_adv(self):
+        res = _run({"AAA": 30, "BBB": 30, "CCC": 31}, SHORT_ADV, side=-2,
+                   volumes={"CCC": 500})
+        assert "CCC" not in _shares(res)
+        c = _cands(res)
+        assert bool(c.loc["CCC", "Taken"]) is False
+        assert c.loc["CCC", "skipped_reason"] == "adv"
+
+    def test_adv_only_cut_unchanged(self):
+        res = _run({"AAA": 30}, SHORT_ADV, side=-2, volumes={"AAA": 7_500})
+        assert _shares(res)["AAA"] == 7.5

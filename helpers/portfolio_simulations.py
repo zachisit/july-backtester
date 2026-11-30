@@ -2272,8 +2272,10 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                     # #507: a clamped count keeps the method's unit rule
                     # (whole shares under fixed_risk), as on the long leg.
                     _s_whole = _whole_units(inst_se, _s_eq_sizing_method)
+                    _s_cash_whole = False   # cash bound under the whole-unit rule
                     if _s_bp / _s_unit_budget < shares:
                         shares = _clamp_units(_s_bp / _s_unit_budget, _s_whole)
+                        _s_cash_whole = _s_whole
                     while (shares > 0 and shares * _s_budget_price
                            + _inst.commission(inst_se, shares) > _s_bp):
                         shares = ((shares - 1.0) if _s_whole
@@ -2295,6 +2297,14 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                                 continue
                             if _s_max_shares < shares:
                                 _sizing_diag.record("clamped_by_adv", symbol)
+                                # #507 review: keep a cash-bound whole-unit
+                                # count whole through the ADV cut; 0 whole
+                                # units is an ADV refusal (mirror of long).
+                                if _s_cash_whole:
+                                    _s_max_shares = _clamp_units(_s_max_shares, True)
+                                    if _s_max_shares <= 0:
+                                        _cand(symbol, "short", sig_date, False, "adv")
+                                        continue
                             shares = min(shares, _s_max_shares)
 
                     # Market impact: a short SALE fills LOWER as size grows
@@ -2788,6 +2798,7 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                 shares = shares * _size_mult
                 _sized_zero = not (shares > 0)   # sizing itself declined (e.g. no stop distance)
                 _adv_cut = False                  # the ADV cap reduced this order
+                _cash_whole = False               # cash bound under the whole-unit rule (#507)
 
                 # risk_pct_capped and fixed_contracts already answer in UNITS
                 # (contracts/shares); the other four return equity-equivalent
@@ -2854,8 +2865,8 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                     capital_needed = _inst.margin_required(inst, shares, entry_price)
                     if capital_needed > _bp:
                         # #507: keep the method's unit rule through the clamp.
-                        shares = _clamp_units(_bp / entry_price,
-                                              _whole_units(inst, sizing_method))
+                        _cash_whole = _whole_units(inst, sizing_method)
+                        shares = _clamp_units(_bp / entry_price, _cash_whole)
                         _sizing_diag.record("clamped_by_cash", symbol)
 
                 # --- VOLUME-BASED LIQUIDITY FILTER ---
@@ -2871,6 +2882,16 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                         if max_shares_allowed < shares:
                             _sizing_diag.record("clamped_by_adv", symbol)
                             _adv_cut = True
+                            # #507 review: once cash has bound a whole-unit
+                            # count, the ADV cut must not hand back a fraction
+                            # (1 share -> 0.5). Floor it; 0 whole units is an
+                            # ADV refusal. ADV-only cuts keep their size.
+                            if _cash_whole:
+                                max_shares_allowed = _clamp_units(
+                                    max_shares_allowed, True)
+                                if max_shares_allowed <= 0:
+                                    _cand(symbol, "long", signal_date, False, "adv")
+                                    continue
                         shares = min(shares, max_shares_allowed)
 
                 # --- VOLUME-BASED MARKET IMPACT ---
