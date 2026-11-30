@@ -519,7 +519,7 @@ CONFIG = {
     # (gap or not). Set "open" to apply stop_gap_fill to armed trails too.
     "stop_gap_fill_armed_trail": "level",
     # Entry-day gap through the initial stop (issue #499). A structural stop
-    # (atr / signal_bar) is fixed before the fill; when the fill (the open under
+    # (atr / signal_bar / signal_bar_low) is fixed before the fill; when the fill (the open under
     # execution_time="open") is already AT OR BEYOND it, the stop was gapped
     # through before it could rest. "skip" (default) = no trade, counted in
     # sizing_diagnostics as skipped_gap_below_stop. "exit_at_open" = take the

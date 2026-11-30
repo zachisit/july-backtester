@@ -123,7 +123,7 @@ Both failures are **silent**: `gh` exits 0 and prints a URL. Nothing tells you t
 "trading_hours_per_day": 6.5       # session hours for annualization; set 24 for 24h futures
 "stop_loss_configs": [{"type": "none"}]  # or {"type":"percentage","value":0.05}; also atr, points, signal_bar, signal_bar_low (#501), trailing_atr
 "time_stop": None                # {"sessions": N, "exit": "next_open"|"close"}; ExitReason "Time Stop" (#501)
-"gap_below_stop_on_entry": "skip"  # fill already through an atr/signal_bar stop: "skip" | "exit_at_open" | "ignore" (legacy) (#499)
+"gap_below_stop_on_entry": "skip"  # fill already through an atr/signal_bar/signal_bar_low stop: "skip" | "exit_at_open" | "ignore" (legacy) (#499)
 "entry_priority": "alphabetical"  # also "signal_date" | "random_seed" | "score" (strategy's entry_score column, #500)
 "max_new_positions_per_bar": None  # per-bar cap on new entries; max_new_risk_per_bar caps summed shares*(entry-stop) as a fraction of equity (#500)
 "portfolio_strategy": None       # name of a @register_target_weight plugin; runs the target-weight engine instead of portfolios x strategies (#487)

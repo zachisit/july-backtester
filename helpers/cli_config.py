@@ -646,9 +646,10 @@ _SECTIONS: list[tuple[str, str, list[dict]]] = [
             "flag": "--set gap_below_stop_on_entry=<str>",
             "config_key": "gap_below_stop_on_entry",
             "desc": (
-                "Entry whose fill is already through its atr / signal_bar stop (#499).\n"
-                "      Other stop types (signal_bar, signal_bar_low, points, trailing_atr)\n"
-                "      and time_stop are set in config.py."
+                "Entry whose fill is already through its atr / signal_bar /\n"
+                "      signal_bar_low stop (#499). Stops anchored to the fill (percentage,\n"
+                "      points, trailing_atr) never trigger it. signal_bar, signal_bar_low,\n"
+                "      points, trailing_atr and time_stop are set in config.py."
             ),
             "options": "skip | exit_at_open | ignore",
             "example": "python main.py --set gap_below_stop_on_entry=ignore",
