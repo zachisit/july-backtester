@@ -276,6 +276,62 @@ class TestMissingSplitHistory:
         with pytest.raises(ValueError, match="WINNER"):
             resolve_universe("2015-06-30", _cfg(corpus, **SPLIT))
 
+    # --- #538 review: missing dates and malformed coverage metadata --------
+
+    def _raw(self, corpus, body):
+        (corpus / SPLITS_FILE).write_text(json.dumps(body))
+
+    @pytest.mark.parametrize("ex", ["NaT", "nat", "", "  ", "nan", None, "not-a-date",
+                                    20180102, 1.5, ["2018-01-02"]])
+    def test_missing_or_bad_ex_date_raises_through_resolver(self, corpus, ex):
+        """Shardul's probe: a $1 adjusted name with a 10-for-1 event whose ex date
+        is NaT was admitted at a $5 floor. It must raise, naming the security
+        and the field, instead of changing membership."""
+        self._raw(corpus, {"version": 1, "files": {"WINNER": {"events": [
+            {"ex": ex, "split_from": 1, "split_to": 10}]}}})
+        with pytest.raises(ValueError, match=r"WINNER.*'ex'"):
+            resolve_universe("2015-06-30", _cfg(corpus, **SPLIT))
+        with pytest.raises(ValueError, match=r"WINNER.*'ex'"):
+            load_corpus_splits(str(corpus))
+
+    @pytest.mark.parametrize("through", ["NaT", "", "nan", "garbage", 20171229])
+    def test_missing_or_bad_through_raises_through_resolver(self, corpus, through):
+        """A NaT 'through' made the cutoff comparison always False, so a split
+        after the cutoff was still undone. A supplied 'through' must be a date."""
+        self._raw(corpus, {"version": 1, "through": through, "files": {"WINNER": {
+            "events": [{"ex": "2018-01-02", "split_from": 1, "split_to": 10}]}}})
+        with pytest.raises(ValueError, match="'through'"):
+            resolve_universe("2015-06-30", _cfg(corpus, **SPLIT))
+
+    def test_null_through_means_no_cutoff(self, corpus):
+        self._raw(corpus, {"version": 1, "through": None, "files": {"WINNER": {
+            "events": [{"ex": "2018-01-02", "split_from": 1, "split_to": 10}]}}})
+        assert "WINNER" in resolve_universe("2015-06-30", _cfg(corpus, **SPLIT))
+
+    @pytest.mark.parametrize("known", ["WINNER", {"WINNER": True}, 7, True,
+                                       ["WINNER", 7], ["WINNER", ""], [None]])
+    def test_malformed_known_raises_through_resolver(self, corpus, known):
+        """'known': "WINNER" used to load as five one-letter IDs and silently
+        route every real security through the adjusted fallback."""
+        self._raw(corpus, {"version": 1, "known": known, "files": {"WINNER": {
+            "events": [{"ex": "2018-01-02", "split_from": 1, "split_to": 10}]}}})
+        with pytest.raises(ValueError, match="'known'"):
+            resolve_universe("2015-06-30", _cfg(corpus, **SPLIT))
+
+    def test_known_array_of_ids_is_accepted(self, corpus):
+        self._raw(corpus, {"version": 1, "known": ["WINNER", "PLAIN"], "files": {
+            "WINNER": {"events": [{"ex": "2018-01-02", "split_from": 1, "split_to": 10}]}}})
+        _, known = load_corpus_splits(str(corpus))
+        assert known == frozenset({"WINNER", "PLAIN"})
+        assert "WINNER" in resolve_universe("2015-06-30", _cfg(corpus, **SPLIT))
+
+    @pytest.mark.parametrize("entry", [["2018-01-02"], "WINNER", 3,
+                                       {"events": "2018-01-02"}, {"events": {"ex": "x"}}])
+    def test_malformed_entry_or_events_raises(self, corpus, entry):
+        self._raw(corpus, {"version": 1, "files": {"WINNER": entry}})
+        with pytest.raises(ValueError, match="WINNER"):
+            resolve_universe("2015-06-30", _cfg(corpus, **SPLIT))
+
     def test_security_outside_known_falls_back_and_warns(self, corpus, caplog):
         """A 'known' list that omits a security means its history is unknown: it
         is screened on its adjusted close and the run says so, naming it."""

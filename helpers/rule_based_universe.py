@@ -22,8 +22,11 @@ and it needs no membership data at all::
 
 (``close`` is the corpus's ADJUSTED close, so a non-zero ``min_price`` is
 look-ahead: it depends on splits/dividends after D. Off by default — #474.
-``universe_price_basis="split_unadjusted"`` screens the as-traded close
-instead, rebuilt from the corpus's ``_splits.json`` — #508.)
+``universe_price_basis="split_unadjusted"`` reverses SPLITS only, rebuilt
+from the corpus's ``_splits.json`` — #508. Dividend adjustment stays in the
+price and can still move a name across the floor. The adjusted basis stays the
+default; enable the new one on a real run only with complete,
+security-ID-keyed split history.)
 
 optionally capped to the top N by dollar volume for a fixed-size universe
 comparable across dates (a liquidity-ranked stand-in for an index's size
@@ -112,8 +115,11 @@ DEFAULTS = {
     #   "adjusted"         - the corpus close as stored (look-ahead; warns when
     #                        the screen is on). Default, keeps #475 behaviour.
     #   "split_unadjusted" - close_adj(D) x product of split ratios executed
-    #                        AFTER D, from the corpus's _splits.json: the price
-    #                        that actually traded on D (dividends aside).
+    #                        AFTER D, from the corpus's _splits.json. Reverses
+    #                        SPLITS only: dividend adjustment stays in the
+    #                        price and can still move a name across the floor.
+    #                        Needs complete, security-ID-keyed split history
+    #                        before use on a real run (#538 review).
     "universe_price_basis": "adjusted",
     "universe_min_dollar_volume": 1_000_000.0,
     "universe_min_bars": 252,
@@ -491,6 +497,26 @@ def _validate_price_basis(value) -> str:
     return value
 
 
+def _parse_split_date(value, path: str, field: str,
+                      security: str | None = None) -> pd.Timestamp:
+    """A ``_splits.json`` date: a string that parses to a real (non-NaT) date.
+
+    Raises ``ValueError`` naming the file, the security (if any) and the field.
+    """
+    where = f"split for {security}" if security is not None else "split history"
+    ts = None
+    if isinstance(value, str) and value.strip():
+        try:
+            ts = pd.Timestamp(value)
+        except (ValueError, TypeError, OverflowError):
+            ts = None
+    if ts is None or pd.isna(ts):
+        raise ValueError(
+            f"{path}: {where} has a missing or unparseable '{field}' date: "
+            f"{value!r} (expected 'YYYY-MM-DD')")
+    return ts.tz_localize(None) if ts.tz is not None else ts
+
+
 def load_corpus_splits(data_dir: str):
     """``(events_by_security, known)`` from ``<data_dir>/_splits.json``.
 
@@ -510,7 +536,17 @@ def load_corpus_splits(data_dir: str):
         silently falling back to adjusted closes would bring back the exact
         look-ahead the caller opted out of.
     ValueError
-        The file is unreadable, or a split has a non-positive / non-finite side.
+        The file is unreadable; a split has a non-positive / non-finite side;
+        an ``ex`` date (or a supplied ``through``) is missing, ``NaT`` or
+        unparseable; or a supplied ``known`` is not an array of non-empty
+        security-ID strings. The message names the security and the field.
+
+    Partial files are supported only through ``known``: a security outside it
+    is screened on its adjusted close and each resolve logs a ``WARNING``
+    naming it. Before enabling ``split_unadjusted`` on a real run, the file
+    should hold complete, security-ID-keyed history for every security in the
+    corpus. Only splits are reversed: dividend adjustment stays in the price
+    and can still move a name across the floor.
     """
     import json
 
@@ -535,18 +571,35 @@ def load_corpus_splits(data_dir: str):
     except (OSError, ValueError, KeyError, TypeError) as exc:
         raise ValueError(f"unreadable split history {path}: {exc}") from None
 
+    # Dates are validated here, at load, not where they are compared:
+    # pd.Timestamp("NaT") parses, and every comparison against NaT is False, so
+    # a missing ex-date would apply the split on every bar and a missing
+    # 'through' would disable the cutoff (#538 review).
     through = raw.get("through")
-    through = _naive(through) if through else None
+    through = (None if through is None
+               else _parse_split_date(through, path, "through"))
     events_by_security: dict[str, list[tuple[str, float]]] = {}
     for security, entry in files.items():
+        if entry is None:
+            continue
+        if not isinstance(entry, dict):
+            raise ValueError(
+                f"{path}: split entry for {security} must be an object, got {entry!r}")
+        raw_events = entry.get("events")
+        if raw_events is None:
+            raw_events = []
+        if not isinstance(raw_events, list):
+            raise ValueError(
+                f"{path}: 'events' for {security} must be an array, got {raw_events!r}")
         events = []
-        for ev in (entry or {}).get("events", []) or []:
+        for ev in raw_events:
             try:
                 f, t = float(ev["split_from"]), float(ev["split_to"])
-                ex = str(ev["ex"])
+                ex = ev["ex"]
             except (KeyError, TypeError, ValueError) as exc:
                 raise ValueError(
                     f"{path}: malformed split event for {security}: {ev!r} ({exc})") from None
+            _parse_split_date(ex, path, "ex", security)
             if not (math.isfinite(f) and math.isfinite(t) and f > 0 and t > 0):
                 raise ValueError(
                     f"{path}: split for {security} on {ex} needs positive finite "
@@ -557,7 +610,20 @@ def load_corpus_splits(data_dir: str):
         if events:
             events_by_security[str(security)] = sorted(events)
     known = raw.get("known")
-    known = frozenset(str(s) for s in known) if known is not None else None
+    if known is not None:
+        # A bare string would iterate into one-letter IDs ("WINNER" ->
+        # W, I, N, E, R) and silently send the book through the adjusted
+        # fallback (#538 review), so the shape is checked, not coerced.
+        if not isinstance(known, list):
+            raise ValueError(
+                f"{path}: 'known' must be an array of security-ID strings, "
+                f"got {type(known).__name__} {known!r}")
+        bad = [s for s in known if not isinstance(s, str) or not s.strip()]
+        if bad:
+            raise ValueError(
+                f"{path}: 'known' must be an array of non-empty security-ID "
+                f"strings; bad entries: {bad[:5]!r}")
+        known = frozenset(known)
     _SPLITS_CACHE.clear()          # one corpus at a time; keep memory flat
     _SPLITS_CACHE[key] = (events_by_security, known)
     return events_by_security, known
