@@ -294,6 +294,60 @@ class TestMissingSplitHistory:
         with pytest.raises(ValueError, match=r"WINNER.*'ex'"):
             load_corpus_splits(str(corpus))
 
+    # --- #538 re-review: strict YYYY-MM-DD calendar dates --------------------
+
+    @pytest.mark.parametrize("ex", [
+        "2018-01-02T12:00:00", "2018-01-02 12:00", "2018-01-02T00:00:00",
+        "2018-01-02T00:00:00Z", "2018-01-02+00:00",        # time components
+        "today", "now", "yesterday", "tomorrow",            # relative words
+        "12:00", "00:00:00",                                # time-only
+        "2018/01/02", "01/02/2018", "20180102", "2018-1-2", "2 Jan 2018",
+        "Jan 2, 2018", " 2018-01-02", "2018-01-02 ", "2018-02-30", "2018-13-01",
+        "\uff12\uff10\uff11\uff18-01-02",              # non-ASCII digits
+    ])
+    def test_non_calendar_ex_date_raises(self, corpus, ex):
+        """Only an exact calendar date in strict YYYY-MM-DD form is accepted:
+        no time component, relative word, time-only value or other format."""
+        self._raw(corpus, {"version": 1, "files": {"WINNER": {"events": [
+            {"ex": ex, "split_from": 1, "split_to": 10}]}}})
+        with pytest.raises(ValueError, match=r"WINNER.*'ex'"):
+            load_corpus_splits(str(corpus))
+        with pytest.raises(ValueError, match=r"WINNER.*'ex'"):
+            resolve_universe("2018-01-02", _cfg(corpus, **SPLIT))
+
+    @pytest.mark.parametrize("through", ["2017-12-29T23:59:59", "today", "12:00",
+                                         "2017/12/29", "20171229"])
+    def test_non_calendar_through_raises(self, corpus, through):
+        self._raw(corpus, {"version": 1, "through": through, "files": {"WINNER": {
+            "events": [{"ex": "2018-01-02", "split_from": 1, "split_to": 10}]}}})
+        with pytest.raises(ValueError, match="'through'"):
+            resolve_universe("2015-06-30", _cfg(corpus, **SPLIT))
+
+    def test_same_day_timestamp_ex_cannot_admit_on_split_day(self, corpus):
+        """Shardul's regression: a 10-for-1 with ex "2018-01-02T12:00:00" sorted
+        after the midnight 2018-01-02 bar, so the split already in that close
+        was reversed and a $1 name passed a $5 floor on the split day. It must
+        be rejected instead of changing membership."""
+        self._raw(corpus, {"version": 1, "files": {"WINNER": {"events": [
+            {"ex": "2018-01-02T12:00:00", "split_from": 1, "split_to": 10}]}}})
+        with pytest.raises(ValueError, match=r"WINNER.*'ex'.*2018-01-02T12:00:00"):
+            resolve_universe("2018-01-02", _cfg(corpus, **SPLIT))
+
+    def test_canonical_same_day_split_leaves_bar_untouched(self, corpus):
+        """A split executing ON the bar date is already in that bar's traded
+        close, so it is not reversed: WINNER stays at $1 and fails $5 on the
+        split day, and is $10 (passes) on the bar before."""
+        self._raw(corpus, {"version": 1, "files": {"WINNER": {"events": [
+            {"ex": "2018-01-02", "split_from": 1, "split_to": 10}]}}})
+        assert "WINNER" not in resolve_universe("2018-01-02", _cfg(corpus, **SPLIT))
+        assert "WINNER" in resolve_universe("2017-12-29", _cfg(corpus, **SPLIT))
+
+    def test_events_carry_the_validated_date(self, corpus):
+        self._raw(corpus, {"version": 1, "through": "2018-01-02", "files": {"WINNER": {
+            "events": [{"ex": "2018-01-02", "split_from": 1, "split_to": 10}]}}})
+        events, _ = load_corpus_splits(str(corpus))
+        assert events == {"WINNER": [("2018-01-02", 10.0)]}   # ex == through is kept
+
     @pytest.mark.parametrize("through", ["NaT", "", "nan", "garbage", 20171229])
     def test_missing_or_bad_through_raises_through_resolver(self, corpus, through):
         """A NaT 'through' made the cutoff comparison always False, so a split

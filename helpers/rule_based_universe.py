@@ -68,7 +68,7 @@ import math
 import numbers
 import os
 import re
-from datetime import datetime
+from datetime import date, datetime
 
 import pandas as pd
 
@@ -497,24 +497,34 @@ def _validate_price_basis(value) -> str:
     return value
 
 
+_SPLIT_DATE_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+
+
 def _parse_split_date(value, path: str, field: str,
                       security: str | None = None) -> pd.Timestamp:
-    """A ``_splits.json`` date: a string that parses to a real (non-NaT) date.
+    """A ``_splits.json`` date: an exact calendar date in strict ``YYYY-MM-DD``.
 
-    Raises ``ValueError`` naming the file, the security (if any) and the field.
+    Returns a tz-naive midnight Timestamp, which is what the cutoff and the
+    factor use. Anything else raises ``ValueError`` naming the file, the
+    security (if any) and the field. ``pd.Timestamp`` is deliberately NOT the
+    parser (#538 review): it accepts ``"NaT"``; a time component
+    (``"2018-01-02T12:00:00"``) that sorts after that day's midnight bar, so a
+    split already in the bar's close would be reversed; and relative or
+    time-only text (``"today"``, ``"12:00"``) that resolves against the
+    runtime clock.
     """
     where = f"split for {security}" if security is not None else "split history"
-    ts = None
-    if isinstance(value, str) and value.strip():
+    day = None
+    if isinstance(value, str) and _SPLIT_DATE_RE.fullmatch(value):
         try:
-            ts = pd.Timestamp(value)
-        except (ValueError, TypeError, OverflowError):
-            ts = None
-    if ts is None or pd.isna(ts):
+            day = date.fromisoformat(value)
+        except ValueError:          # e.g. 2018-02-30
+            day = None
+    if day is None:
         raise ValueError(
-            f"{path}: {where} has a missing or unparseable '{field}' date: "
-            f"{value!r} (expected 'YYYY-MM-DD')")
-    return ts.tz_localize(None) if ts.tz is not None else ts
+            f"{path}: {where} has a missing or invalid '{field}' date: "
+            f"{value!r} (expected a calendar date as 'YYYY-MM-DD', no time)")
+    return pd.Timestamp(day)
 
 
 def load_corpus_splits(data_dir: str):
@@ -537,8 +547,8 @@ def load_corpus_splits(data_dir: str):
         look-ahead the caller opted out of.
     ValueError
         The file is unreadable; a split has a non-positive / non-finite side;
-        an ``ex`` date (or a supplied ``through``) is missing, ``NaT`` or
-        unparseable; or a supplied ``known`` is not an array of non-empty
+        an ``ex`` date (or a supplied ``through``) is not an exact calendar
+        date in strict ``YYYY-MM-DD`` form; or a supplied ``known`` is not an array of non-empty
         security-ID strings. The message names the security and the field.
 
     Partial files are supported only through ``known``: a security outside it
@@ -599,14 +609,15 @@ def load_corpus_splits(data_dir: str):
             except (KeyError, TypeError, ValueError) as exc:
                 raise ValueError(
                     f"{path}: malformed split event for {security}: {ev!r} ({exc})") from None
-            _parse_split_date(ex, path, "ex", security)
+            ex_day = _parse_split_date(ex, path, "ex", security)
             if not (math.isfinite(f) and math.isfinite(t) and f > 0 and t > 0):
                 raise ValueError(
                     f"{path}: split for {security} on {ex} needs positive finite "
                     f"split_from/split_to, got {f!r}/{t!r}")
-            if through is not None and _naive(ex) > through:
+            if through is not None and ex_day > through:
                 continue
-            events.append((ex, t / f))
+            # Carry the validated date, not the raw text, into the factor.
+            events.append((ex_day.strftime("%Y-%m-%d"), t / f))
         if events:
             events_by_security[str(security)] = sorted(events)
     known = raw.get("known")
