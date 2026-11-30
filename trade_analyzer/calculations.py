@@ -225,7 +225,9 @@ def _equity_curve_ends(equity_curve) -> Optional[Tuple[float, float]]:
         equity_curve = equity_curve.sort_index()  # "last" = latest date
     values = pd.to_numeric(equity_curve, errors='coerce')
     values = values[np.isfinite(values)]
-    if values.empty:
+    if len(values) < 2:
+        # An opening balance alone has no ending balance: no change to report,
+        # so the trade log keeps the headline (#520 review).
         return None
     return float(values.iloc[0]), float(values.iloc[-1])
 

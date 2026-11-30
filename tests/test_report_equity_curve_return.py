@@ -516,3 +516,90 @@ class TestDataCleaningDropIsNamed:
         assert _money(_line(text, "Total Net Profit:")) == pytest.approx(curve.iloc[-1] - INIT, abs=0.01)
         assert _line(text, "Equity Change Not in Trade Log:") is not None
         assert "rows removed in Data Cleaning" in text
+
+
+# ---------------------------------------------------------------------------
+# Whiz's #520 review: both cases through report.py, the way a user runs it
+# ---------------------------------------------------------------------------
+
+class TestReportPyEquityFileEdges:
+    """A reversed _equity.csv must give the same headline as the same file in
+    date order, and a file with only an opening balance must not produce a
+    curve-based $0 headline with a non-trade gain."""
+
+    def _run(self, tmp_path, monkeypatch, trades, curve_rows, *extra):
+        import sys
+        sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        import report
+        from trade_analyzer import _pdf_v3
+        d = tmp_path / "run"
+        d.mkdir(parents=True)
+        trades.to_csv(d / "S.csv", index=False)
+        curve_rows.to_frame("Equity").to_csv(d / "S_equity.csv")
+        monkeypatch.setattr(data_handler, "download_benchmark_data", lambda *a, **k: None)
+        monkeypatch.setattr(report_generator, "generate_markdown_report", lambda *a, **k: None)
+        seen = {}
+        orig = _pdf_v3.build_v3_page1
+
+        def _spy(meta, M):
+            seen["M"] = dict(M)
+            return orig(meta, M)
+        monkeypatch.setattr(_pdf_v3, "build_v3_page1", _spy)
+        monkeypatch.setattr(sys, "argv", ["report.py", str(d / "S.csv"),
+                                          "--output-dir", str(tmp_path / "rep"), *extra])
+        report.main()
+        return seen["M"]
+
+    def test_reversed_file_matches_date_order(self, tmp_path, monkeypatch):
+        trades = _trades()
+        # Ends more than 25% above capital, so the unsorted "first" point is
+        # off-scale: the reversed file used to be rejected (headline = trade log).
+        curve = _timeline(trades, non_trade_total=50_000.0)
+        assert curve.iloc[-1] > INIT * 1.25
+        fwd = self._run(tmp_path / "f", monkeypatch, trades, curve, "--equity", str(INIT))
+        rev = self._run(tmp_path / "r", monkeypatch, trades, curve.iloc[::-1], "--equity", str(INIT))
+        assert fwd["total_profit"] == pytest.approx(curve.iloc[-1] - INIT, abs=1e-6)
+        assert rev["total_profit"] == pytest.approx(fwd["total_profit"], abs=1e-6)
+        assert rev["cagr"] == pytest.approx(fwd["cagr"], abs=1e-12)
+
+    def test_reversed_file_infers_the_opening_balance(self, tmp_path, monkeypatch, capsys):
+        # A curve that reconciles with the trades, so capital is inferred from
+        # its opening balance; reversed, the old loader read the ending
+        # balance as the opening one and the change had the wrong sign.
+        trades = _trades()
+        curve = _timeline(trades)
+        self._run(tmp_path, monkeypatch, trades, curve.iloc[::-1])
+        assert f"Initial capital inferred from the first point of S_equity.csv: {curve.iloc[0]:,.2f}" \
+            in capsys.readouterr().out
+
+    @pytest.mark.parametrize("rows", ["opening_only", "opening_then_blank"])
+    def test_opening_balance_only_keeps_trade_log_headline(self, tmp_path, monkeypatch, capsys, rows):
+        trades = _trades()
+        curve = _timeline(trades, non_trade_total=7_738.0)
+        c = curve.iloc[:1] if rows == "opening_only" else pd.Series(
+            [INIT, np.nan], index=curve.index[[0, -1]], name="Equity")
+        M = self._run(tmp_path, monkeypatch, trades, c, "--equity", str(INIT))
+        assert M["total_profit"] == pytest.approx(trades["Profit"].sum(), abs=1e-6)
+        assert M["non_trade_pnl"] is None
+        assert not M["non_trade_material"]
+        assert "no ending balance" in capsys.readouterr().out
+
+    def test_load_equity_file_sorts(self, tmp_path):
+        import sys
+        sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        import report
+        curve = _timeline(_trades())
+        p = tmp_path / "x_equity.csv"
+        curve.iloc[::-1].to_frame("Equity").to_csv(p)
+        got = report._load_equity_file(p)
+        assert got.index.is_monotonic_increasing
+        assert got.iloc[0] == pytest.approx(curve.iloc[0]) and got.iloc[-1] == pytest.approx(curve.iloc[-1])
+
+
+class TestSinglePointCurve:
+    def test_resolve_headline_needs_two_points(self):
+        one = pd.Series([INIT], index=pd.bdate_range("2020-01-01", periods=1))
+        out = calculations.resolve_headline_pnl(-50.0, INIT, one)
+        assert out["source"] == "trade_log" and out["non_trade_pnl"] is None
+        nan_end = pd.Series([INIT, np.nan], index=pd.bdate_range("2020-01-01", periods=2))
+        assert calculations.resolve_headline_pnl(-50.0, INIT, nan_end)["source"] == "trade_log"

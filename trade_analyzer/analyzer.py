@@ -337,6 +337,13 @@ def _run_analysis(trades_df_raw: pd.DataFrame, output_dir: str, report_name: str
             _finite = np.isfinite(_vals)
             if not _finite.all():
                 _portfolio_timeline = _vals[_finite]
+            if len(_portfolio_timeline) < 2:
+                # An opening balance with no ending balance (#520 review): no
+                # change, span or returns to take from it, so every figure stays
+                # on the trade-log basis.
+                print("WARNING: equity curve has fewer than two valid points (no ending "
+                      "balance); the report uses the trade log instead.")
+                _portfolio_timeline = None
         if _portfolio_timeline is not None and not _portfolio_timeline.empty:
             # Headline Net P&L / CAGR come from this curve too (#519), so they
             # agree with the drawdown/Sharpe below and include equity changes

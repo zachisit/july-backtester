@@ -72,6 +72,11 @@ def _load_equity_file(path: Path) -> "pd.Series | None":
             series = series[series.index.notna()]
             if series.empty:
                 return None
+        if not series.index.is_monotonic_increasing:
+            # Date order before anything reads its ends: the capital inference
+            # and the scale checks below take values.iloc[0] as the opening
+            # balance (#520 review, a reversed file was rejected as off-scale).
+            series = series.sort_index(kind="mergesort")
         return series
     except Exception:
         return None
@@ -314,7 +319,10 @@ def _curve_for_report(timeline: "pd.Series | None", capital: float | None,
     if values.empty:
         return timeline
     first = float(values.iloc[0])
-    if capital is None:
+    if len(values) < 2:
+        why = ("it has no ending balance (fewer than two valid points), so it cannot "
+               "give a period's change")
+    elif capital is None:
         why = "its scale could not be verified"
     elif not _all_finite(values):
         why = "it contains values that are not finite (inf)"
