@@ -396,3 +396,83 @@ class TestNullableMissingClose:
         _, _, sell_exec, _ = self._setup()
         self._assert_same_as_float_nan(
             [("B", sell_exec, "Close"), ("B", sell_exec, "Open")], kind)
+
+
+class TestGateErrors:
+    """PR #517 review (Shardul): an ``entry_gate`` that returns anything other
+    than a real bool (NaN, ``pd.NA``, ``None``, a Series, an int) or raises is a
+    gate error. It fails open, as before, but is counted in
+    ``entry_gate_errors``, so a broken gate no longer produces the same result
+    dict as a healthy always-open one."""
+
+    @staticmethod
+    def _counting(value_fn):
+        calls = []
+
+        def gate(d, dt):
+            calls.append(dt)
+            return value_fn(d, dt)
+        return gate, calls
+
+    @pytest.mark.parametrize("bad", [
+        float("nan"), np.nan, pd.NA, None, 0, 1,
+        pd.Series([False]), np.array(False), "False",
+    ], ids=["float-nan", "np-nan", "pd-NA", "None", "int0", "int1",
+            "series", "0d-array", "str"])
+    def test_non_bool_is_a_counted_error_and_fails_open(self, bad, caplog):
+        data = _linear_universe()
+        base = rotation.run_rotation(data, _momentum_rank(), _cfg())
+        gate, calls = self._counting(lambda d, dt: bad)
+        with caplog.at_level("WARNING"):
+            res = rotation.run_rotation(data, _momentum_rank(), _cfg(), entry_gate=gate)
+        assert "not a bool" in caplog.text
+        assert res["trade_log"] == base["trade_log"]
+        assert res["entry_gate_closed_rebalances"] == 0
+        assert calls and res["entry_gate_errors"] == len(calls)
+
+    def test_exception_is_a_counted_error(self):
+        data = _linear_universe()
+
+        def bad(d, dt):
+            raise RuntimeError("boom")
+
+        gate, calls = self._counting(bad)
+        res = rotation.run_rotation(data, _momentum_rank(), _cfg(), entry_gate=gate)
+        assert calls and res["entry_gate_errors"] == len(calls)
+        assert res["entry_gate_closed_rebalances"] == 0
+
+    @pytest.mark.parametrize("closed", [False, np.False_], ids=["bool", "np.bool_"])
+    def test_real_false_closes_with_no_error(self, closed):
+        data = _linear_universe()
+        gate = lambda d, dt: True if pd.Timestamp(dt) < CUTOFF else closed
+        res = rotation.run_rotation(data, _momentum_rank(), _cfg(), entry_gate=gate)
+        assert res["entry_gate_closed_rebalances"] > 0
+        assert res["entry_gate_errors"] == 0
+
+    @pytest.mark.parametrize("opened", [True, np.True_], ids=["bool", "np.bool_"])
+    def test_real_true_matches_default_with_no_error(self, opened):
+        data = _linear_universe()
+        base = rotation.run_rotation(data, _momentum_rank(), _cfg())
+        res = rotation.run_rotation(data, _momentum_rank(), _cfg(),
+                                    entry_gate=lambda d, dt: opened)
+        assert res["trade_log"] == base["trade_log"]
+        assert res["entry_gate_errors"] == 0
+
+    def test_error_count_is_only_the_bad_rebalances(self):
+        data = _linear_universe()
+        gate, calls = self._counting(
+            lambda d, dt: float("nan") if pd.Timestamp(dt) < CUTOFF else True)
+        res = rotation.run_rotation(data, _momentum_rank(), _cfg(), entry_gate=gate)
+        n_bad = sum(pd.Timestamp(c) < CUTOFF for c in calls)
+        assert 0 < n_bad < len(calls)
+        assert res["entry_gate_errors"] == n_bad
+
+    def test_no_gate_has_no_error_key(self):
+        res = rotation.run_rotation(_linear_universe(), _momentum_rank(), _cfg())
+        assert "entry_gate_errors" not in res
+
+    def test_gate_verdict_unit(self):
+        assert rotation._gate_verdict(True) is True
+        assert rotation._gate_verdict(np.False_) is False
+        for bad in (float("nan"), pd.NA, None, 0, 1, "True", pd.Series([True])):
+            assert rotation._gate_verdict(bad) is None

@@ -184,6 +184,15 @@ def _as_float(value) -> float:
     return np.nan if pd.isna(value) else float(value)
 
 
+def _gate_verdict(value) -> bool | None:
+    """An ``entry_gate`` result as a bool, or ``None`` when it is not a real
+    bool (``bool`` / ``numpy.bool_``). NaN, ``pd.NA``, ``None``, a Series or an
+    int is a gate error, not a verdict (PR #517 review)."""
+    if isinstance(value, (bool, np.bool_)):
+        return bool(value)
+    return None
+
+
 def _carry_forward_close(df: pd.DataFrame, date) -> float:
     """Close on *date* when *date* has a bar; otherwise (calendar gap) the Close
     of the most recent prior bar. Returns NaN when *date* precedes the symbol's
@@ -260,13 +269,17 @@ def run_rotation(
           since they only reduce exposure.
 
         ``regime_gate`` takes precedence: on a rebalance where it returns
-        ``False`` the book is liquidated and ``entry_gate`` is not consulted. An
-        exception in ``entry_gate`` logs a warning and fails open (entries
-        allowed), exactly like ``regime_gate``. When a gate is supplied the
+        ``False`` the book is liquidated and ``entry_gate`` is not consulted.
+        ``entry_gate`` must return a real bool (``bool`` or ``numpy.bool_``).
+        An exception, or any other return value (NaN, ``pd.NA``, ``None``, a
+        Series, an int), is a **gate error**: it logs a warning and fails open
+        (entries allowed), like ``regime_gate``, and is counted in
+        ``entry_gate_errors``, so a broken gate is visible in the result rather
+        than looking like a healthy always-open one. When a gate is supplied the
         result carries ``entry_gate_closed_rebalances`` (rebalances on which it
-        returned ``False``) and ``entry_gate_blocked_entries``; with
-        ``entry_gate=None`` (default) behaviour and the result dict are
-        unchanged.
+        returned ``False``), ``entry_gate_blocked_entries`` and
+        ``entry_gate_errors``; with ``entry_gate=None`` (default) behaviour and
+        the result dict are unchanged.
 
         ``entry_gate_blocked_entries`` counts new-name buys withheld by a closed
         gate that pass ``_do_buy``'s per-asset checks: a valid exec-bar Open
@@ -325,6 +338,7 @@ def run_rotation(
     snapshots: list = []
     gate_closed_rebalances = 0
     gate_blocked_entries = 0
+    gate_errors = 0
 
     def _mtm(date, col: str = "Close") -> float:
         """Equity = cash + live position value at *date*. ``col`` selects the
@@ -599,11 +613,23 @@ def run_rotation(
 
         entries_open = True
         if entry_gate is not None:
+            verdict = None
             try:
-                entries_open = bool(entry_gate(data, signal_date))
+                raw = entry_gate(data, signal_date)
+                verdict = _gate_verdict(raw)
+                if verdict is None:
+                    logger.warning("[WARNING] rotation entry_gate returned %s (%r), not a bool; "
+                                   "counted as a gate error, entries allowed",
+                                   type(raw).__name__, raw)
             except Exception as exc:  # fail open, same as regime_gate
                 logger.warning("[WARNING] rotation entry_gate raised: %s", exc)
+            if verdict is None:
+                # Fail open, but counted (PR #517 review): a broken gate must not
+                # look like a healthy always-open one in the result.
+                gate_errors += 1
                 entries_open = True
+            else:
+                entries_open = verdict
             if not entries_open:
                 gate_closed_rebalances += 1
 
@@ -732,6 +758,7 @@ def run_rotation(
     if entry_gate is not None:
         result["entry_gate_closed_rebalances"] = gate_closed_rebalances
         result["entry_gate_blocked_entries"] = gate_blocked_entries
+        result["entry_gate_errors"] = gate_errors
     return result
 
 
