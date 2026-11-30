@@ -471,3 +471,31 @@ class TestReviewFixes:
         assert np.all(tl[:300] == C0)                       # session 1: no day elapsed
         assert np.all(tl[300:451] == pytest.approx(C0 * (1 + DAILY_5PCT), rel=1e-12))
         assert res["cash_interest_total"] == pytest.approx(C0 * DAILY_5PCT, rel=1e-12)
+
+
+class TestWithEntryGate:
+    """Merge of #517 (entry_gate) into #518: both result-key sets coexist, and a
+    closed entry gate leaves the account in cash that still earns the rate."""
+
+    def test_closed_entry_gate_cash_earns_and_both_key_sets_present(self):
+        data = _two_fund_universe()
+        res = rotation.run_rotation(data, _always(), _cfg(cash_rate_annual=0.05),
+                                    entry_gate=lambda d, date: False)
+        assert res["trade_log"] == []
+        tl = res["portfolio_timeline"].to_numpy()
+        for i in range(len(tl)):
+            assert tl[i] == pytest.approx(C0 * (1 + DAILY_5PCT) ** i, rel=1e-12)
+        assert res["cash_yield_mode"] == "fixed"
+        assert res["cash_interest_total"] == pytest.approx(tl[-1] - C0, rel=1e-12)
+        assert res["entry_gate_closed_rebalances"] > 0
+        assert res["entry_gate_blocked_entries"] > 0
+        assert res["entry_gate_errors"] == 0
+
+    def test_open_entry_gate_matches_no_gate(self):
+        data = _two_fund_universe()
+        cfg = _cfg(cash_rate_annual=0.05, weighting="fixed_alloc", alloc=0.4)
+        gated = rotation.run_rotation(data, _always(), cfg, entry_gate=lambda d, date: True)
+        plain = rotation.run_rotation(data, _always(), cfg)
+        assert gated["trade_log"] == plain["trade_log"]
+        assert gated["cash_interest_total"] == plain["cash_interest_total"]
+        pd.testing.assert_series_equal(gated["portfolio_timeline"], plain["portfolio_timeline"])

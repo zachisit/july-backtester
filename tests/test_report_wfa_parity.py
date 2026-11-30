@@ -136,14 +136,14 @@ def _write_run_dir(tmp_path, trade_log, timeline, with_inputs=True,
     return run_dir, csv_dir / f"{stem}.csv"
 
 
-def _report_config(run_dir, monkeypatch):
+def _report_config(run_dir, monkeypatch, extra_args=()):
     """Run report.py --all with the analyzer stubbed; return the config it built."""
     import report as report_cli
 
     captured = []
     monkeypatch.setattr(report_cli, "generate_trade_report",
                         lambda df, out, name, cfg: captured.append((df, cfg)))
-    monkeypatch.setattr(sys, "argv", ["report.py", "--all", str(run_dir)])
+    monkeypatch.setattr(sys, "argv", ["report.py", "--all", str(run_dir), *extra_args])
     report_cli.main()
     assert len(captured) == 1
     return captured[0]
@@ -159,7 +159,8 @@ def _analyzer_wfa(trades_df_raw, cfg):
     ratio = inputs["wfa_split_ratio"] if inputs else cfg.get("WFA_SPLIT_RATIO")
     return analyzer._compute_wfa(
         raw, cleaned, cleaned["Date"].min(), cleaned["Ex. date"].max(),
-        cfg["INITIAL_EQUITY"], ratio, inputs, cfg.get("PORTFOLIO_TIMELINE"),
+        cfg["INITIAL_EQUITY"], ratio, inputs,
+        cfg.get("WFA_PORTFOLIO_TIMELINE", cfg.get("PORTFOLIO_TIMELINE")),
     )
 
 
@@ -321,6 +322,42 @@ def _report_config_single(csv_path, monkeypatch, extra_args=()):
     return captured[0]
 
 
+class TestDistinctReportAndWfaCapital:
+    @pytest.mark.parametrize("batch", [False, True])
+    def test_equity_override_keeps_run_wfa_curve(self, tmp_path, monkeypatch, batch):
+        trade_log, timeline = _synthetic_run()
+        ref_split, ref = _main_reference(trade_log, timeline)
+        run_dir, csv_path = _write_run_dir(tmp_path, trade_log, timeline)
+        args = ["--equity", "50000"]
+        if batch:
+            df, cfg = _report_config(run_dir, monkeypatch, args)
+        else:
+            df, cfg = _report_config_single(csv_path, monkeypatch, args)
+
+        assert cfg["INITIAL_EQUITY"] == 50_000.0
+        assert "PORTFOLIO_TIMELINE" not in cfg
+        split, result = _analyzer_wfa(df, cfg)
+        assert split == ref_split
+        assert result["wfa_basis"] == "run"
+        assert result["wfa_verdict"] == ref["wfa_verdict"]
+        assert result["oos_pnl_pct"] == pytest.approx(ref["oos_pnl_pct"])
+
+    @pytest.mark.parametrize("batch", [False, True])
+    def test_reporting_curve_on_different_scale_is_unusable_for_run_wfa(self, tmp_path, monkeypatch, batch):
+        trade_log, timeline = _synthetic_run()
+        run_dir, csv_path = _write_run_dir(tmp_path, trade_log, timeline / 2)
+        args = ["--equity", "50000"]
+        if batch:
+            df, cfg = _report_config(run_dir, monkeypatch, args)
+        else:
+            df, cfg = _report_config_single(csv_path, monkeypatch, args)
+
+        assert cfg["PORTFOLIO_TIMELINE"].iloc[0] == pytest.approx(50_000.0)
+        _, result = _analyzer_wfa(df, cfg)
+        assert result["wfa_basis"] == "approximation"
+        assert "no usable equity curve" in result["wfa_basis_note"]
+
+
 class TestQaFollowups:
     """Codex QA findings on PR #478."""
 
@@ -438,7 +475,11 @@ class TestQaFollowups:
         run_dir, _ = _write_run_dir(tmp_path, trade_log, timeline, with_snapshot=False,
                                     inputs_capital=INITIAL_CAPITAL)
         df, cfg = _report_config(run_dir, monkeypatch)
-        assert cfg["INITIAL_EQUITY"] == 50_000  # analyzer default, not the run's
+        # No snapshot: the headline takes the run's capital from wfa_inputs.json
+        # (#506, Codex C2). Pin 50,000 explicitly anyway: the point is that the
+        # WFA still uses the inputs' capital, not INITIAL_EQUITY.
+        assert cfg.get("INITIAL_EQUITY") == INITIAL_CAPITAL
+        cfg = {**cfg, "INITIAL_EQUITY": 50_000}
         split_date, res = _analyzer_wfa(df, cfg)
         assert split_date == ref_split
         assert res["wfa_basis"] == "run"
