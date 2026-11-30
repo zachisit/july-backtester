@@ -692,10 +692,10 @@ For a more rigorous overfitting check, enable rolling k-fold WFA by setting `wfa
 
 ```python
 "wfa_folds": 5,           # divide the period into 5 equal OOS windows
-"wfa_min_fold_trades": 5, # skip folds with fewer than 5 OOS trades
+"wfa_min_fold_trades": 5, # skip folds with fewer than 5 IS or 5 OOS trades
 ```
 
-**How it works:** The full period is split into *k* equal-width windows. For fold *i*, the IS window is everything before that fold's start date and the OOS window is the fold itself. Each fold is scored independently using the same `Pass / Likely Overfitted` logic as the single-split WFA. A fold with fewer than `wfa_min_fold_trades` OOS trades is skipped (not counted).
+**How it works:** The full period is split into *k* equal-width windows. For fold *i*, the IS window is everything before that fold's start date and the OOS window is the fold itself. Each fold is scored independently using the same `Pass / Likely Overfitted` logic as the single-split WFA. A fold with fewer than `wfa_min_fold_trades` trades on either its IS or its OOS side is skipped (not counted); fold 0 of the default layout has no IS history, so it is never scored.
 
 **`Rolling WFA` column verdict:**
 
