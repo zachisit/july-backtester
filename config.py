@@ -542,7 +542,9 @@ CONFIG = {
                                    #   only (default, unchanged) | "daily" = every bar,
                                    #   acting only on a change: off -> liquidate at the next
                                    #   Open; back on -> re-rank that bar, re-form at the next
-                                   #   Open. No change = no trades. See run_rotation(regime_gate)
+                                   #   Open. No change = no trades. No hysteresis:
+                                   #   the gate should debounce itself if it can flap.
+                                   #   See run_rotation(regime_gate)
     },
 
     # Scale-invariant RELATIVE position cap (issue #293): the largest fraction of

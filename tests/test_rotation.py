@@ -1198,3 +1198,61 @@ class TestGateCadence491:
         fills = {pd.Timestamp(t["ExitDate"]) for t in res["trade_log"]} | {pd.Timestamp(t["EntryDate"]) for t in res["trade_log"]}
         assert fills <= allowed
         assert any(t["ExitReason"] == "Regime Off" for t in res["trade_log"])
+
+
+class TestGateExceptionsD1:
+    """#491 D1: under gate_cadence="daily" a raising regime_gate warns ONCE per run and the rest are counted
+    (result["gate_exception_count"] + one INFO summary line). The default cadence still warns once per signal date.
+    The defined failure behaviour is unchanged: an exception counts as risk-on, never as a risk-off signal."""
+    QE = TestGateCadence491.QE
+
+    @staticmethod
+    def _warnings(caplog):
+        return [r for r in caplog.records if r.levelname == "WARNING" and "regime_gate raised" in r.getMessage()]
+
+    def test_daily_always_raising_gate_warns_once_and_counts_every_bar(self, caplog):
+        data = _business_day_universe()
+        bars = list(data["A"].index)
+        gate, calls = _gate_spy(lambda t: (_ for _ in ()).throw(RuntimeError("feed down")))
+        with caplog.at_level("INFO", logger="helpers.rotation"):
+            res = rotation.run_rotation(data, lambda d, t, **k: ["A"],
+                                        _base_config(top_n=1, rebalance_schedule="quarter_end", gate_cadence="daily"), regime_gate=gate)
+        assert len(calls) == len(bars) - 1                                   # evaluated (and raised) on every bar with a next bar
+        assert len(self._warnings(caplog)) == 1                              # exactly one warning over the run
+        assert res["gate_exception_count"] == len(calls)                     # every raising bar is counted
+        assert any(r.levelname == "INFO" and f"raised on {len(calls)} bar(s)" in r.getMessage() for r in caplog.records)
+        no_gate = rotation.run_rotation(data, lambda d, t, **k: ["A"],
+                                        _base_config(top_n=1, rebalance_schedule="quarter_end", gate_cadence="daily"))
+        assert res["trade_log"] == no_gate["trade_log"]                      # raising = risk-on (defined behaviour), no Regime Off
+
+    def test_daily_intermittent_raises_are_counted_exactly(self, caplog):
+        data = _business_day_universe()
+        bad = {pd.Timestamp("2020-05-05"), pd.Timestamp("2020-08-11")}
+
+        def fn(t):
+            if t in bad: raise ValueError("stale bar")
+            return True
+        gate, _ = _gate_spy(fn)
+        with caplog.at_level("WARNING", logger="helpers.rotation"):
+            res = rotation.run_rotation(data, lambda d, t, **k: ["A"],
+                                        _base_config(top_n=1, rebalance_schedule="quarter_end", gate_cadence="daily"), regime_gate=gate)
+        assert len(self._warnings(caplog)) == 1 and "2020-05-05" in self._warnings(caplog)[0].getMessage()
+        assert res["gate_exception_count"] == 2
+
+    def test_default_cadence_still_warns_once_per_signal_date(self, caplog):
+        data = _business_day_universe()
+        gate, calls = _gate_spy(lambda t: (_ for _ in ()).throw(RuntimeError("feed down")))
+        with caplog.at_level("WARNING", logger="helpers.rotation"):
+            res = rotation.run_rotation(data, lambda d, t, **k: ["A"],
+                                        _base_config(top_n=1, rebalance_schedule="quarter_end"), regime_gate=gate)
+        assert calls == self.QE
+        assert len(self._warnings(caplog)) == len(self.QE)                   # unchanged: one per signal date
+        assert all(r.getMessage().startswith("[WARNING] rotation regime_gate raised: feed down") for r in self._warnings(caplog))
+        assert "gate_exception_count" not in res                             # default result dict unchanged
+
+    def test_daily_clean_gate_reports_zero(self):
+        data = _business_day_universe()
+        res = rotation.run_rotation(data, lambda d, t, **k: ["A"],
+                                    _base_config(top_n=1, rebalance_schedule="quarter_end", gate_cadence="daily"),
+                                    regime_gate=lambda _d, _t: True)
+        assert res["gate_exception_count"] == 0

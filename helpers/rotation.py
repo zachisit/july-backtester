@@ -385,7 +385,10 @@ def run_rotation(
         ``regime_gate(data, date) -> bool``, reading bars up to and including
         ``date`` only. ``False`` means risk-off: the book is fully liquidated to
         cash, filled at the next bar's Open. A gate that raises is logged and
-        counts as risk-on. When it is evaluated is set by ``rotation.gate_cadence``:
+        counts as risk-on. Under the default cadence each exception is logged; under
+        ``"daily"`` the first one is logged as a warning and the rest are counted
+        (``gate_exception_count`` in the result, plus one summary line at the end).
+        When it is evaluated is set by ``rotation.gate_cadence``:
 
         * ``None`` (default, legacy): **only on signal dates**, so
           ``rotation.rebalance_schedule`` also sets the risk-off cadence. Under
@@ -399,6 +402,8 @@ def run_rotation(
           scheduled date). No change: nothing happens, so a daily gate causes no
           daily rebalancing or drift trims. Signal dates behave as in the default.
           Before the first signal there is no book: state is tracked, nothing trades.
+          There is no hysteresis: a gate that flips every bar trades on every flip, so
+          the gate should debounce itself if it can flap.
           With no ``regime_gate`` the setting has no effect.
 
         An unknown ``gate_cadence`` raises ``ValueError`` (and warns at config load).
@@ -719,14 +724,26 @@ def run_rotation(
     # Seed the equity curve before the first fill (fully in cash).
     snapshots.append((all_dates[0], cash, {}))
 
+    gate_errors = {"n": 0, "first": None}
+
     def _gate_on(date) -> bool:
-        """Evaluate ``regime_gate`` on ``date``; no gate, or a gate that raises, means risk-on."""
+        """Evaluate ``regime_gate`` on ``date``; no gate, or a gate that raises, means risk-on.
+
+        Default cadence: every exception is logged (once per signal date, unchanged).
+        ``"daily"``: only the first exception is logged as a warning; every exception
+        is counted and reported at the end of the run (``gate_exception_count``)."""
         if regime_gate is None:
             return True
         try:
             return bool(regime_gate(data, date))
         except Exception as exc:  # a bad gate must not corrupt the whole run
-            logger.warning("[WARNING] rotation regime_gate raised: %s", exc)
+            gate_errors["n"] += 1
+            if gate_cadence is None:
+                logger.warning("[WARNING] rotation regime_gate raised: %s", exc)
+            elif gate_errors["n"] == 1:
+                gate_errors["first"] = (date, exc)
+                logger.warning("[WARNING] rotation regime_gate raised: %s (on %s; gate_cadence='daily': further "
+                               "exceptions in this run are counted, not logged; each counts as risk-on)", exc, date)
             return True
 
     def _go_flat(exec_date):
@@ -867,6 +884,10 @@ def run_rotation(
     for sym in list(positions.keys()):
         _do_close_mtm(sym, terminal_date)
 
+    if gate_cadence == "daily" and gate_errors["n"]:
+        logger.info("rotation regime_gate raised on %d bar(s) in this run (gate_cadence='daily'; first on %s: %s); "
+                    "each was treated as risk-on", gate_errors["n"], gate_errors["first"][0], gate_errors["first"][1])
+
     pnl_list = [t["Profit"] for t in trade_log]
     if not pnl_list:
         return None
@@ -890,6 +911,7 @@ def run_rotation(
         "trade_log": trade_log,
         "initial_capital": initial_capital,
         "portfolio_timeline": timeline.dropna(),
+        **({"gate_exception_count": gate_errors["n"]} if gate_cadence == "daily" else {}),
     }
 
 
