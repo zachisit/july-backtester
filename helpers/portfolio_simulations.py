@@ -677,6 +677,19 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
     # instrument reproduces the engine's prior arithmetic byte-for-byte (see
     # helpers/instruments.py); futures branch on margin_mode / integer_units.
     instruments = {sym: _inst.resolve_instrument(sym, CONFIG) for sym in portfolio_data}
+    # A cash_full instrument debits full notional at entry through
+    # margin_required (which applies point_value), but every cash_full long
+    # exit credits shares * exit_price with no multiplier. point_value != 1
+    # on cash_full therefore leaks cash on every round trip ($100 quote,
+    # point_value 2.5: a flat trade ended at $39,972 instead of $99,960).
+    # Reject the setting rather than price one side of it (#510 review).
+    _bad_pv = sorted(s for s, i in instruments.items()
+                     if i.margin_mode == _inst.CASH_FULL and i.point_value != 1.0)
+    if _bad_pv:
+        raise ValueError(
+            "point_value != 1 is not supported for cash_full (cash-funded) "
+            f"instruments: {', '.join(_bad_pv)}. Use point_value 1.0, or an "
+            "initial_margin (futures) instrument for a multiplier.")
 
     cash = initial_capital
     reserved_margin = 0.0  # initial margin reserved by open futures positions (buying-power)
@@ -2907,30 +2920,44 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                     can_afford = shares >= 1 and (_margin + commission_cost) <= (cash - reserved_margin)
                 else:
                     # Equity cash_full: full notional + commission debited from cash.
-                    total_cost = _inst.margin_required(inst, shares, entry_price) + commission_cost
+                    # Every cost below is priced by _entry_cost, the same
+                    # instrument helpers that set the `total_cost` debited from
+                    # cash on fill, so the affordability test and the charged
+                    # cost cannot diverge (#496). The clamp used to recompute it
+                    # as `shares * price + shares * CONFIG['commission_per_share']`,
+                    # ignoring a per-symbol commission_value / point_value
+                    # override: it sized off the global commission and debited
+                    # a cost different from the commission the trade log booked.
+                    def _entry_cost(units):
+                        return (_inst.margin_required(inst, units, entry_price)
+                                + _inst.commission(inst, units))
+                    total_cost = _entry_cost(shares)
                     if total_cost > _bp:
                         _sizing_diag.record("clamped_by_cash", symbol)
-                        # Robustly calculate the absolute maximum number of shares we can possibly afford
-                        # #507: whole units when the method/instrument is
-                        # integer-unit (fixed_risk), so the clamp cannot hand
-                        # back a fractional size and leftover cash can still
-                        # fund a cheaper later candidate on this bar.
+                        # Largest size the cash covers, from the per-unit cost
+                        # (#496 instrument cost helpers).
+                        _unit_cost = _entry_cost(1.0)
+                        # Whole units when the instrument is integer-unit (#510
+                        # review W1) or the method is (fixed_risk, #507), so the
+                        # clamp cannot hand back a fractional size and leftover
+                        # cash can still fund a cheaper later candidate on this
+                        # bar. Identity for fractional-unit methods.
                         _whole = _whole_units(inst, sizing_method)
-                        shares = _clamp_units(
-                            _bp / (entry_price + CONFIG['commission_per_share']), _whole)
+                        shares = (_clamp_units(_bp / _unit_cost, _whole)
+                                  if _unit_cost > 0 else 0.0)
                         if shares <= 0:  # Cannot afford even a fraction (or one whole unit)
                             _cand(symbol, "long", signal_date, False, "cash")
                             continue
-                        # Recalculate final total cost with the affordable share size
-                        total_cost = (shares * entry_price) + (shares * CONFIG['commission_per_share'])
+                        total_cost = _entry_cost(shares)
                         # Division followed by separate notional/fee products can
-                        # round a fully affordable trade a few ULPs above cash.
-                        # Step down to a representable size that really fits
-                        # (one whole unit at a time under the whole-unit rule),
-                        # rather than rejecting the entire entry or overdrawing.
+                        # round a fully affordable trade a few ULPs above cash
+                        # (#488). Step down to a representable size that really
+                        # fits (one whole unit at a time under the whole-unit
+                        # rule), rather than rejecting the entire entry or overdrawing.
                         while total_cost > _bp and shares > 0:
-                            shares = (shares - 1.0) if _whole else float(np.nextafter(shares, 0.0))
-                            total_cost = (shares * entry_price) + (shares * CONFIG['commission_per_share'])
+                            shares = (shares - 1.0 if _whole
+                                      else float(np.nextafter(shares, 0.0)))
+                            total_cost = _entry_cost(shares)
                         if shares <= 0:
                             _cand(symbol, "long", signal_date, False, "cash")
                             continue
