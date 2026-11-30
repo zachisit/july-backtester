@@ -27,6 +27,23 @@ def _hold_duration_days(entry_dt, exit_dt):
     return int(total_days) if float(total_days).is_integer() else round(total_days, 4)
 
 
+def _whole_units(inst, sizing_method):
+    """True when a cash clamp must land on whole units (#507).
+
+    Mirrors how the sized path decides it: integer-unit instruments go
+    through ``round_units`` and ``fixed_risk`` floors in the sizer (#501).
+    Every other equity method returns a fractional count by design.
+    """
+    return bool(inst.integer_units) or sizing_method == "fixed_risk"
+
+
+def _clamp_units(units, whole):
+    """Floor a cash-clamped count to whole units when ``whole``. The 1e-9
+    matches ``_fixed_risk``'s tolerance so ``3 * p / p`` stays 3; any float
+    overshoot is removed by the caller's one-unit step-down."""
+    return float(max(0.0, np.floor(units + 1e-9))) if whole else units
+
+
 def _equity_contribution(inst, pos, close, side="long"):
     """A position's contribution to account equity, honouring its margin mode.
 
@@ -2239,9 +2256,15 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                         continue
                     if _s_bp / _s_unit_budget < shares:
                         _sizing_diag.record("clamped_by_cash", symbol)
-                    shares = min(shares, _s_bp / _s_unit_budget)
-                    while shares * _s_budget_price + _inst.commission(inst_se, shares) > _s_bp:
-                        shares = float(np.nextafter(shares, 0.0))
+                    # #507: a clamped count keeps the method's unit rule
+                    # (whole shares under fixed_risk), as on the long leg.
+                    _s_whole = _whole_units(inst_se, _s_eq_sizing_method)
+                    if _s_bp / _s_unit_budget < shares:
+                        shares = _clamp_units(_s_bp / _s_unit_budget, _s_whole)
+                    while (shares > 0 and shares * _s_budget_price
+                           + _inst.commission(inst_se, shares) > _s_bp):
+                        shares = ((shares - 1.0) if _s_whole
+                                  else float(np.nextafter(shares, 0.0)))
                     if shares <= 0:
                         _cand(symbol, "short", sig_date, False,
                               "zero_size" if _s_sized_zero else "cash")
@@ -2817,7 +2840,9 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                 if inst.margin_mode != _inst.INITIAL_MARGIN:
                     capital_needed = _inst.margin_required(inst, shares, entry_price)
                     if capital_needed > _bp:
-                        shares = _bp / entry_price
+                        # #507: keep the method's unit rule through the clamp.
+                        shares = _clamp_units(_bp / entry_price,
+                                              _whole_units(inst, sizing_method))
                         _sizing_diag.record("clamped_by_cash", symbol)
 
                 # --- VOLUME-BASED LIQUIDITY FILTER ---
@@ -2886,19 +2911,29 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                     if total_cost > _bp:
                         _sizing_diag.record("clamped_by_cash", symbol)
                         # Robustly calculate the absolute maximum number of shares we can possibly afford
-                        shares = _bp / (entry_price + CONFIG['commission_per_share'])
-                        if shares <= 0:  # Cannot afford even a fraction of a share
+                        # #507: whole units when the method/instrument is
+                        # integer-unit (fixed_risk), so the clamp cannot hand
+                        # back a fractional size and leftover cash can still
+                        # fund a cheaper later candidate on this bar.
+                        _whole = _whole_units(inst, sizing_method)
+                        shares = _clamp_units(
+                            _bp / (entry_price + CONFIG['commission_per_share']), _whole)
+                        if shares <= 0:  # Cannot afford even a fraction (or one whole unit)
                             _cand(symbol, "long", signal_date, False, "cash")
                             continue
                         # Recalculate final total cost with the affordable share size
                         total_cost = (shares * entry_price) + (shares * CONFIG['commission_per_share'])
                         # Division followed by separate notional/fee products can
                         # round a fully affordable trade a few ULPs above cash.
-                        # Step down to a representable size that really fits,
+                        # Step down to a representable size that really fits
+                        # (one whole unit at a time under the whole-unit rule),
                         # rather than rejecting the entire entry or overdrawing.
-                        while total_cost > _bp:
-                            shares = float(np.nextafter(shares, 0.0))
+                        while total_cost > _bp and shares > 0:
+                            shares = (shares - 1.0) if _whole else float(np.nextafter(shares, 0.0))
                             total_cost = (shares * entry_price) + (shares * CONFIG['commission_per_share'])
+                        if shares <= 0:
+                            _cand(symbol, "long", signal_date, False, "cash")
+                            continue
                     can_afford = _bp >= total_cost and shares > 0.001
 
                 # Final check: Ensure we can afford the trade and it's a meaningful size

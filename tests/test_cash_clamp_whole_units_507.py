@@ -1,0 +1,133 @@
+# tests/test_cash_clamp_whole_units_507.py
+"""
+Issue #507: a cash-clamped entry must keep the sizing method's unit rule.
+
+``fixed_risk`` floors to whole shares in the sizer (#501), but the long
+cash clamp (``shares = cash / price``) handed back a fractional count and
+drained cash to exactly 0, so every later candidate on the bar was refused
+``cash``. The clamp now floors to whole units when the method/instrument is
+integer-unit and steps down one unit until cost <= cash. Methods that are
+fractional by design (``fixed``) keep the fractional clamp.
+"""
+
+import os
+import sys
+from unittest.mock import patch
+
+import numpy as np
+import pandas as pd
+
+PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+if PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, PROJECT_ROOT)
+
+from helpers.portfolio_simulations import run_portfolio_simulation  # noqa: E402
+
+BASE_CFG = {
+    "slippage_pct": 0.0, "commission_per_share": 0.0, "execution_time": "open",
+    "risk_free_rate": 0.0, "htb_rate_annual": 0.0, "volume_impact_coeff": 0.0,
+    "max_pct_adv": 0.0, "target_risk_per_trade": 0.02, "max_portfolio_heat": 1.0,
+    "entry_priority": "alphabetical",
+    "max_new_positions_per_bar": None, "max_new_risk_per_bar": None,
+    "log_entry_candidates": True, "shadow_skipped_candidates": False,
+    "exclude_open_positions": False, "include_delisted": False,
+    "intrabar_resolution": False, "time_stop": None,
+    "gap_below_stop_on_entry": "skip",
+    "short_margin_requirement": 0.0,
+    "instruments": {"default_asset_class": "equity", "overrides": {}},
+}
+FIXED_RISK = {"position_sizing_method": "fixed_risk", "risk_per_trade": 0.05,
+              "max_position_pct": 0.60}
+FIXED = {"position_sizing_method": "fixed"}
+STOP10 = {"type": "percentage", "value": 0.10}
+
+
+def _flat(px, n=5):
+    idx = pd.bdate_range("2024-01-02", periods=n)
+    idx.name = "Datetime"
+    c = np.full(n, float(px))
+    return pd.DataFrame({"Open": c, "High": c, "Low": c, "Close": c,
+                         "Volume": 1e9}, index=idx)
+
+
+def _run(prices, cfg_over, alloc=0.10, side=1, capital=1_000.0):
+    data, sigs = {}, {}
+    for sym, px in prices.items():
+        df = _flat(px)
+        data[sym] = df
+        s = pd.Series(0.0, index=df.index)
+        s.iloc[0] = side
+        sigs[sym] = s
+    with patch.dict("config.CONFIG", {**BASE_CFG, **cfg_over}, clear=False):
+        return run_portfolio_simulation(
+            portfolio_data=data, signals=sigs, initial_capital=capital,
+            allocation_pct=alloc, spy_df=None, vix_df=None, tnx_df=None,
+            stop_config=STOP10)
+
+
+def _shares(res):
+    return {t["Symbol"]: t["Shares"] for t in res["trade_log"]}
+
+
+def _cands(res):
+    return pd.DataFrame(res["entry_candidates"]).set_index("Symbol")
+
+
+class TestFixedRiskLong:
+    def test_issue_table_ccc_whole(self):
+        # $1,000, three $30 names. Sized: floor(min(50/3, 600/30)) = 16.
+        # CCC is cash-clamped: 40/30 = 1.33 -> 1 whole share (was 1.3333).
+        sh = _shares(_run({"AAA": 30, "BBB": 30, "CCC": 30}, FIXED_RISK))
+        assert sh == {"AAA": 16.0, "BBB": 16.0, "CCC": 1.0}
+
+    def test_leftover_funds_cheaper_later_candidate(self):
+        # After CCC's whole-share clamp $10 remains; DDD at $5 gets 2 shares.
+        # Pre-fix CCC drained cash to 0 and DDD was refused "cash".
+        res = _run({"AAA": 30, "BBB": 30, "CCC": 30, "DDD": 5}, FIXED_RISK)
+        assert _shares(res) == {"AAA": 16.0, "BBB": 16.0, "CCC": 1.0, "DDD": 2.0}
+        assert bool(_cands(res).loc["DDD", "Taken"]) is True
+
+    def test_zero_unit_clamp_refused_cash_and_cash_kept(self):
+        # $40 left, CCC at $50: the clamp floors to 0 whole shares -> refused
+        # "cash" (a cash outcome; the sizer itself asked for shares), and the
+        # $40 then funds DDD at $5 (8 shares).
+        res = _run({"AAA": 30, "BBB": 30, "CCC": 50, "DDD": 5}, FIXED_RISK)
+        c = _cands(res)
+        assert bool(c.loc["CCC", "Taken"]) is False
+        assert c.loc["CCC", "skipped_reason"] == "cash"
+        assert _shares(res) == {"AAA": 16.0, "BBB": 16.0, "DDD": 8.0}
+
+    def test_commission_clamp_whole_and_within_cash(self):
+        # Commission pushes the pre-clamped count over cash, exercising the
+        # cash_full re-clamp + one-unit step-down.
+        res = _run({"AAA": 30, "BBB": 30, "CCC": 20}, {**FIXED_RISK,
+                   "commission_per_share": 0.5})
+        sh = _shares(res)
+        assert all(float(v).is_integer() for v in sh.values()), sh
+        # AAA/BBB: 16 * 30.5 = 488 each -> 24 left; CCC: floor(24/20.5) = 1.
+        assert sh["CCC"] == 1.0
+
+
+class TestFixedLongUnchanged:
+    def test_issue_table_fixed_is_fractional_by_design(self):
+        # fixed is fractional by design: BBB keeps the 13.3333 clamp and CCC
+        # is refused "cash" (no leftover after a fractional clamp).
+        res = _run({"AAA": 30, "BBB": 30, "CCC": 30}, FIXED, alloc=0.60)
+        sh = _shares(res)
+        assert sh["AAA"] == 20.0
+        assert abs(sh["BBB"] - 400 / 30) < 1e-9
+        assert "CCC" not in sh
+        assert _cands(res).loc["CCC", "skipped_reason"] == "cash"
+
+
+class TestFixedRiskShort:
+    def test_equity_short_clamp_whole(self):
+        # Same book short (-2) with 100% collateral so cash binds. Shares stay
+        # whole through the clamp and the $10 leftover funds DDD (2 shares).
+        res = _run({"AAA": 30, "BBB": 30, "CCC": 30, "DDD": 5},
+                   {**FIXED_RISK, "short_margin_requirement": 1.0}, side=-2)
+        sh = _shares(res)
+        assert sh, res["entry_candidates"]
+        assert all(float(v).is_integer() for v in sh.values()), sh
+        assert sh["CCC"] == 1.0
+        assert sh["DDD"] == 2.0
