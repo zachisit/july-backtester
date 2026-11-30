@@ -288,6 +288,20 @@ class TestMissingSplitHistory:
         hits = [r.getMessage() for r in caplog.records if "known" in r.getMessage()]
         assert len(hits) == 1 and "WINNER" in hits[0] and "1 securities" in hits[0]
 
+    def test_recorded_events_outside_known_still_fall_back(self, corpus, caplog):
+        """Recorded events do not make a security 'known': its history may be
+        partial, so outside a present 'known' list it is screened on the
+        adjusted close and named in the warning, not partially un-adjusted."""
+        _splits(corpus, {"WINNER": [("2018-01-02", 1, 10)],
+                         "REVERSE": [("2018-01-02", 10, 1)]},
+                known=["REVERSE", "PLAIN", "RU", "RU-200506"])
+        with caplog.at_level(logging.WARNING, logger="helpers.rule_based_universe"):
+            members = resolve_universe("2015-06-30", _cfg(corpus, **SPLIT))
+        assert "WINNER" not in members            # adjusted $1, not as-traded $10
+        assert "REVERSE" not in members           # known: as-traded $2
+        hits = [r.getMessage() for r in caplog.records if "known" in r.getMessage()]
+        assert len(hits) == 1 and "WINNER" in hits[0] and "1 securities" in hits[0]
+
     def test_no_known_list_means_absent_is_never_split(self, corpus):
         _splits(corpus, {})
         assert "PLAIN" in resolve_universe("2015-06-30", _cfg(corpus, **SPLIT))

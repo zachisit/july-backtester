@@ -751,8 +751,10 @@ def resolve_universe(as_of, config: dict | None = None,
         if unsplit:
             # Only the PRICE screen moves to the as-traded basis. Dollar volume
             # is split-invariant (price/k x volume*k), so it stays as stored.
-            if split_known is not None and security not in split_known \
-                    and security not in split_events:
+            # Outside a present 'known' list the history may be partial even
+            # when some events are recorded, so use the adjusted close and
+            # say so, rather than apply an incomplete un-adjustment.
+            if split_known is not None and security not in split_known:
                 unknown_split_history.append(security)
             else:
                 close *= unsplit_factor(split_events.get(security, ()), stats[3])
