@@ -39,7 +39,8 @@ special-casing.
 
 Public API
 ----------
-run_rotation(data, rank_fn, config, *, regime_gate=None, params=None) -> dict | None
+run_rotation(data, rank_fn, config, *, regime_gate=None, params=None,
+             entry_gate=None) -> dict | None
 run_rotation_from_config(data, config) -> dict | None   (honors rotation.enabled)
 build_rebalance_dates(data, rebalance_days, schedule=None) -> list[pd.Timestamp]
 WEIGHTING_SCHEMES -> dict[str, Callable]     (pluggable weighting registry)
@@ -327,27 +328,49 @@ def _normalise_ranking(raw) -> list:
 
 
 def _price(df: pd.DataFrame, date, col: str = "Close"):
-    """Price for *symbol* on *date*; NaN when the bar is absent."""
+    """Return the price on *date*, or NaN for a missing bar or quote."""
     if df is None or date not in df.index:
         return np.nan
-    return float(df.at[date, col])
+    value = df.at[date, col]
+    return _as_float(value)
+
+
+def _as_float(value) -> float:
+    """``float(value)``, with any missing scalar (float NaN, ``pd.NA``,
+    ``None``, ``NaT``) mapped to NaN so nullable dtypes cannot crash ``float()``."""
+    return np.nan if pd.isna(value) else float(value)
+
+
+def _gate_verdict(value) -> bool | None:
+    """An ``entry_gate`` result as a bool, or ``None`` when it is not a real
+    bool (``bool`` / ``numpy.bool_``). NaN, ``pd.NA``, ``None``, a Series or an
+    int is a gate error, not a verdict (PR #517 review)."""
+    if isinstance(value, (bool, np.bool_)):
+        return bool(value)
+    return None
 
 
 def _carry_forward_close(df: pd.DataFrame, date) -> float:
-    """Close on *date*, or the most recent prior Close when *date* has no bar
-    (calendar gap). NaN only when *date* precedes the symbol's first bar.
+    """Close on *date* when *date* has a bar; otherwise (calendar gap) the Close
+    of the most recent prior bar. Returns NaN when *date* precedes the symbol's
+    first bar, when *date* has a bar whose Close is missing (that bar's missing
+    Close is returned as NaN — it is NOT replaced by an earlier Close), or when
+    the most recent prior bar's Close is missing. A missing Close is any of
+    float NaN, ``pd.NA`` (nullable ``Float64``) or ``None`` (``object``); all
+    three yield NaN, so nullable dtypes behave exactly like float NaN.
 
-    This is the single carry-forward rule shared by the intraday MTM (`_mtm`)
-    and the daily equity curve (`_build_daily_timeline`) so the two never
-    disagree (finding F3). Falling back to the entry price — as an earlier draft
-    did — made the two equity computations diverge on a missing bar.
+    This is the single carry-forward rule shared by the intraday MTM (`_mtm`),
+    the daily equity curve (`_build_daily_timeline`), the `_do_sell` Open->Close
+    fallback and the end-of-backtest close, so the equity paths never disagree
+    (finding F3). Falling back to the entry price — as an earlier draft did —
+    made the two equity computations diverge on a missing bar.
     """
     if df is None:
         return np.nan
     if date in df.index:
-        return float(df.at[date, "Close"])
+        return _as_float(df.at[date, "Close"])
     prior = df.index[df.index <= date]
-    return float(df.at[prior[-1], "Close"]) if len(prior) else np.nan
+    return _as_float(df.at[prior[-1], "Close"]) if len(prior) else np.nan
 
 
 # ---------------------------------------------------------------------------
@@ -360,6 +383,7 @@ def run_rotation(
     *,
     regime_gate: Callable | None = None,
     params: dict | None = None,
+    entry_gate: Callable | None = None,
 ) -> dict | None:
     """Run a cross-sectional rotation backtest.
 
@@ -409,6 +433,50 @@ def run_rotation(
         An unknown ``gate_cadence`` raises ``ValueError`` (and warns at config load).
     params : dict, optional
         Static kwargs forwarded to ``rank_fn``.
+    entry_gate : Callable, optional
+        ``entry_gate(data, rebalance_date) -> bool`` — same contract as
+        ``regime_gate`` (called with the **signal** date; must read data only up
+        to and including it). When it returns ``False`` the rebalance runs with
+        **no new capital committed** (issue #515):
+
+        * sells execute as normal (names leaving the keep band are sold);
+        * held names stay, with the SAME target weights they would get un-gated
+          (weights are computed over the would-be book, so the empty slots are
+          left in cash rather than re-spread over the held names);
+        * no new names are bought — their slots stay in cash;
+        * drift **top-ups** of held names are blocked (an add is new capital,
+          the thing the gate exists to stop); over-weight **trims** still run,
+          since they only reduce exposure.
+
+        ``regime_gate`` takes precedence: on a rebalance where it returns
+        ``False`` the book is liquidated and ``entry_gate`` is not consulted.
+
+        **When it is consulted:** once per re-formation of the book, i.e. on every
+        scheduled signal date where ``regime_gate`` is on and, under
+        ``rotation.gate_cadence="daily"``, also on the bar where ``regime_gate``
+        turns back on (off -> on), called with that bar as the date. That re-form
+        is a rebalance like any other: a closed gate blocks its new buys and
+        top-ups exactly as above. It is **not** consulted on daily monitoring
+        bars where nothing is re-formed, nor on bars where ``regime_gate`` is off.
+        ``entry_gate`` must return a real bool (``bool`` or ``numpy.bool_``).
+        An exception, or any other return value (NaN, ``pd.NA``, ``None``, a
+        Series, an int), is a **gate error**: it logs a warning and fails open
+        (entries allowed), like ``regime_gate``, and is counted in
+        ``entry_gate_errors``, so a broken gate is visible in the result rather
+        than looking like a healthy always-open one. When a gate is supplied the
+        result carries ``entry_gate_closed_rebalances`` (rebalances on which it
+        returned ``False``), ``entry_gate_blocked_entries`` and
+        ``entry_gate_errors``; with ``entry_gate=None`` (default) behaviour and
+        the result dict are unchanged.
+
+        ``entry_gate_blocked_entries`` counts new-name buys withheld by a closed
+        gate that pass ``_do_buy``'s per-asset checks: a valid exec-bar Open
+        (not NaN, > 0), a positive target weight, and a positive quantity after
+        rounding. Candidates that would have been skipped anyway (e.g. no Open
+        on the exec bar) are not counted. Cash is not simulated, so a counted
+        buy that available cash would have shrunk or blocked is still counted.
+        Blocked drift top-ups are not counted. A name withheld on several closed
+        rebalances counts once per rebalance.
 
     Returns
     -------
@@ -495,6 +563,9 @@ def run_rotation(
     # (date, cash, {sym: shares}) after each rebalance — the daily equity curve is
     # reconstructed from these: cash + live MTM changes only at rebalance dates.
     snapshots: list = []
+    gate_closed_rebalances = 0
+    gate_blocked_entries = 0
+    entry_gate_errors_n = 0   # entry_gate errors (#517); regime_gate's are counted in gate_errors below
 
     def _mtm(date, col: str = "Close") -> float:
         """Equity = cash + live position value at *date*. ``col`` selects the
@@ -517,11 +588,14 @@ def run_rotation(
         inst = insts[sym]
         raw = _price(data[sym], exec_date, "Open")
         if np.isnan(raw) or raw <= 0:
-            # The symbol has no bar at exec_date — its data ended mid-backtest
-            # (delisting / provider dropout). Falling back to the same
-            # carry-forward Close that _mtm / _do_close_mtm already use still
-            # liquidates the position now, instead of leaving it an unkillable
-            # zombie that free-rides on a frozen mark until End of Backtest.
+            # No usable Open at exec_date: either the symbol has no bar there
+            # (its data ended mid-backtest — delisting / provider dropout) or the
+            # bar exists but its Open is missing (NaN / pd.NA / None) or <= 0.
+            # Falling back to the same carry-forward Close that _mtm /
+            # _do_close_mtm already use still liquidates the position now,
+            # instead of leaving it an unkillable zombie that free-rides on a
+            # frozen mark until End of Backtest. If that Close is also missing
+            # or <= 0 the sell is skipped for this rebalance.
             raw = _carry_forward_close(data[sym], exec_date)
             if np.isnan(raw) or raw <= 0:
                 return
@@ -588,6 +662,20 @@ def run_rotation(
             "shares": shares, "entry_price": entry_price,
             "entry_date": exec_date, "cost_basis": total_cost,
         }
+
+    def _buy_executable(sym, exec_date, target_dollars) -> bool:
+        """True when ``_do_buy`` would pass its per-asset checks for this order:
+        a valid exec-bar Open (not NaN, > 0), a positive target, and a positive
+        quantity after rounding at the full target. Cash is deliberately NOT checked
+        (it depends on the other buys of the same rebalance). Used only to count
+        ``entry_gate_blocked_entries`` (PR #517 review, W1)."""
+        inst = insts[sym]
+        raw = _price(data[sym], exec_date, "Open")
+        if np.isnan(raw) or raw <= 0 or target_dollars <= 0:
+            return False
+        entry_price = _inst.apply_slippage(inst, raw, "buy")
+        units = _inst.round_units(inst, target_dollars / (entry_price * inst.point_value))
+        return units > 0
 
     def _do_add(sym, exec_date, target_dollars):
         """Top up an UNDER-weight holding back toward its target (drift add — the
@@ -757,6 +845,33 @@ def run_rotation(
         # Decisions read data strictly up to and including signal_date; fills land
         # on exec_date (the next bar). rank_fn is contractually bound to the
         # signal bar, so there is no look-ahead into the execution bar.
+        # Entry gate (#517 / issue #515), consulted once per re-formation: on every
+        # scheduled signal date where regime_gate is on and, under gate_cadence="daily",
+        # on the bar where regime_gate turns back on. Never on plain monitoring bars,
+        # and never when regime_gate is off (regime_gate takes precedence).
+        nonlocal gate_closed_rebalances, gate_blocked_entries, entry_gate_errors_n
+        entries_open = True
+        if entry_gate is not None:
+            verdict = None
+            try:
+                raw = entry_gate(data, signal_date)
+                verdict = _gate_verdict(raw)
+                if verdict is None:
+                    logger.warning("[WARNING] rotation entry_gate returned %s (%r), not a bool; "
+                                   "counted as a gate error, entries allowed",
+                                   type(raw).__name__, raw)
+            except Exception as exc:  # fail open, same as regime_gate
+                logger.warning("[WARNING] rotation entry_gate raised: %s", exc)
+            if verdict is None:
+                # Fail open, but counted (PR #517 review): a broken gate must not
+                # look like a healthy always-open one in the result.
+                entry_gate_errors_n += 1
+                entries_open = True
+            else:
+                entries_open = verdict
+            if not entries_open:
+                gate_closed_rebalances += 1
+
         raw_ranking = rank_fn(data, signal_date, **params)
         ranking = [s for s in _normalise_ranking(raw_ranking) if s in data]
         target = ranking[:top_n]
@@ -787,6 +902,9 @@ def run_rotation(
         # New positions cannot be opened on the terminal bar — they could not be
         # held for even one bar and would be immediate friction (finding F2).
         allow_new = exec_date != terminal_date
+        # Entry gate closed (issue #515): no new capital this rebalance — blocks
+        # new-name buys (step 5) and drift top-ups (step 4); trims still run.
+        allow_entries = allow_new and entries_open
 
         # Mark equity at the EXECUTION bar (not a future bar) for sizing (F1).
         equity_now = _mtm(exec_date, "Open")
@@ -816,7 +934,7 @@ def run_rotation(
                 # A trim only sells shares already held for a real (non-zero)
                 # duration, so it's fine on the terminal bar too.
                 _do_trim(sym, exec_date, target_dollars)
-            elif drift < -drift_trim and allow_new:
+            elif drift < -drift_trim and allow_entries:
                 # Same "no new capital commitment on the terminal bar" rule
                 # that gates _do_buy (finding F2) — without it, an add here
                 # buys shares that the End-of-Backtest MTM immediately closes
@@ -832,6 +950,13 @@ def run_rotation(
             for sym in new_names:
                 w = weights.get(sym, 0.0)
                 if w <= 0:
+                    continue
+                if not entries_open:
+                    # Count only buys that could have filled (W1): a candidate
+                    # _do_buy would skip anyway (e.g. no exec-bar Open) is not
+                    # an entry the gate blocked.
+                    if _buy_executable(sym, exec_date, equity_now * w):
+                        gate_blocked_entries += 1
                     continue
                 _do_buy(sym, exec_date, equity_now * w)
 
@@ -903,7 +1028,7 @@ def run_rotation(
     metrics = calculate_advanced_metrics(pnl_list, timeline.dropna(), duration_list)
     final_pnl_percent = (timeline.dropna().iloc[-1] / initial_capital) - 1
 
-    return {
+    result = {
         **metrics,
         "pnl_percent": final_pnl_percent,
         "Trades": len(pnl_list),
@@ -913,6 +1038,11 @@ def run_rotation(
         "portfolio_timeline": timeline.dropna(),
         **({"gate_exception_count": gate_errors["n"]} if gate_cadence == "daily" else {}),
     }
+    if entry_gate is not None:
+        result["entry_gate_closed_rebalances"] = gate_closed_rebalances
+        result["entry_gate_blocked_entries"] = gate_blocked_entries
+        result["entry_gate_errors"] = entry_gate_errors_n
+    return result
 
 
 def _build_daily_timeline(data, insts, snapshots, all_dates) -> pd.Series:
@@ -987,4 +1117,5 @@ def run_rotation_from_config(data: dict, config: dict) -> dict | None:
         config,
         regime_gate=entry.get("regime_gate"),
         params=entry.get("params"),
+        entry_gate=entry.get("entry_gate"),
     )

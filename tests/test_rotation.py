@@ -1256,3 +1256,71 @@ class TestGateExceptionsD1:
                                     _base_config(top_n=1, rebalance_schedule="quarter_end", gate_cadence="daily"),
                                     regime_gate=lambda _d, _t: True)
         assert res["gate_exception_count"] == 0
+
+
+class TestEntryGateDailyCadence491:
+    """Merge of #491 with #517: entry_gate under rotation.gate_cadence="daily".
+    It is consulted once per re-formation of the book (scheduled signal dates with the regime gate on, and the
+    off -> on re-form bar), never on plain monitoring bars and never while the regime gate is off."""
+    OFF = (pd.Timestamp("2020-05-01"), pd.Timestamp("2020-05-14"))         # regime off Fri 05-01 .. Thu 05-14, back on Fri 05-15
+    REFORM = pd.Timestamp("2020-05-15")
+
+    def _run(self, entry_fn, regime_fn=None, cadence="daily", **kw):
+        data = _business_day_universe()
+        regime, regime_calls = _gate_spy(regime_fn or (lambda t: not (self.OFF[0] <= t <= self.OFF[1])))
+        entry, entry_calls = _gate_spy(entry_fn)
+        rank, rank_calls = _spy(["A"])
+        res = rotation.run_rotation(data, rank, _base_config(top_n=1, rebalance_schedule="quarter_end", gate_cadence=cadence),
+                                    regime_gate=regime, entry_gate=entry, **kw)
+        return data, res, entry_calls, rank_calls, regime_calls
+
+    def test_entry_gate_consulted_on_reform_and_signals_only(self):
+        _, res, entry_calls, rank_calls, regime_calls = self._run(lambda t: True)
+        expected = [pd.Timestamp("2020-03-31"), self.REFORM, pd.Timestamp("2020-06-30"), pd.Timestamp("2020-09-30")]
+        assert entry_calls == expected                                       # the off -> on re-form is gated
+        assert entry_calls == rank_calls                                     # exactly one consult per re-formation
+        assert len(regime_calls) > 200 and len(entry_calls) == 4            # daily monitoring does not consult it
+        assert res["entry_gate_closed_rebalances"] == 0 and res["entry_gate_errors"] == 0
+
+    def test_closed_gate_on_reform_blocks_the_reentry(self):
+        data, res, entry_calls, _, _ = self._run(lambda t: t != self.REFORM)  # closed only on the re-form bar
+        log = res["trade_log"]
+        assert not any(t["EntryDate"] == "2020-05-18T00:00:00" for t in log)  # no buy at the re-form fill (Mon 05-18)
+        assert res["entry_gate_closed_rebalances"] == 1
+        assert res["entry_gate_blocked_entries"] == 1                       # A was a real, fillable entry it withheld
+        assert sorted({t["EntryDate"] for t in log}) == ["2020-04-01T00:00:00", "2020-07-01T00:00:00"]
+        tl = res["portfolio_timeline"]
+        assert tl.loc["2020-05-04":"2020-06-30"].nunique() == 1              # stays in cash until the 06-30 signal
+        assert self.REFORM in entry_calls
+
+    def test_unchanging_regime_does_not_add_entry_gate_calls(self):
+        always = lambda t: True  # noqa: E731
+        _, daily, d_calls, _, _ = self._run(always, regime_fn=always)
+        _, default, n_calls, _, _ = self._run(always, regime_fn=always, cadence=None)
+        assert d_calls == n_calls == TestGateCadence491.QE                  # signal dates only, same as the default cadence
+        assert daily["trade_log"] == default["trade_log"]
+
+    def test_counters_and_keys_stay_separate(self):
+        def entry(t):
+            if t == self.REFORM: raise RuntimeError("entry feed down")
+            return True
+        _, res, _, _, _ = self._run(entry)
+        assert res["entry_gate_errors"] == 1 and res["gate_exception_count"] == 0
+        assert any(t["EntryDate"] == "2020-05-18T00:00:00" for t in res["trade_log"])   # an errored gate fails open (#517)
+
+        def regime(t):
+            if t == pd.Timestamp("2020-08-11"): raise ValueError("stale bar")
+            return True
+        _, res2, _, _, _ = self._run(lambda t: True, regime_fn=regime)
+        assert res2["gate_exception_count"] == 1 and res2["entry_gate_errors"] == 0
+
+    def test_defaults_unchanged(self):
+        data = _business_day_universe()
+        res = rotation.run_rotation(data, lambda d, t, **k: ["A"],
+                                    _base_config(top_n=1, rebalance_schedule="quarter_end", gate_cadence="daily"),
+                                    regime_gate=lambda _d, _t: True)
+        assert not any(k.startswith("entry_gate_") for k in res)            # no entry_gate -> no entry_gate keys
+        # default cadence: a regime-off signal date liquidates and never consults the entry gate (#517 precedence)
+        _, d, calls, _, _ = self._run(lambda t: True, regime_fn=lambda t: t != pd.Timestamp("2020-06-30"), cadence=None)
+        assert calls == [pd.Timestamp("2020-03-31"), pd.Timestamp("2020-09-30")]
+        assert "gate_exception_count" not in d
