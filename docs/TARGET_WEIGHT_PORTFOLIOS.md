@@ -241,7 +241,9 @@ The frozen inputs are licensed and private. Stage them into the git-ignored
 ```sh
 STUDY=<private-strategies checkout>/research/vix_evrp_dual_signal
 
-# 1. Stage the frozen CSV panels as per-symbol parquet (verifies SHA256SUMS first)
+# 1. Stage the frozen CSV panels as per-symbol parquet (verifies SHA256SUMS first).
+#    The indices are written as $VIX.parquet / $VIX3M.parquet, which is where the
+#    parquet reader looks for I:VIX / I:VIX3M (#521).
 python scripts/vix_evrp_stage_frozen_inputs.py --study-dir "$STUDY"
 
 # 2. Engine run through the normal CLI
