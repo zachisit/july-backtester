@@ -396,7 +396,9 @@ class TestReviewFixes:
         B = tl[28]
         expected = 0.0
         for bal in (B, B, 0.0, 0.0):                # balances held over idx 29-32
-            expected += (bal + expected) * g
+            # W4: once the running balance is negative it holds no sweep
+            # shares, so it stops compounding the loss.
+            expected += max(bal + expected, 0.0) * g
         cash32 = tl[32] - trade["Shares"] * closes[32]
         assert cash32 == pytest.approx(expected, rel=1e-9)
         assert cash32 < 0                           # kept, never clamped
@@ -499,3 +501,57 @@ class TestWithEntryGate:
         assert gated["trade_log"] == plain["trade_log"]
         assert gated["cash_interest_total"] == plain["cash_interest_total"]
         pd.testing.assert_series_equal(gated["portfolio_timeline"], plain["portfolio_timeline"])
+
+
+class TestReviewFixesRound2:
+    """Whiz's review at 1581ba5: W4 (a negative cash balance moved with later
+    sweep prices) and W5 (a constant-return cash-only curve gave a huge Sharpe
+    from rounding noise)."""
+
+    def test_w4_negative_balance_does_not_move_with_later_sweep_prices(self, caplog):
+        """The W1 scenario, then the sweep jumps 20% while cash is still
+        negative: the debt stays fixed in dollars."""
+        data = _two_fund_universe()
+        c = np.full(60, 100.0)
+        c[32:] = 99.5
+        c[40:] = 119.4                     # +20% later, while cash is negative
+        sw = _make_df(c)
+        data["SWEEP"] = sw.drop(sw.index[29:32])
+        with caplog.at_level(logging.WARNING, logger="helpers.rotation"):
+            res = rotation.run_rotation(data, _rank_from(data["A"].index[30]),
+                                        _cfg(cash_sweep_symbol="SWEEP", drift_trim_pct=10.0))
+        (trade,) = res["trade_log"]
+        tl = res["portfolio_timeline"].to_numpy()
+        closes = data["A"]["Close"].to_numpy()
+        cash = tl - trade["Shares"] * closes
+        assert cash[32] < 0
+        # Unchanged from day 32 to the end, through the +20% sweep move.
+        np.testing.assert_allclose(cash[32:], cash[32], rtol=0, atol=1e-9)
+        assert res["cash_shortfall_max"] == pytest.approx(-cash[32], rel=1e-12)
+
+    def test_w4_positive_balances_unchanged(self):
+        """Positive balances still earn the full sweep return (no regression)."""
+        data = _two_fund_universe()
+        data["SWEEP"] = _sweep_df()
+        res = rotation.run_rotation(data, self._never, _cfg(cash_sweep_symbol="SWEEP"))
+        s = data["SWEEP"]["Close"].to_numpy()
+        assert res["portfolio_timeline"].iloc[-1] == pytest.approx(C0 * s[-1] / s[0], rel=1e-12)
+
+    @staticmethod
+    def _never(data, rebalance_date, **kw):
+        return {}
+
+    @pytest.mark.parametrize("g", [0.04, 0.05, 0.0525])
+    def test_w5_constant_growth_sweep_sharpe_is_zero(self, g):
+        data = _two_fund_universe()
+        t = np.arange(60, dtype=float)
+        data["SWEEP"] = _make_df(100 * (1 + g) ** (t / 252))
+        res = rotation.run_rotation(data, self._never, _cfg(cash_sweep_symbol="SWEEP"))
+        assert res["sharpe_ratio"] == 0
+
+    def test_w5_varying_sweep_keeps_its_sharpe(self):
+        data = _two_fund_universe()
+        t = np.arange(60, dtype=float)
+        data["SWEEP"] = _make_df(100.0 + 5.0 * np.sin(t / 6.0))
+        res = rotation.run_rotation(data, self._never, _cfg(cash_sweep_symbol="SWEEP"))
+        assert res["sharpe_ratio"] != 0 and abs(res["sharpe_ratio"]) < 1e3

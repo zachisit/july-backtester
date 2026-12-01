@@ -70,6 +70,11 @@ from helpers import instruments as _inst
 
 logger = logging.getLogger(__name__)
 
+#: Per-bar excess-return std below which Sharpe is reported as 0 (review W5).
+#: Float noise on a constant-return curve is ~1e-16; a real daily series, even a
+#: T-bill fund's, is above 1e-7.
+_SHARPE_MIN_STD = 1e-12
+
 
 # ---------------------------------------------------------------------------
 # Config defaults (mirrored in config.py SECTION 30 / config_validator.KNOWN_KEYS)
@@ -492,7 +497,10 @@ def run_rotation(
         over the span's days and applied to the balance actually held on each
         of them (compounding within the span), then credited on that bar. So a
         cash flow inside a gap never earns, or loses, return for days before it
-        happened — and nothing reads a price after the bar it is credited on."""
+        happened — and nothing reads a price after the bar it is credited on.
+        A negative balance (a W1 shortfall) holds no sweep shares, so it earns
+        and loses nothing: the debt is fixed in dollars until a sale repays it,
+        whatever the sweep does later (review W4)."""
         nonlocal sweep_last_close
         c = cash_series[i]
         if np.isnan(c):
@@ -506,7 +514,7 @@ def run_rotation(
         g = (c / sweep_last_close) ** (1.0 / len(balances)) - 1.0
         pending = 0.0
         for b in balances:
-            pending += (b + pending) * g
+            pending += max(b + pending, 0.0) * g
         sweep_gap_balances.clear()
         sweep_last_close = c
         return pending
@@ -966,6 +974,19 @@ def run_rotation(
         # recovery), then restore the no-trade defaults for trade statistics.
         metrics = calculate_advanced_metrics([0.0], timeline.dropna(), duration_list)
         metrics.update({"win_rate": 0, "profit_factor": 0, "avg_trade_duration": 0})
+    # Review W5: a curve whose per-bar returns are constant up to float rounding
+    # (cash-only at a fixed rate, or a sweep that rises at a constant rate) has
+    # an excess-return std of ~1e-16, not 0, so mean/std explodes (a Sharpe of
+    # -4e12 for a 4% sweep against a 5% risk-free rate). Treat a std below
+    # _SHARPE_MIN_STD as zero, as calculate_advanced_metrics does for exactly 0
+    # (helpers/simulations.py is Do Not Touch, so the guard lives here).
+    _rets = timeline.dropna().pct_change().dropna()
+    if len(_rets) > 1:
+        from config import CONFIG as _GCFG   # the same CONFIG the Sharpe above read
+        from helpers.timeframe_utils import get_bars_per_year
+        _rf = (1 + _GCFG.get("risk_free_rate", 0.05)) ** (1 / get_bars_per_year(_GCFG)) - 1
+        if (_rets - _rf).std() < _SHARPE_MIN_STD:
+            metrics["sharpe_ratio"] = 0
     final_pnl_percent = (timeline.dropna().iloc[-1] / initial_capital) - 1
 
     extra = {}
