@@ -584,6 +584,40 @@ class TestReportPyEquityFileEdges:
         assert not M["non_trade_material"]
         assert "no ending balance" in capsys.readouterr().out
 
+    def test_blank_rows_that_cut_off_the_last_exit_fall_back(self, tmp_path, monkeypatch, capsys):
+        # Shardul's #520 re-review: with the last session blanked, the curve
+        # ends before the last exit, and that session's trading was shown as
+        # non-trade change. The curve must not be used for the headline.
+        trades = _trades()
+        curve = _timeline(trades, non_trade_total=50_000.0)
+        last_exit = pd.Timestamp(trades["Ex. date"].max())
+        cut = curve.copy()
+        cut[cut.index >= last_exit] = np.nan
+        M = self._run(tmp_path, monkeypatch, trades, cut, "--equity", str(INIT))
+        assert M["total_profit"] == pytest.approx(trades["Profit"].sum(), abs=1e-6)
+        assert M["non_trade_pnl"] is None
+        out = capsys.readouterr().out
+        assert f"is before the last trade exit ({last_exit.date()})" in out
+
+    def test_blank_rows_after_the_last_exit_keep_the_curve(self, tmp_path, monkeypatch):
+        trades = _trades()
+        curve = _timeline(trades, non_trade_total=50_000.0)
+        last_exit = pd.Timestamp(trades["Ex. date"].max())
+        trimmed = curve.copy()
+        trimmed[trimmed.index > last_exit] = np.nan  # the curve still reaches the last exit
+        M = self._run(tmp_path, monkeypatch, trades, trimmed, "--equity", str(INIT))
+        assert M["total_profit"] == pytest.approx(trimmed.dropna().iloc[-1] - INIT, abs=1e-6)
+        assert M["non_trade_pnl"] is not None
+
+    def test_last_exit_date_reads_both_column_names_and_offsets(self):
+        import report
+        assert report._last_exit_date(None) is None
+        assert report._last_exit_date(pd.DataFrame({"Profit": [1.0]})) is None
+        df = pd.DataFrame({"ExitDate": ["2024-01-15T15:30:00-05:00", "2024-01-12", None]})
+        assert report._last_exit_date(df) == pd.Timestamp("2024-01-15")
+        df = pd.DataFrame({"Ex. date": [pd.Timestamp("2024-03-01"), pd.Timestamp("2023-12-29")]})
+        assert report._last_exit_date(df) == pd.Timestamp("2024-03-01")
+
     def test_load_equity_file_sorts(self, tmp_path):
         import sys
         sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
