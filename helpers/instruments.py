@@ -277,15 +277,35 @@ def resolve_instrument(symbol: str, config: dict) -> Instrument:
                 if asset_class == FUTURE else _equity_instrument(symbol, config))
         fields = {k: v for k, v in override.items()
                   if k in Instrument.__dataclass_fields__ and k not in ("symbol", "asset_class")}
-        return replace(base, asset_class=asset_class, **fields)
+        return _validated(replace(base, asset_class=asset_class, **fields))
 
     if _looks_like_futures_contract(symbol):
-        return _futures_instrument(symbol, config)
+        return _validated(_futures_instrument(symbol, config))
 
     if default_class == FUTURE:
-        return _futures_instrument(symbol, config)
+        return _validated(_futures_instrument(symbol, config))
 
     return _equity_instrument(symbol, config)
+
+
+def _validated(inst: Instrument) -> Instrument:
+    """Reject a point_value that is not a finite, positive number (#525 review).
+
+    point_value scales every entry cost, exit, mark and P&L. A negative value
+    flips the sign of P&L (a winning long reported as a loss) and zero opens a
+    position that costs nothing, so neither can come from a real contract.
+    Equities are built with 1.0 and never reach this check.
+    """
+    pv = inst.point_value
+    try:
+        ok = not isinstance(pv, (bool, str)) and math.isfinite(float(pv)) and float(pv) > 0
+    except (TypeError, ValueError):
+        ok = False
+    if not ok:
+        raise ValueError(
+            f"point_value for {inst.symbol} must be a finite number > 0, got {pv!r} "
+            "(check config['instruments'] overrides / point_values).")
+    return inst
 
 
 # ---------------------------------------------------------------------------
