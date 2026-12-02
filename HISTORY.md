@@ -2,6 +2,18 @@
 
 Dates are GitHub release dates; v1.6.1 and v1.7.0, which have tags but no GitHub release, use their tag dates. A few releases were published a day after tagging.
 
+## [Unreleased]
+
+**Results change.** Re-run affected backtests before comparing with older results.
+
+- **Risk-based sizing no longer puts more than the budget at risk when entries slip** (#550). `fixed_risk` and `risk_pct_capped` size so that a stop-out loses `risk_per_trade` / `risk_pct_per_trade` of equity, but the stop distance they sized against was measured from the raw bar price while the trade filled at the slippage-adjusted price. Every short (futures and equities, both methods) and long `risk_pct_capped` with `percentage`, `atr` or `signal_bar` stops (and, on futures, `points` and `trailing_atr`) therefore risked more than configured: +5% on a 1-tick future, +20% on a 1%-slippage equity short. The distance is now measured from the slipped fill the trade records, on both sides, through the same stop resolver that sets the position's stop. **Stop levels do not move.** Runs with slippage > 0 (the futures default is one tick) using these methods size **smaller**; `fixed_risk` longs and zero-slippage runs are unchanged, except for the `atr` case below.
+  - **Long `risk_pct_capped` with an `atr` stop also changes at zero slippage** under `execution_time="open"`. It sized against the bare ATR multiple, but the level hangs off the signal-bar close, so whenever the next open gapped away from that close the real distance was different: a 2-point gap up put $1,333 at risk against a $1,000 budget (+33%). It now uses the same resolver as `fixed_risk`. Under `execution_time="close"` the signal close is the fill price, so nothing changes there.
+  - **Short `InitialRisk` / `RMultiple`** are on the same fill basis: a short's initial risk is now `stop − fill`, not `stop − raw open`, for every sizing method. Long trades were already on this basis.
+  - **`risk_parity` sizing is unchanged** on both legs, so its long and short legs still match (unifying its distance basis is #381-D). Only its short `InitialRisk` moves, as above.
+  - **The portfolio-heat check** sees the risk the position is sized to: `risk_pct_capped` (both legs) now divides its stop fraction by the fill rather than the raw price (futures shorts and longs already used the fill). `max_portfolio_heat == risk_pct_per_trade` is no longer a systematic zero-trade cliff, but it still leaves no headroom: float rounding decides admission, and the validator still warns.
+  - **Volume market impact is not budgeted.** The size is decided before `volume_impact_coeff` moves the fill, so with impact enabled the realised risk can exceed the budget by the impact amount. This is documented in `config.py`.
+  - Golden master: three scenarios re-blessed after review: `risk_pct_capped_equity_uncapped` (Shares 19.80198 → 19.792084), `equity_short_non_fixed_method` and `futures_short_non_fixed_method` (`InitialRisk` / `RMultiple` only). The other 24 are unchanged.
+
 ## [1.17.0] — 2026-11-30
 
 Full release notes: [v1.17.0](docs/releases/v1.17.0.md). Covers everything merged since [v1.16.0](docs/releases/v1.16.0.md).

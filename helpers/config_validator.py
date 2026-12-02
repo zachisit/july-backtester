@@ -312,17 +312,14 @@ def validate_config(config: dict) -> list[str]:
             warnings.append(msg)
             logger.warning(msg)
 
-    # The max_portfolio_heat == risk_pct_per_trade cliff (#385). The heat gate
-    # is shown notional(SLIPPED entry) x stop_fraction(RAW entry), so it
-    # evaluates (1 + slippage_pct) times the risk actually taken: a position
-    # risking exactly 1.000% of equity presents as 1.0005% and a 1% cap
-    # rejects it. Measured -- `risk_pct_per_trade: 0.02` with
-    # `max_portfolio_heat: 0.02` takes zero trades on both percentage and ATR
-    # stops, with no error. Pre-existing, but newly REACHABLE: gating the
-    # contract cap is what lets an equity position grow enough to reach the
-    # gate, and #385 is also what promoted both keys to documented dials, so
-    # setting them to the same round number is now a supported path into a
-    # silent zero-trade run. The drift itself is #381-D's.
+    # The max_portfolio_heat == risk_pct_per_trade knife-edge (#385, #550).
+    # Until #550 this was a systematic cliff: the heat gate was shown
+    # notional(SLIPPED entry) x stop_fraction(RAW entry), so a position risking
+    # exactly 1.000% presented as 1.0005% and a 1% cap rejected every one.
+    # #550 measures sizing and heat from the same slipped fill, so the
+    # presented risk now equals the sized risk -- which is exactly the cap, so
+    # admission is decided by float rounding. Still no headroom, still worth a
+    # warning; the `(1 + slippage_pct)` margin is kept as a conservative band.
     _rp = config.get("risk_pct_per_trade")
     _heat = config.get("max_portfolio_heat")
     _slip = config.get("slippage_pct", 0.0)
@@ -333,8 +330,9 @@ def validate_config(config: dict) -> list[str]:
             and _heat <= _rp * (1.0 + _slip)):
         msg = ("WARNING: max_portfolio_heat "
                f"({_heat}) <= risk_pct_per_trade ({_rp}) x (1 + slippage_pct) "
-               f"-- risk_pct_capped will size every equity position to just "
-               f"over the heat cap and take ZERO trades, silently")
+               f"-- no headroom: risk_pct_capped sizes each equity position to "
+               f"the heat cap itself, so float rounding decides whether it is "
+               f"admitted and entries can be rejected silently")
         warnings.append(msg)
         logger.warning(msg)
 

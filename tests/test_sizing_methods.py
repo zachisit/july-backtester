@@ -84,8 +84,10 @@ def _run(portfolio_data, signals, stop_config, cfg_over,
 class TestRiskPctCapped:
     """position_sizing_method == "risk_pct_capped": contracts = floor(
     (equity * risk_pct_per_trade) / (stop_dist_pts * point_value)), capped at
-    max_contracts_cap. Verified here against the "percentage" stop type, where
-    stop_dist_pts = stop value fraction * raw (pre-slippage) entry price."""
+    max_contracts_cap. Verified here against the "percentage" stop type. The
+    futures stop LEVEL anchors to the raw (pre-slippage) price; the distance is
+    measured from the slipped fill the trade records (#550), so one tick of
+    entry slippage is part of the risk."""
 
     def test_contracts_match_risk_budget_formula(self):
         df = _df([5000, 5000, 5010, 5020, 5030])
@@ -101,9 +103,14 @@ class TestRiskPctCapped:
         t = res["trade_log"][0]
 
         raw_entry = df["Close"].iloc[1]  # signal bar's raw (pre-slippage) Close
+        fill = raw_entry + 0.25            # one MES tick of entry slippage
+        assert t["EntryPrice"] == pytest.approx(fill)
         risk_budget = 100_000.0 * 0.01
-        stop_dist_pts = 0.02 * raw_entry
+        stop_dist_pts = fill - raw_entry * (1 - 0.02)   # 100.25, not 100.00
+        # 1000 / (100.25 * 5) = 1.995 -> 1. Sized from the raw distance this was
+        # 2 contracts, $1,002.50 at risk against the $1,000 budget (#550).
         expected_contracts = float(math.floor(risk_budget / (stop_dist_pts * _PV)))
+        assert t["Shares"] * stop_dist_pts * _PV <= risk_budget
 
         assert expected_contracts > 0, "test fixture must produce a non-trivial contract count"
         assert t["Shares"] == expected_contracts
