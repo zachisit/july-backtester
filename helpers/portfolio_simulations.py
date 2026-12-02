@@ -1834,9 +1834,14 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                 # #550: risk is measured from the fill the short records, not the
                 # raw `ep`. The stop LEVEL stays anchored where it was set above;
                 # only the sizing/InitialRisk distance moves to the slipped fill.
+                # The guard stays on the RAW `ep`, so which entries are taken is
+                # unchanged: a stop at or below `ep` (gapped through, under
+                # "ignore"/"exit_at_open") still yields no distance, even when
+                # the lower slipped fill sits under it. `_s_stop > ep` implies
+                # `_s_stop > _s_entry_fill`, so the distance is always positive.
                 _s_entry_fill = _inst.apply_slippage(inst_se, ep, "sell")
                 _s_ir = (float(_s_stop - _s_entry_fill)
-                         if (pd.notna(_s_stop) and _s_stop > _s_entry_fill) else None)
+                         if (pd.notna(_s_stop) and _s_stop > ep) else None)
 
                 # --- CAPTURE FEATURES AT ENTRY (mirror of the long entry block) ---
                 # Read from the SIGNAL bar (sig_date), not the fill bar (issue

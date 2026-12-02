@@ -251,3 +251,32 @@ def test_budget_is_pre_impact(side, method):
     t1 = _run(stop, side, method, {**base, "volume_impact_coeff": 0.1})
     assert t1["Shares"] == t0["Shares"]           # size is decided before impact
     assert t1["EntryPrice"] != t0["EntryPrice"]    # ...which then moves the fill
+
+
+# ---------------------------------------------------------------------------
+# Entry admission under the non-default entry-gap modes (#499)
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("mode", ["ignore", "exit_at_open"])
+@pytest.mark.parametrize("method", ["fixed_risk", "risk_pct_capped"])
+def test_short_gapped_through_stop_is_still_not_sized(mode, method):
+    """#550 changes the SIZE, not which entries are taken. The raw open (105.05)
+    is already through the 105 ATR stop; 1% slippage puts the fill (104.0)
+    back under it. Measured from that fill the distance looks like 1.0, which
+    would size ~961 shares and stop them out on the entry bar. As on main, a
+    stop at or below the raw open gives no distance, so no trade."""
+    t = _run({"type": "atr", "multiplier": 2.5}, "short", method,
+             {"gap_below_stop_on_entry": mode, "slippage_pct": 0.01},
+             df=_frame(gap_open=105.05))
+    assert t is None
+
+
+@pytest.mark.parametrize("mode", ["ignore", "exit_at_open"])
+@pytest.mark.parametrize("method", ["fixed_risk", "risk_pct_capped"])
+def test_long_fill_through_atr_stop_takes_no_risk_sized_trade(mode, method):
+    """The long fill (94.9) is already below its 95 ATR stop. There is no
+    protective distance, so neither risk method sizes a position. Before #550
+    risk_pct_capped sized 200 shares off the bare ATR multiple (5.0) and took
+    it; fixed_risk already declined. Both now read the same resolver."""
+    t = _run({"type": "atr", "multiplier": 2.5}, "long", method,
+             {"gap_below_stop_on_entry": mode}, df=_frame(gap_open=94.9))
+    assert t is None
