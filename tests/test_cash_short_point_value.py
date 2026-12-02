@@ -13,6 +13,8 @@ commission. A multiplier is a unit of measure, so collateral, clamps, borrow,
 per-bar risk and P&L must match that twin exactly.
 """
 
+import math
+
 import pandas as pd
 import pytest
 
@@ -216,3 +218,50 @@ class TestRoundTrip:
         assert mid == pytest.approx(CASH - self.SHARES * CV + 4.0 * self.SHARES * PV, rel=RTOL)
         assert result["portfolio_timeline"].iloc[-1] == pytest.approx(
             CASH + trade["Profit"], rel=RTOL)
+
+
+# --------------------------------------------------------------------------
+class TestWholeUnitsStayWhole:
+    """QA on #530: an integer_units cash_full instrument (a multiplier funded
+    in cash) is floored to whole units on the long clamp (#525), but the short
+    clamp left it fractional: 385.65 units at pv 2.5 and $103.70. Now that
+    pv != 1 shorts run, the short count is whole and still fits buying power,
+    on both the cash clamp and the ADV cap."""
+
+    PRICE = 103.7
+
+    def _whole(self, monkeypatch, pv):
+        monkeypatch.setitem(CONFIG, "instruments", {
+            "default_asset_class": "equity",
+            "overrides": {"T": {"point_value": pv, "commission_value": CV,
+                                "integer_units": True}}})
+
+    @pytest.mark.parametrize("pv", [1.0, PV])
+    @pytest.mark.parametrize("req", [1.0, 0.5])
+    def test_cash_clamp_count_is_whole_and_fits(self, frictionless, monkeypatch, pv, req):
+        monkeypatch.setitem(CONFIG, "short_margin_requirement", req)
+        self._whole(monkeypatch, pv)
+        result, _ = _run({"T": ([P] * 6, [0, -2, 0, 0, -1, 0], self.PRICE / P)})
+        trade, = result["trade_log"]
+        units = trade["Shares"]
+        # Fixed sizing wants CASH / (price * pv) units; the cash clamp caps it
+        # at CASH / (price * pv * req + commission). Both floor to whole units.
+        want = min(CASH / (self.PRICE * pv), CASH / (self.PRICE * pv * req + CV))
+        assert units == math.floor(want)
+        assert units * self.PRICE * pv * req + units * CV <= CASH
+
+    def test_adv_cap_count_is_whole(self, frictionless, monkeypatch):
+        # Volume 1e9 and max_pct_adv 1.005e-7 cap the order at 100.5 units.
+        monkeypatch.setitem(CONFIG, "short_margin_requirement", 0.5)
+        monkeypatch.setitem(CONFIG, "max_pct_adv", 1.005e-7)
+        self._whole(monkeypatch, PV)
+        result, _ = _run({"T": ([P] * 6, [0, -2, 0, 0, -1, 0], 1.0)})
+        trade, = result["trade_log"]
+        assert trade["Shares"] == 100.0
+
+    def test_fractional_units_unchanged(self, frictionless):
+        # Without integer_units the clamp keeps its fractional size.
+        result, _ = _run({"T": ([P] * 6, [0, -2, 0, 0, -1, 0], self.PRICE / P)})
+        trade, = result["trade_log"]
+        assert trade["Shares"] == pytest.approx(CASH / (self.PRICE * PV + CV), rel=RTOL)
+        assert trade["Shares"] != int(trade["Shares"])

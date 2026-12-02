@@ -2275,6 +2275,11 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                             _s_entry_fill = _s_entry_fill * (1 - _s_impact_add)
                             _s_entry_impact_bps = round(_s_impact_add * 10000, 1)
 
+                    # Whole-unit instruments are floored here, after the cash
+                    # clamp and ADV cap, as the long path rounds after its cap
+                    # (#525). Flooring only shrinks the size, so it still fits;
+                    # identity for fractional units (QA on #530).
+                    shares = _inst.round_units(inst_se, shares)
                     # Match the cash-long minimum meaningful equity size.
                     if shares <= 0.001:
                         _cand(symbol, "short", sig_date, False,
