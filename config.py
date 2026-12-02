@@ -118,6 +118,14 @@ CONFIG = {
     #     "bars_back" (default 0) walks the anchor further back: 1 = the bar
     #     BEFORE the trigger, for setups that defend the level preceding the
     #     reversal bar rather than the reversal bar itself.
+    # | {"type": "signal_column", "column": "StopPrice"}
+    #     Strategy-supplied stop (issue #548): the strategy returns the level in
+    #     the named column next to Signal, set on the ENTRY SIGNAL bar (NaN
+    #     elsewhere; later values are ignored). Long: below that bar's Close;
+    #     short: above it. Missing / NaN / wrong-side -> no trade, counted as
+    #     no_signal_column_stop with a WARNING. Same price scale as the frame
+    #     the strategy received (no adjustment applied). "column" is required.
+    #     fixed_risk / risk_pct_capped size from it (SECTION 25).
     # Also: {"type": "signal_bar_low", ...} (raw-low structural stop with an
     #     optional ATR trail, issue #501; see the "fixed_risk" block in SECTION 25
     #     and docs/README_full.md), "points" and "trailing_atr". The session-count
@@ -379,7 +387,8 @@ CONFIG = {
     #                    max_position_pct * equity / entry))
     # The stop is the one the position actually gets (same resolver), so this
     # needs a stop type that yields a level: percentage, points, atr, signal_bar,
-    # signal_bar_low, trailing_atr. No stop / stop at or above entry -> no trade.
+    # signal_bar_low, signal_column (#548: the strategy's own StopPrice column),
+    # trailing_atr. No stop / stop at or above entry -> no trade.
     # max_position_pct (SECTION 30) is shared with rotation: a per-position
     # notional cap as a fraction of equity. Default 1.0 = no cap beyond cash.
     "risk_per_trade": 0.005,
@@ -388,6 +397,8 @@ CONFIG = {
     # These three existed only in config_validator.KNOWN_KEYS, so the
     # CONFIG.get(..., default) in helpers/position_sizing.py always applied
     # and a user had no documented dial. Listed here with their real defaults.
+    # With a signal_bar_low or signal_column stop (#548) the distance comes from
+    # the same resolver that sets the position's stop, as for fixed_risk.
 
     # Fraction of CURRENT equity to risk per trade, measured through the
     # actual stop distance. Unlike target_risk_per_trade (used by vol_parity /
@@ -520,7 +531,7 @@ CONFIG = {
     # (gap or not). Set "open" to apply stop_gap_fill to armed trails too.
     "stop_gap_fill_armed_trail": "level",
     # Entry-day gap through the initial stop (issue #499). A structural stop
-    # (atr / signal_bar / signal_bar_low) is fixed before the fill; when the fill (the open under
+    # (atr / signal_bar / signal_bar_low / signal_column) is fixed before the fill; when the fill (the open under
     # execution_time="open") is already AT OR BEYOND it, the stop was gapped
     # through before it could rest. "skip" (default) = no trade, counted in
     # sizing_diagnostics as skipped_gap_below_stop. "exit_at_open" = take the

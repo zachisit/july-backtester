@@ -252,6 +252,8 @@ def _stop_label(stop_config):
     if stop_type == 'signal_bar':
         return (f"w/ SigBar(b{stop_config.get('bars_back', 0)},"
                 f"buf{stop_config.get('buffer', 0.0)}) SL")
+    if stop_type == 'signal_column':
+        return f"w/ SigCol({stop_config.get('column')}) SL"
     if stop_type == 'trailing_atr':
         extra = "".join(f" {key}={stop_config[key]}" for key in ('point_cap', 'floor')
                         if stop_config.get(key) is not None)
@@ -422,10 +424,16 @@ def run_single_simulation(args):
         final_signals = {symbol: df['Signal'] for symbol, df in base_signals_with_dfs.items()}
         # Optional per-bar columns a strategy may return next to Signal: the raw
         # (unadjusted) signal-bar low for the signal_bar_low stop (#501) and an
-        # entry score for entry_priority="score" (#500). Read at the signal bar.
+        # entry score for entry_priority="score" (#500), plus the column a
+        # signal_column stop names (#548). Read at the signal bar.
+        _aux_names = list(_SIGNAL_AUX_COLUMNS)
+        if (stop_config.get("type") == "signal_column"
+                and isinstance(stop_config.get("column"), str)
+                and stop_config["column"] not in _aux_names):
+            _aux_names.append(stop_config["column"])
         signal_aux = {}
         for symbol, df in base_signals_with_dfs.items():
-            _aux_cols = [c for c in _SIGNAL_AUX_COLUMNS if c in df.columns]
+            _aux_cols = [c for c in _aux_names if c in df.columns]
             if _aux_cols:
                 signal_aux[symbol] = df[_aux_cols]
 
@@ -772,9 +780,12 @@ def main():
     # PR #187 Fix 6 — validator consolidation (review item: duplicate module)
     # validate_config lives in the single canonical helpers/config_validator.py;
     # the duplicate config_validators.py (plural) was removed entirely.
-    from helpers.config_validator import validate_config
+    from helpers.config_validator import validate_config, validate_stop_loss_configs
     for _warn in validate_config(CONFIG):  # warns on typo'd / unknown config keys
         logger.warning(_warn)
+    # Stop configs the engine cannot run (e.g. signal_column without its
+    # "column", #548) are errors, not warnings: fail before any data is fetched.
+    errors.extend(f"  - {e}" for e in validate_stop_loss_configs(CONFIG))
 
 
     if errors:

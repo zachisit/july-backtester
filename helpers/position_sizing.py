@@ -258,7 +258,8 @@ def _record_sizing_diagnostic(kwargs, reason, detail=None):
 
 
 def _record_missing_stop(kwargs):
-    known_types = {"none", "percentage", "points", "atr", "trailing_atr", "signal_bar", "signal_bar_low"}
+    known_types = {"none", "percentage", "points", "atr", "trailing_atr", "signal_bar",
+                   "signal_bar_low", "signal_column"}
     reason = ("no_stop_distance" if kwargs.get("stop_type", "none") in known_types
               else "unsupported_stop_type")
     detail = (f"stop type {kwargs.get('stop_type')!r}"

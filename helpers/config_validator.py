@@ -10,6 +10,9 @@ validate_config(config: dict) -> list[str]
 
     Empty list means valid.
 
+validate_stop_loss_configs(config: dict) -> list[str]
+    Errors (not warnings) for stop_loss_configs the engine cannot run.
+
 validate_intraday_config(config: dict) -> list[str]
 validate_comparison_tickers(config: dict) -> list[str]
     Additional structural validators.
@@ -360,6 +363,19 @@ def validate_config(config: dict) -> list[str]:
         warnings.append(msg)
         logger.warning(msg)
 
+    # Unknown stop types (#548 added signal_column to the known set). The
+    # engine runs an unknown type as no stop, so a typo silently drops it.
+    _stops = config.get("stop_loss_configs")
+    for _i, _sc in enumerate([_stops] if isinstance(_stops, dict) else (_stops or [])):
+        if isinstance(_sc, dict) and _sc.get("type", "none") not in KNOWN_STOP_TYPES:
+            _st = _sc.get("type")
+            _close = difflib.get_close_matches(str(_st), KNOWN_STOP_TYPES, n=1, cutoff=0.6)
+            _hint = f" -- did you mean '{_close[0]}'?" if _close else ""
+            msg = (f"WARNING: stop_loss_configs[{_i}] has unknown stop type {_st!r}{_hint} "
+                   f"-- the engine will run it as no stop")
+            warnings.append(msg)
+            logger.warning(msg)
+
     # gap_below_stop_on_entry (#499): only "exit_at_open" opts out of the
     # default; anything else runs as "skip", so say so instead of guessing.
     gm = config.get("gap_below_stop_on_entry")
@@ -370,6 +386,47 @@ def validate_config(config: dict) -> list[str]:
         logger.warning(msg)
 
     return warnings
+
+
+# Stop types the engines implement ({"type": ...} in stop_loss_configs).
+KNOWN_STOP_TYPES = frozenset({
+    "none", "percentage", "points", "atr", "trailing_atr", "signal_bar",
+    "signal_bar_low", "signal_column",
+})
+
+
+def validate_stop_loss_configs(config: dict) -> list[str]:
+    """Errors for ``stop_loss_configs`` entries the engine cannot run.
+
+    - ``{"type": "signal_column"}`` (#548) must carry a non-empty string
+      ``"column"`` naming the strategy column that holds the stop level;
+      without it the engine has nothing to read and would take no trades.
+    An unknown ``type`` is NOT an error here (the engine runs it as no stop
+    and counts ``unsupported_stop_type``); ``validate_config`` warns about it.
+
+    Returns a list of messages; empty means every entry is runnable.
+    """
+    errors = []
+    stops = config.get("stop_loss_configs")
+    if stops is None:
+        return errors
+    if isinstance(stops, dict):
+        stops = [stops]
+    for i, sc in enumerate(stops):
+        if not isinstance(sc, dict):
+            errors.append(f"stop_loss_configs[{i}] must be a dict like "
+                          f'{{"type": "none"}}, got {sc!r}')
+            continue
+        if sc.get("type", "none") == "signal_column":
+            col = sc.get("column")
+            if not isinstance(col, str) or not col.strip():
+                errors.append(
+                    f"stop_loss_configs[{i}] is a signal_column stop without a "
+                    f"'column' key naming the strategy's stop-level column, e.g. "
+                    f'{{"type": "signal_column", "column": "StopPrice"}} (#548)')
+    for msg in errors:
+        logger.error(msg)
+    return errors
 
 
 def validate_intraday_config(config: dict) -> list[str]:

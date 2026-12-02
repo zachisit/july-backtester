@@ -332,7 +332,7 @@ A stop is a resting order, so the engine fills it the way a broker would:
 - `stop_gap_fill: "level"` restores the legacy always-at-the-stop fill (optimistic; for A/B comparisons only). An armed `trailing_atr` trail keeps its exact-level fill unless `stop_gap_fill_armed_trail: "open"`.
 - With `intrabar_resolution` on and finer bars supplied, the sub-bar fill wins; a fill worse than the stop is still labelled `Stop Loss (gap, <type>)`.
 - **Entry bar.** Under `execution_time: "open"` the fill bar's own Low (High for shorts) is checked against the initial stop (`entry_bar_stop_check`, default on). A bar that opens above the stop and trades through it stops out at the stop.
-- **Entry day gap below the stop.** A structural stop (`atr`, `signal_bar`, `signal_bar_low`) is fixed before the fill. If the fill price (the open) is already at or below it, the stop was gapped through before it could rest. `gap_below_stop_on_entry` decides what happens:
+- **Entry day gap below the stop.** A structural stop (`atr`, `signal_bar`, `signal_bar_low`, `signal_column`) is fixed before the fill. If the fill price (the open) is already at or below it, the stop was gapped through before it could rest. `gap_below_stop_on_entry` decides what happens:
   - `"skip"` (default): no trade. Counted in `sizing_diagnostics` as `skipped_gap_below_stop`.
   - `"exit_at_open"`: take the entry and stop out at the same open (`Stop Loss (gap, <type>)`), paying slippage and commission both ways.
   - `"ignore"`: legacy (pre-#499). Enter anyway; a `signal_bar` level above the fill is not armed (the trade has no stop), an `atr` level above it fires on the fill bar.
@@ -373,6 +373,29 @@ The common swing-book rule: risk X% of equity to the stop, capped at Y% of equit
 
   A stop hit on an earlier bar wins. Sessions are the symbol's own trading bars, not calendar days. The exit reason is `Time Stop`.
 
+#### Strategy-supplied stop: `signal_column` (#548)
+
+A strategy can hand the engine its own stop level (a pattern's last close under the line, a box low, a swing low N weeks back) by returning it in a column next to `Signal`, and naming that column in the stop config:
+
+```python
+# in the strategy
+df["StopPrice"] = np.nan
+df.loc[entry_bars, "StopPrice"] = structural_level[entry_bars]   # set on the entry signal bar
+
+# in config.py
+"position_sizing_method": "fixed_risk",        # or "risk_pct_capped"
+"risk_per_trade": 0.01,
+"stop_loss_configs": [{"type": "signal_column", "column": "StopPrice"}],
+```
+
+- **Read at the signal bar only.** The value on the bar that produced the entry signal is that position's initial stop (long: below the entry, short: above it). Values on other bars are ignored; the stop does not move after entry.
+- **Same resolver as the stop.** `fixed_risk` and `risk_pct_capped` size from the level the position actually gets, exactly as for `signal_bar_low`, so sizing and the stop cannot drift apart: `fixed_risk` risks `risk_per_trade` of sizing equity on every trade (to the whole share, ± slippage). Other sizing methods (`fixed`, `vol_parity`, ...) still use the level as the stop.
+- **No usable level, no trade.** A missing column, a NaN / non-finite / non-positive value, or a value on the wrong side of the signal bar's `Close` (at or above it for a long, at or below for a short) on an entry bar takes no trade, under every sizing method. Each skip is counted in `sizing_diagnostics` as `no_signal_column_stop` (listed in the run's "Position sizing" report with the first few `symbol side date value` examples), with a one-time WARNING per symbol, and logged in the candidate log as `no_stop`.
+- **Entry-day gap.** A level that was valid at the signal bar but that the fill (the next open under `execution_time: "open"`) has already gapped through is the #499 case above: `gap_below_stop_on_entry` decides (`skip` by default). Under `"ignore"` the level is not protective, so there is no stop and no trade.
+- **Exits.** Checked like the other structural stops: a bar that trades through the level exits at the level, one that opens beyond it exits at the open (`stop_gap_fill: "open"`). The exit reason is `Stop Loss (signal_column)` / `Stop Loss (gap, signal_column)`. If the strategy also exits on `-1`, whichever comes first wins.
+- **Price scale.** The engine does not adjust the value. The strategy receives the same price frame the engine fills on (split/dividend-adjusted if the provider adjusts), so a level computed from that frame's `Open/High/Low/Close` is already on the right scale. A level computed from raw prices (e.g. a `Low_raw` column) must be converted to the frame's scale by the strategy first. `signal_bar_low` is the stop type that does that mapping for you.
+- **Column name.** `"column"` is required. `main.py` rejects a `signal_column` stop without it at startup (`helpers.config_validator.validate_stop_loss_configs`), and the engine raises if called without one. `main.py` forwards the named column to the engine in `signal_aux`; a column of that name on the price frame is read as a fallback. The strategy name gets the suffix `w/ SigCol(<column>) SL`.
+
 #### Which signals get taken on a busy bar (#500)
 
 When more signals fire than cash, heat or the per-bar caps allow, `entry_priority` decides the order they are tried in. `"alphabetical"` is a hidden selection rule: it favours A-names. `"score"` orders by a column the strategy returns next to `Signal`:
@@ -394,7 +417,7 @@ df["entry_score"] = df["RSI_14"]   # any column computed only from data known at
 - **Once cash or the per-bar caps bind, the score is a selection rule, not just an ordering.** It decides which trades exist at all, so read the results as conditional on it. While #507 is open, a cash-clamped entry can spend cash to exactly zero, so every lower-scored candidate on that bar is refused for `cash`.
 - `"score"` with no `entry_score` column fails the run. It does not fall back to alphabetical.
 - The per-bar caps apply after cash, ADV and heat, in priority order. A candidate that fails a cap is skipped and the next one is tried. The caps are shared by both legs, and shorts are processed before longs on a bar, so in a long/short book shorts use the caps first. Score order holds within each leg; the run warns once if a long is refused by a cap that shorts had already used.
-- The candidate log has one row per signalled entry: score, `Taken`, and `skipped_reason`, which is one of `cash`, `heat`, `bar_risk`, `bar_count`, `adv`, `zero_size` (the sizing method returned nothing, e.g. no stop distance), `duplicate_symbol`, `same_bar_reentry`, `pit` or `gap_below_stop`. Taken trades also carry `EntryScore` in the trade log.
+- The candidate log has one row per signalled entry: score, `Taken`, and `skipped_reason`, which is one of `cash`, `heat`, `bar_risk`, `bar_count`, `adv`, `zero_size` (the sizing method returned nothing, e.g. no stop distance), `no_stop` (a `signal_column` entry with no usable level, #548), `duplicate_symbol`, `same_bar_reentry`, `pit` or `gap_below_stop`. Taken trades also carry `EntryScore` in the trade log.
 - **Shadow returns** re-run each budget-skipped candidate through the same engine, as the only position in a one-symbol book. The result is in `ShadowReturnPct`, `ShadowExitDate` and `ShadowExitReason`.
   - The trade is cut `shadow_horizon_bars` (260) after the fill.
   - It costs one extra simulation per skipped candidate, so leave it off for busy universes unless you need the audit.
