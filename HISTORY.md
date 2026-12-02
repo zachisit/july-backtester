@@ -12,7 +12,7 @@ Dates are GitHub release dates; v1.6.1 and v1.7.0, which have tags but no GitHub
   - **`risk_parity` sizing is unchanged** on both legs, so its long and short legs still match (unifying its distance basis is #381-D). Only its short `InitialRisk` moves, as above.
   - **The portfolio-heat check** sees the risk the position is sized to: `risk_pct_capped` (both legs) now divides its stop fraction by the fill rather than the raw price (futures shorts and longs already used the fill). `max_portfolio_heat == risk_pct_per_trade` is no longer a systematic zero-trade cliff, but it still leaves no headroom: float rounding decides admission, and the validator still warns.
   - **Volume market impact is not budgeted.** The size is decided before `volume_impact_coeff` moves the fill, so with impact enabled the realised risk can exceed the budget by the impact amount. This is documented in `config.py`.
-  - Golden master: three scenarios re-blessed after review: `risk_pct_capped_equity_uncapped` (Shares 19.80198 → 19.792084), `equity_short_non_fixed_method` and `futures_short_non_fixed_method` (`InitialRisk` / `RMultiple` only). The other 24 are unchanged.
+  - Golden master: three scenarios re-blessed after review: `risk_pct_capped_equity_uncapped` (Shares 19.80198 → 19.792084), `equity_short_non_fixed_method` and `futures_short_non_fixed_method` (`InitialRisk` / `RMultiple` only). The other 23 of the 26 scenarios are unchanged.
 
 ## [1.17.0] — 2026-11-30
 
