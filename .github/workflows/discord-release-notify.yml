@@ -47,9 +47,11 @@ jobs:
           if [ -n "$INPUT_TAG" ]; then
             rel=$(gh release view "$INPUT_TAG" --repo "$REPO_NAME" \
                     --json name,tagName,body,url,author,isPrerelease)
-            RELEASE_NAME=$(jq -r '.name // .tagName' <<<"$rel")
+            # `//` only falls back on null/false, and gh returns "" for an unset
+            # name or body, so treat empty strings as missing too.
+            RELEASE_NAME=$(jq -r '(.name | select(. != "")) // .tagName' <<<"$rel")
             TAG_NAME=$(jq -r '.tagName' <<<"$rel")
-            RELEASE_BODY=$(jq -r '.body // "No release notes provided."' <<<"$rel")
+            RELEASE_BODY=$(jq -r '(.body | select(. != "")) // "No release notes provided."' <<<"$rel")
             RELEASE_URL=$(jq -r '.url' <<<"$rel")
             RELEASE_AUTHOR=$(jq -r '.author.login' <<<"$rel")
             IS_PRERELEASE=$(jq -r '.isPrerelease' <<<"$rel")

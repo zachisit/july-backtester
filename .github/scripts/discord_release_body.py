@@ -12,7 +12,8 @@ becomes
     • **`a`**: does X
       ↳ *Compatibility:* set `b`
 
-Everything outside tables passes through unchanged. The result is truncated
+Everything outside tables passes through unchanged, including table-like lines
+inside fenced code blocks. The result is truncated
 (codepoint-safe; Python slices by codepoint) to ``limit`` characters with a
 pointer to the full notes, matching the workflow's previous behaviour.
 
@@ -29,21 +30,23 @@ import sys
 TRUNCATE_AT = 3500
 TRUNCATED_NOTE = "\n\n_(truncated — see full notes on GitHub)_"
 
-_SEPARATOR_CELL = re.compile(r"^:?-{3,}:?$")
+# GFM needs only one dash per separator cell (`|-|:-:|`), not three.
+_SEPARATOR_CELL = re.compile(r"^:?-+:?$")
+_FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
 
 
 def split_row(line: str) -> list[str]:
     """Split a Markdown table row into stripped cells.
 
-    A ``|`` inside an inline code span or escaped as ``\\|`` is part of the
-    cell, not a column boundary.
+    A ``|`` inside an inline code span (including double-backtick spans) or escaped as ``\\|`` is part of the cell, not a
+    column boundary.
     """
     text = line.strip()
     if text.startswith("|"):
         text = text[1:]
     if text.endswith("|") and not text.endswith("\\|"):
         text = text[:-1]
-    cells, current, in_code, i = [], [], False, 0
+    cells, current, code_run, i = [], [], 0, 0
     while i < len(text):
         ch = text[i]
         if ch == "\\" and i + 1 < len(text) and text[i + 1] == "|":
@@ -51,8 +54,20 @@ def split_row(line: str) -> list[str]:
             i += 2
             continue
         if ch == "`":
-            in_code = not in_code
-        if ch == "|" and not in_code:
+            # A code span opens with a run of N backticks and closes only at a
+            # run of exactly N, so measure the whole run.
+            j = i
+            while j < len(text) and text[j] == "`":
+                j += 1
+            run = j - i
+            if code_run == 0:
+                code_run = run
+            elif run == code_run:
+                code_run = 0
+            current.append(text[i:j])
+            i = j
+            continue
+        if ch == "|" and not code_run:
             cells.append("".join(current).strip())
             current = []
         else:
@@ -95,7 +110,22 @@ def convert_tables(body: str) -> str:
     """Rewrite every Markdown table in ``body`` as bullet lines."""
     lines = body.splitlines()
     out, block = [], []
+    fence = ""  # the opening fence marker while inside a fenced code block
     for line in lines:
+        m = _FENCE.match(line)
+        if fence:
+            out.append(line)
+            # Closes on the same character, at least as long as the opener.
+            if m and m.group(1)[0] == fence[0] and len(m.group(1)) >= len(fence):
+                fence = ""
+            continue
+        if m:
+            if block:
+                out.extend(_table_to_bullets(block))
+                block = []
+            fence = m.group(1)
+            out.append(line)
+            continue
         if _is_table_line(line):
             block.append(line)
             continue

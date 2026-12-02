@@ -72,9 +72,30 @@ def test_short_body_not_truncated_and_empty_body_safe():
 
 def test_v1170_release_notes_have_no_table_rows_left():
     path = os.path.join(_ROOT, "docs", "releases", "v1.17.0.md")
-    if not os.path.exists(path):
-        return
+    # A tracked fixture: a missing file must fail, not pass vacuously.
+    assert os.path.exists(path), path
     with open(path, encoding="utf-8") as fh:
         out = drb.convert_tables(fh.read())
     assert not any(line.lstrip().startswith("|") for line in out.splitlines())
     assert "  ↳ *Compatibility option:* Set `gap_below_stop_on_entry: \"ignore\"`." in out
+
+
+def test_short_gfm_separators_are_recognised():
+    # GFM needs only one dash per separator cell; the separator must not be
+    # emitted as a data row.
+    for sep in ("|-|-|", "|--|:-:|", "| :- | -: |"):
+        assert drb.convert_tables("| A | B |\n" + sep + "\n| x | y |") == "• **x**: y"
+
+
+def test_tables_inside_fenced_code_blocks_are_left_alone():
+    body = ("```text\n| a | b |\n|---|---|\n```\n"
+            "~~~~\n| c | d |\n~~~\nstill code | e |\n~~~~\n"
+            "| H | I |\n|---|---|\n| x | y |")
+    out = drb.convert_tables(body)
+    assert out == ("```text\n| a | b |\n|---|---|\n```\n"
+                   "~~~~\n| c | d |\n~~~\nstill code | e |\n~~~~\n"
+                   "• **x**: y")
+
+
+def test_multi_backtick_code_span_keeps_its_pipe():
+    assert drb.split_row("| ``a|b`` | `c` | ``d`e|f`` |") == ["``a|b``", "`c`", "``d`e|f``"]
