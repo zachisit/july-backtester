@@ -202,4 +202,8 @@ def prepare(body: str, limit: int = TRUNCATE_AT) -> str:
 
 
 if __name__ == "__main__":
+    # Release notes are UTF-8 and the bullets add `•`/`↳`: don't depend on the
+    # runner's locale for either direction.
+    sys.stdin.reconfigure(encoding="utf-8")
+    sys.stdout.reconfigure(encoding="utf-8")
     sys.stdout.write(prepare(sys.stdin.read()))

@@ -115,9 +115,9 @@ def test_cli_reads_stdin_and_writes_converted_utf8_stdout():
     # path (stdin -> stdout, non-ASCII output) rather than only the functions.
     script = os.path.join(_ROOT, ".github", "scripts", "discord_release_body.py")
     proc = subprocess.run(
-        [sys.executable, script], input="é\n| A | B | C |\n|---|---|---|\n| x | y | z |\n".encode(),
-        capture_output=True, timeout=30, check=True)
-    assert proc.stdout.decode("utf-8") == "é\n• **x**: y\n  ↳ *C:* z"
+        [sys.executable, script], input="é\n| A | B | C |\n|---|---|---|\n| x | y | z |\n",
+        capture_output=True, encoding="utf-8", errors="strict", timeout=30, check=True)
+    assert proc.stdout == "é\n• **x**: y\n  ↳ *C:* z"
 
 
 def test_pipeless_gfm_table_is_converted():
