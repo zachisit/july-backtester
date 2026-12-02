@@ -10,6 +10,7 @@ Python backtesting engine for US equities. Tests 20+ technical strategies across
 ## Entry Points
 - `main.py` — runs all entries in `portfolios`; a single-ticker basket like `"My Symbols": ["AAPL"]` replaces the old single-asset mode
 - `main.py --name "run-name"` — optional prefix for report folder and S3 path
+- `main.py --portfolio-strategy "<name>"` — run a fully funded **target-weight** basket (`@register_target_weight`, e.g. `"VIX eVRP Dual (SGOV funded)"`) instead of `portfolios` × `strategies`; see "Target-Weight Portfolio Strategies" below
 - `main.py --verbose` — print two additional tables beneath the default Core Performance table: Extended Metrics (RS(avg/min/last), MaxRcvry, AvgRcvry, Calmar, PF, WinRate, Trades, Expct(R), SQN) and Robustness (OOS P&L, WFA Verdict, RollWFA, Corr, MC, MC Score). Default output shows Core Performance only. `--verbose` / `--no-verbose` override the `verbose_output` config key at runtime; with neither flag the config value is used (`resolve_verbose` in `helpers/cli_config.py`).
 
 ## Versioning
@@ -35,6 +36,9 @@ helpers/wfa_rolling.py             # Rolling multi-fold WFA (get_fold_dates, eva
 helpers/ml_export.py               # ML trade feature export (export_trade_features)
 helpers/sensitivity.py             # Parameter sensitivity sweep (build_param_grid, label_for_params, is_sweep_enabled)
 helpers/regime.py                  # VIX regime heatmap (build_regime_heatmap, print_regime_heatmap, classify_vix_regime)
+helpers/target_weight_portfolio.py # Fully funded multi-asset target-weight engine: settled-cash NAV ledger, band rebalance, costs (#487)
+helpers/target_weight_runner.py    # --portfolio-strategy run: fetch/validate sessions, benchmarks, run artifacts (#487)
+trade_analyzer/portfolio_report.py # NAV-based portfolio tearsheet report.py dispatches to via <Strategy>.portfolio.json (#487)
 helpers/point_in_time.py           # Point-in-time index universe resolver for portfolios like "pit:nq100" and "pit:sp500"
 helpers/rule_based_universe.py     # Survivorship-free universe from the delisted-inclusive Parquet corpus ("rule:top500") — needs no index membership
 helpers/init_wizard.py             # First-time setup wizard invoked via python main.py --init
@@ -113,10 +117,16 @@ Both failures are **silent**: `gh` exits 0 and prints a URL. Nothing tells you t
 "portfolios": {"Nasdaq 100 PIT": "pit:nq100"}    # point-in-time members as of start_date
 "portfolios": {"S&P 500 PIT": "pit:sp500"}       # requires PIT YAML files or SP500_DATA_ROOT
 "allocation_per_trade": 0.10       # 10% equity per position
-"position_sizing_method": "fixed"  # "fixed"|"kelly"|"vol_parity"|"risk_parity"|"risk_pct_capped"|"fixed_contracts"
+"position_sizing_method": "fixed"  # "fixed"|"kelly"|"vol_parity"|"risk_parity"|"risk_pct_capped"|"fixed_contracts"|"fixed_risk"
+"risk_per_trade": 0.005           # fixed_risk: fraction of equity risked per trade through the real stop (#501)
 "fixed_contracts_per_trade": 1     # contracts/trade when position_sizing_method="fixed_contracts"
 "trading_hours_per_day": 6.5       # session hours for annualization; set 24 for 24h futures
-"stop_loss_configs": [{"type": "none"}]  # or {"type":"percentage","value":0.05}
+"stop_loss_configs": [{"type": "none"}]  # or {"type":"percentage","value":0.05}; also atr, points, signal_bar, signal_bar_low (#501), trailing_atr
+"time_stop": None                # {"sessions": N, "exit": "next_open"|"close"}; ExitReason "Time Stop" (#501)
+"gap_below_stop_on_entry": "skip"  # fill already through an atr/signal_bar/signal_bar_low stop: "skip" | "exit_at_open" | "ignore" (legacy) (#499)
+"entry_priority": "alphabetical"  # also "signal_date" | "random_seed" | "score" (strategy's entry_score column, #500)
+"max_new_positions_per_bar": None  # per-bar cap on new entries; max_new_risk_per_bar caps summed shares*(entry-stop) as a fraction of equity (#500)
+"portfolio_strategy": None       # name of a @register_target_weight plugin; runs the target-weight engine instead of portfolios x strategies (#487)
 "slippage_pct": 0.0005
 "commission_per_share": 0.002
 "min_trades_for_mc": 50
@@ -137,7 +147,7 @@ Both failures are **silent**: `gh` exits 0 and prints a URL. Nothing tells you t
 "sensitivity_sweep_min_val": 2   # floor for generated values (prevents SMA period = 0)
 "rolling_sharpe_window": 126     # rolling Sharpe window in trading days; 0 or None = disable
 "entry_trigger": "edge"          # "edge" (default, #401) = enter only on the transition INTO the entry value; "level" = any bar reading it
-"htb_rate_annual": 0.02          # annual hard-to-borrow rate debited daily on short positions
+"htb_rate_annual": 0.0           # annual hard-to-borrow rate debited daily on short positions; 0.0 = off (e.g. 0.02 easy-to-borrow)
 "short_margin_requirement": 0.5  # equity short collateral as fraction of notional, reserved from buying power (#430); 0.0 = legacy unbounded shorts
 "mc_sampling": "iid"             # "iid" = independent; "block" = block-bootstrap; "auto" = block for concentrated_futures profile else iid
 "mc_block_size": None            # block size for block-bootstrap; None = auto floor(sqrt(N))
@@ -147,6 +157,7 @@ Both failures are **silent**: `gh` exits 0 and prints a URL. Nothing tells you t
 "stop_gap_fill": "open"          # "open" = stop gapped through fills at the bar Open (min/max with stop); "level" = legacy fill at stop level (#425)
 "stop_gap_fill_armed_trail": "level"  # "open" also applies gap fills to an ARMED trailing_atr trail (default keeps Sleeve A exact-level parity)
 "entry_bar_stop_check": True  # execution_time="open": a fill-bar Low (High for shorts) breaching the initial stop closes the trade on the fill bar; False = legacy next-bar check (#426)
+"open_exec_same_bar_reentry_guard": True  # execution_time="open": a symbol closed this bar by a stop / margin call / last-close PIT exit cannot be re-entered (either side) at this bar's open; at-open exits don't block; False = legacy (#401 follow-up)
 ```
 
 ## Architecture Notes
@@ -175,7 +186,7 @@ A survivorship-free investable set derived from **observable liquidity**, requir
 
 ```
 universe(D) = { s : s has bars on D
-                and close(s, D)             >= universe_min_price
+                and close(s, D)             >= universe_min_price   (default 0 = off, #474)
                 and dollar_volume_20d(s, D) >= universe_min_dollar_volume
                 and history(s, D)           >= universe_min_bars }
 ```
@@ -183,7 +194,7 @@ capped to `universe_top_n` by dollar volume.
 
 **Why it is survivorship-free:** the Parquet corpus carries **36,684 securities, 20,911 of them delisted**, named `TICKER-YYYYMM` — Bear Stearns is `BSC-200805`, Lehman `LEHMQ-201203`, Enron `ENRNQ-200411`. They are present with the dates they failed and drop out on their real last bar. Verified: `BSC-200805` **is** in the 2007-06-29 universe and **is not** in the 2008-12-31 one. The later-delisted share of a top-500 universe decays 45.0% (2004) → 32.8% (2008) → 20.2% (2015) → 1.0% (2024) — the correct signature.
 
-**Why there is no look-ahead:** every screen reads only bars `<= D`.
+**Why there is no look-ahead in bar selection:** every screen reads only bars `<= D`. The bar *values* are retrospectively adjusted, which is why the price screen is off by default and why dollar volume carries a residual look-ahead (see the price-screen note below).
 
 **The universe is re-based periodically, not resolved once.** `universe(D)` is date-varying, but resolving it a single time at `start_date` and freezing it introduces a **start-date selection bias** of the same shape as the survivorship bug this feature removes, pointing the other way — the set can only shrink as names delist, so nothing can ever enter it. A 2004–2024 run frozen at 2004 never trades NVDA, TSLA, META or GOOGL, because none were top-500-liquidity names in 2004.
 
@@ -198,7 +209,9 @@ capped to `universe_top_n` by dollar volume.
 
 Per-bar resolution is deliberately *not* offered: `resolve_universe` costs ~10s/date because it reopens real Parquet files, so ~5,000 trading days is ~14 hours just to build the schedule. `pit:`'s per-bar mask is cheap only because it reads pre-existing membership YAML rather than price data. The span index is built **once** and reused across re-base dates — rebuilding it per date multiplies the expensive part by `len(dates)`.
 
-**Config keys:** `universe_min_price` (5.0), `universe_min_dollar_volume` (1e6), `universe_min_bars` (252), `universe_top_n` (None), `universe_adv_window` (20), `universe_exclude_prefixes` (`("$", "#")`), `universe_exclude_symbols` (`()`), `universe_rebase` (`"annual"`).
+**Config keys:** `universe_min_price` (**0.0 = off**, #474), `universe_min_dollar_volume` (1e6), `universe_min_bars` (252), `universe_top_n` (None), `universe_adv_window` (20), `universe_exclude_prefixes` (`("$", "#")`), `universe_exclude_symbols` (`()`), `universe_rebase` (`"annual"`).
+
+**The price screen is off by default (#474).** The corpus stores only retrospectively *adjusted* prices (Norgate total-return, then Polygon split-adjusted) and no as-traded close or split history, so `close(s, D)` depends on splits and dividends **after** D. A `$5` screen on it is look-ahead: it removed 15 of the 2005 top-500 (AAPL at an adjusted $0.95, NVDA $0.18, AMZN $2.23, ...), 14 in 2010, 8 in 2015 and 0 in 2024; a re-base on a crash date is worse (62 of the top-500 on 2009-03-02). Those are mostly future split winners, so AAPL first entered `rule:us_liquid_500` in 2008 and NVDA in 2020. **Cost of turning it off:** the dollar-volume screen removes the illiquid tail, not every penny name. `rule:us_all` (and a large `universe_top_n`) now admits genuine sub-$1 and bankrupt names the old screen excluded correctly (2024-01-02: 396 passing names under $5, 27 under $1). A correct as-of screen needs the split history to un-adjust each close (#508). An explicit `universe_min_price > 0` still applies and logs a `WARNING` once per threshold; it must be a finite number >= 0 (`ValueError` otherwise). **Residual look-ahead:** total-return adjustment scales price by the cumulative dividend factor but not volume, so early dollar volume is understated by up to that factor. That moves names across `universe_min_dollar_volume` and, under `universe_top_n`, changes membership itself, not only ranking.
 
 **Three traps this handles, each of which silently corrupts results:**
 1. **`Datetime` is not column 0** (order is `Open, High, Low, Close, Volume, Datetime` — it is the pandas index). Locating it by position reads float OHLC as nanosecond timestamps and yields **1970** dates. It is located by *name*.
@@ -226,7 +239,7 @@ A stock-selection strategy holding SPY is partly holding the benchmark it's meas
 
 It is curated, not exhaustive — a new or obscure ETF can pass. **`etf_report(universe)`** returns `{etfs, n_etfs, n_total, pct}` so that gap is visible rather than assumed away.
 
-**Tests:** `tests/test_rule_based_universe.py` — 31 tests on a synthetic corpus (no submodule dependency): security identity incl. share-class-vs-delisting (`BRK-A` vs `BRK-199001`), the 1970 trap, mixed tz-aware/naive files, each screen, ticker-reuse resolution, and survivorship present-then-absent.
+**Tests:** `tests/test_rule_based_universe.py` — 104 tests on a synthetic corpus (no submodule dependency): security identity incl. share-class-vs-delisting (`BRK-A` vs `BRK-199001`), the 1970 trap, mixed tz-aware/naive files, each screen, ticker-reuse resolution, and survivorship present-then-absent.
 
 ## `pit:` + parquet resolves to SECURITY IDs (#407)
 
@@ -317,11 +330,15 @@ output/
         ├── analyzer_csvs/            # Renamed + mapped CSVs ready for report.py
         │   └── <Portfolio_Name>/
         ├── detailed_reports/         # PDFs / Markdown generated by report.py
+        │   └── <Portfolio_Name>/<Strategy>/  # mirrors analyzer_csvs/ (#479)
+        ├── wfa_inputs.json           # WFA split date + actual data window + initial_capital (when wfa_split_ratio set); report.py reuses it
         └── overall_portfolio_summary.csv
 ```
 
 - `output/` is git-ignored.
-- `report.py` auto-detects the run's `detailed_reports/` directory when given a path inside `analyzer_csvs/`. Pass `--output-dir` to override.
+- `report.py` auto-detects the run's `detailed_reports/` directory when given a path inside `analyzer_csvs/` (`_run_layout`: the run is the innermost `analyzer_csvs` whose parent holds a run file such as `config_snapshot.json` or `wfa_inputs.json`, else the innermost one. It searches the path as given, which keeps a symlinked or junctioned `analyzer_csvs/`, but only if `os.path.samefile` says it is the file actually read, then the `os.path.realpath`. `analyzer_csvs` matches case-insensitively on Windows only (#481)). Pass `--output-dir` to override in single-file mode; `--all` ignores `--output-dir` and prints a warning.
+- Reports mirror `analyzer_csvs/`: a CSV at `analyzer_csvs/<Portfolio>/<Strategy>.csv` is written to `detailed_reports/<Portfolio>/<Strategy>/<Strategy>.pdf` (and `.md`), in both `--all` and single-file mode, so a strategy name shared by two portfolios keeps both reports (#479). A CSV directly under `analyzer_csvs/` still goes to `detailed_reports/<Strategy>/`; in single-file mode an explicit `--output-dir` is used exactly as given (`<output-dir>/<Strategy>/`); `--all` always writes under the run's `detailed_reports/` and warns if `--output-dir` is passed. Run folders written before #479 keep their flat `detailed_reports/<Strategy>/` folders; regenerating writes the new per-portfolio folders alongside and deletes nothing.
+- **Initial capital** (every CAGR / return % / drawdown % / turnover / MC figure depends on it) resolves as `--equity` > `config_snapshot.json` `initial_capital` > `wfa_inputs.json` `initial_capital` > the first point of the companion `<stem>_equity.csv` > `trade_analyzer.default_config.INITIAL_EQUITY` ($50,000) with a console `WARNING`. The companion's first point is end-of-first-bar equity, which includes any P&L and costs from that bar. Curve-based inference requires a first point of at least $1,000 and applies both checks for reconciliation with trade `Profit` subject to that floor. Cases such as a non-finite curve or a break-even match warn and fall back. The curve reaches the report's dollar figures only when its first point is within 25% of the resolved capital or it supplied the verified capital. Otherwise the trade log supplies those figures with a warning (#506). WFA validates the companion curve against the run's saved capital independently of the report's `--equity` override (see report parity below).
 - S3 uploads (if configured) use the same `<run_id>/` prefix as the key root.
 
 ## PDF Tearsheet Layouts (`report.py --layout`)
@@ -351,7 +368,7 @@ output/
 The engine is instrument-aware: **`helpers/instruments.py`** resolves a per-symbol `Instrument` (`resolve_instrument(symbol, config)`) carrying `point_value` ($/point), `tick_size`, `margin_mode`, `commission_model`/value, `slippage_model`/value, `integer_units`, `borrow_applies`, `calendar`. **Equities are the default and reproduce the pre-#229 arithmetic byte-for-byte** (point_value=1, `cash_full` margin, per-share commission, %-slippage). Futures opt in via a contract-month ticker (e.g. `ESM6`) or `config["instruments"]["overrides"]`.
 
 - **Cost/accounting helpers** in `instruments.py` (`commission`, `apply_slippage`, `round_units`, `market_value`, `margin_required`, `unrealized_pnl`, `borrow_cost_per_bar`, `stop_level`, `atr_stop_level`, `atr_stop_distance_pct`) replace the formerly hard-coded sites in `portfolio_simulations.py`.
-- **Cash-bound equity entries:** after the commission-inclusive cash clamp, fractional long shares are rounded down by representable steps if floating-point recomputation puts cost above free buying power (cash net of short collateral). A fully affordable entry is retained without overdrawing the account.
+- **Cash-bound equity entries:** after the commission-inclusive cash clamp, fractional long shares are rounded down by representable steps if floating-point recomputation puts cost above free buying power (cash net of short collateral). A fully affordable entry is retained without overdrawing the account. The clamp and step-down price each candidate size with `margin_required()` + `commission()` — the same helpers that set the cost debited on fill — so a per-symbol `commission_value` override cannot make affordability and the charged cost diverge (#496; `tests/test_cash_clip_rounding.py::TestLongClipUsesInstrumentCost`).
 - **Futures long heat (#467):** known protective stops use `(entry_fill - stop_level) * point_value * contracts`, resolved by the same initializer that installs the position's stop. The existing pre-clamp gate remains; a final gate after impact/rounding/affordability checks and stores actual filled exposure. Missing or non-protective stops retain the existing proxy. Equity heat policy is unchanged.
 - **Futures execution:** margin accounting (entry reserves initial margin, not full notional; equity = cash + unrealized P&L; `reserved_margin` tracks buying power), integer contracts, `$/point` P&L, point-capped stop `{"type":"points","value":N}`, no borrow on futures shorts.
 - **Margin-based futures sizing (#238):** for margined instruments (`margin_mode == INITIAL_MARGIN`) contract count derives from `margin_required()`, not target-notional / `point_value` (which increasingly floored to 0 contracts as price appreciated, silently under-sizing/skipping late trades). The gate is `margin_mode`-first (checked before `point_value != 1.0`), so a futures instrument with `point_value == 1.0` still sizes on margin. Equity sizing (`CASH_FULL`) is unchanged. Applies to both long and short entry paths.
@@ -400,29 +417,48 @@ printed extreme. The level is **static — it does not trail**.
   half the file. Provably a no-op under `"open"`, where the two expressions coincide by
   construction; the golden master is unchanged. No look-ahead either way: the level is
   known at entry.
-- **Next-Day Activation interaction (important for short holds):** a position is not
-  stop-checked until the bar *after* entry. Under `execution_time="open"` a one-session trade
-  (enter next open, exit the open after) is therefore unprotected for its entire holding
-  session — the stop can only alter the exit bar's fill. To express "stop active during the
-  session I hold", pair `signal_bar` with `execution_time="close"`. Multi-session holds are
-  unaffected.
-- **Fill assumption**: like every daily-bar stop in the engine, a stopped trade fills *at* the
-  stop level; a bar that opens through the stop is not refilled at the open unless
-  `intrabar_resolution` is enabled. On strategies where the stop is dormant for a session this
-  flatters results — a gap-aware cross-check (comparing at-level fills against sub-bar open fills)
-  is the way to quantify the overstatement before trusting a `signal_bar` backtest.
+- **Fill-bar stop check (#426):** under `execution_time="open"` the entry bar's Low (High for
+  shorts) is checked against the initial stop by default (`entry_bar_stop_check: True`), so a
+  one-session trade is protected during the session it is held. Only the legacy
+  `entry_bar_stop_check: False` delays the first stop check to the bar *after* entry, leaving a
+  one-session hold unprotected. No effect under `execution_time="close"`.
+- **Fill assumption**: a bar that opens through the stop fills at the worse Open by default
+  (`stop_gap_fill: "open"`, #425; labelled `Stop Loss (gap, <type>)`); otherwise the trade fills
+  at the stop level. `stop_gap_fill: "level"` restores the legacy always-at-level fill, and an
+  armed `trailing_atr` trail keeps at-level fills unless `stop_gap_fill_armed_trail: "open"`.
+  With `intrabar_resolution` on, the sub-bar fill wins. Daily bars cannot see the intrabar path,
+  so a gap-aware cross-check against sub-bar fills is still worth running before trusting a
+  `signal_bar` backtest.
 - **Protective-side guard**: unlike `percentage`/`atr` (distance-from-entry, always on the
   protective side), a structural level is decoupled from the fill, so under `execution_time="open"`
   a next-open that gaps *through* the extreme leaves the stop on the WRONG side of entry (long: a
   level above the fill; short: below it). Both entry branches therefore only arm the stop when it is
-  actually protective (`_lvl < entry_price` long / `_lvl > ep` short); otherwise they fall through
-  to no stop. Without this an inverted stop fires the next bar and fills at the phantom level *in the
+  actually protective (`_lvl < entry_price` long / `_lvl > ep` short). Since #499 the entry is
+  normally not taken at all: `gap_below_stop_on_entry` defaults to `"skip"` (or `"exit_at_open"`
+  stops out at the same open), and the old enter-with-no-stop behaviour needs `"ignore"`. Without this an inverted stop fires the next bar and fills at the phantom level *in the
   trade's favor* — a spurious profitable "Stop Loss" that flatters P&L/win-rate and poisons
   `InitialRisk`/`RMultiple`. Pairing with `intrabar_resolution` reduces the phantom-fill magnitude
   but does not replace the guard.
 - **Tests**: `tests/test_signal_bar_stop.py` — 22 tests: helper arithmetic and guards, long/short
   fire-and-hold cases, buffer widening, `InitialRisk` measured from the signal-bar extreme, a
   no-trail regression, and gap-through-entry cases that assert the protective-side guard.
+
+### Stop exit labels (#499, #511)
+
+- A stop filled at its level logs `ExitReason "Stop Loss (<type>)"`; one filled worse than its
+  level (gap-through open, gapped sub-bar, or `gap_below_stop_on_entry: "exit_at_open"`) logs
+  `"Stop Loss (gap, <type>)"`. `<type>` is the stop type and is the same in both labels.
+- A `signal_bar_low` stop that its ATR trail has moved off the initial level reads
+  `signal_bar_low trail` (flag `pos['sbl_trail_raised']`, set in `_sbl_trail_update`).
+- Built by `_stop_exit_reason` / `_gap_stop_reason` in `helpers/portfolio_simulations.py`. Count
+  gap exits with `is_gap_stop_reason(reason)` (prefix `GAP_STOP_PREFIX = "Stop Loss (gap, "`), never
+  by exact string. The pre-#511 label was the bare `"Stop Loss (gap)"`.
+- `sizing_diagnostics["sbl_adjusted_fallback"]` counts `signal_bar_low` entries whose level came
+  from the adjusted Low (no `raw_low` aux value, no `Low_raw`/`raw_low` column) and took effect:
+  under `gap_below_stop_on_entry: "ignore"` an entry whose level was discarded is not counted
+  (#513/#514). It shows in the
+  "Position sizing: N conditions recorded" report; the once-per-symbol warning stays.
+- **Tests**: `tests/test_gap_label_sbl_fallback_511.py`.
 
 ## Data Providers
 
@@ -472,7 +508,7 @@ The `TestU1SummaryContent::test_period_selected_label_is_exact` test enforces th
 
 ### Polygon API Plan Limitation & Cache Validation Bug
 
-**Plan history caps**: Polygon limits available history based on plan tier. A starter plan capped at ~2021; a paid plan extends that (confirmed: ~2016 on current plan). The `Actual Data Period` line in the run summary shows the true start Polygon returned — if it lags the configured `start_date`, the plan tier is the constraint. There is no pagination bug in `polygon_service.py` — the single page with 50,000-bar limit returns all available bars correctly.
+**Plan history caps**: Polygon limits available history based on plan tier. A starter plan capped at ~2021; a paid plan extends that (confirmed: ~2016 on current plan). The `Actual Data Period` line in the run summary shows the true start Polygon returned — if it lags the configured `start_date`, the plan tier is the constraint. Truncated history is not a pagination problem: `polygon_service.py` requests 50,000 bars per page and follows `next_url` until it is exhausted; an API `ERROR` page marks the fetch incomplete (never cached) and an HTTP error returns `None`.
 
 **Cache request-lag: what it means, and why it is NOT invalidated (issues #123, #315)**: The local Parquet cache keys data by *requested* date range, not actual returned range. If Polygon returns plan-capped data (e.g. 2016–now) for a 2004 request, the cache stores that truncated result under a key named `SPY_2004-01-01_..._day_1.parquet`.
 
@@ -513,9 +549,10 @@ A separate integrity guard *does* invalidate: a cache file whose index is not a 
 - **Placement in pipeline**: `run_single_simulation` in `main.py` calls `evaluate_wfa` after Monte Carlo, before `return result`. Adds `oos_pnl_pct` and `wfa_verdict` to the result dict.
 - **"Likely Overfitted" triggers**: (1) IS P&L > 0 and OOS P&L < 0 (sign flip); (2) OOS annualised return degraded > 75% vs IS annualised return. Both require `_MIN_OOS_TRADES = 5` minimum trades on **both** the OOS and IS side; fewer on either (including an empty IS) → "N/A" (a verdict needs an in-sample history to compare against).
 - **Annualised return now uses CAGR formula (compound), not simple division**: `(1 + total_pnl_frac) ** (1/years) - 1`. Guard: if `(1 + total_pnl_frac) <= 0` (bust), returns `None`.
-- **Equal-basis measurement (#427)**: `evaluate_wfa(is_trades, oos_trades, initial_capital, equity_curve=None, is_window=None, oos_window=None)`. Each bucket's return is the return on the equity the account held at the window start, not on `initial_capital` (position sizes compound, so dividing both by starting capital inflated OOS). With `equity_curve` (`result['portfolio_timeline']`) + window: `E(end)/E(start) - 1`, boundaries are the closes of the bar before each date (a start before the curve begins uses `initial_capital`). Without a curve (PDF analyzer from CSV): `sum(Profit) / realised equity at window start` (`initial_capital` for IS, `initial_capital + sum(IS Profit)` for OOS). With windows, annualisation uses the window length `(end - start).days / 365.25`; without (legacy 3-arg call) it falls back to the first-to-last ExitDate span. `oos_pnl_pct` is the OOS window equity return. `main.py` passes `(spy_actual_start, wfa_split_date)` / `(wfa_split_date, spy_actual_end)`.
+- **Equal-basis measurement (#427)**: `evaluate_wfa(is_trades, oos_trades, initial_capital, equity_curve=None, is_window=None, oos_window=None)`. Each bucket's return is the return on the equity the account held at the window start, not on `initial_capital` (position sizes compound, so dividing both by starting capital inflated OOS). With `equity_curve` (`result['portfolio_timeline']`) + window: `E(end)/E(start) - 1`, boundaries are the closes of the bar before each date (a start before the curve begins uses `initial_capital`). Without a curve (PDF analyzer from CSV): `sum(Profit) / realised equity at window start` (`initial_capital` for IS, `initial_capital + sum(IS Profit)` for OOS). With windows, annualisation uses the window length `(end - start).days / 365.25`; without (legacy 3-arg call) it falls back to the first-to-last ExitDate span. `oos_pnl_pct` is the OOS window equity return. `main.py` passes `(spy_actual_start, wfa_split_date)` / `(wfa_split_date, spy_actual_end + 1 day)` (the extra day includes the final bar's equity; see `run_wfa_windows`).
 - **Summary columns**: `OOS P&L (%)` (formatted `{:+.2%}`) and `WFA Verdict` appear in all 4 summary functions in `helpers/summary.py`, placed before `MC Verdict`.
-- **Tests**: `tests/test_wfa.py` — 39 tests, 5 test classes. No I/O, no network. All deterministic.
+- **Report parity (#477)**: `main.py` calls `evaluate_run_wfa(trade_log, initial_capital, split_date, actual_start, actual_end, equity_curve)` and writes the split date, actual data window and `initial_capital` to `output/runs/<run_id>/wfa_inputs.json` (`save_wfa_inputs` / `load_wfa_inputs`; the loader rejects NaT dates and anything but `start < split <= end`; split == end is a valid intraday bar-count split). `report.py` loads it and passes it to the analyzer as `WFA_INPUTS` (capital falls back to `config_snapshot.json`, never `--equity` or the default). The equity curve is paired by the trades CSV's own stem (`<stem>_equity.csv`, never `--report-name`) and DST-crossing offsets are parsed to wall time. Only when split, window, capital and a usable curve all come from the run does the tearsheet claim parity (`wfa_basis="run"`); it calls the same `evaluate_run_wfa` and matches `main.py` exactly. Otherwise (runs written before #477, a CSV outside a run folder, a missing/unusable curve, a missing capital, an invalid inputs file) the WFA is still computed — never dropped — and labelled a **"closed-trade approximation"** on the PDF (classic WFA page, v3 header), in the text section and in the console. Tests: `tests/test_report_wfa_parity.py`.
+- **Tests**: `tests/test_wfa.py` — 52 collected tests, 9 test classes. No I/O, no network. All deterministic.
 
 ## R-Multiple, Expectancy, and SQN
 
@@ -659,7 +696,7 @@ A short, wide banner figure (`figsize=(10, 3), dpi=150`) that shows the full dra
 | `-1` | Exit long **or** cover short |
 | `-2` | Enter short (on a bar already short: hold — `-2` never covers). Also exits a long. `1` does NOT cover a short, so a short→long flip needs a `-1` bar first |
 
-- **Borrow cost**: `htb_rate_annual` (config, default `0.02`) converted to a daily compound rate `(1 + annual)^(1/252) - 1` and debited from cash each day a short is held. Set to `0.0` to disable.
+- **Borrow cost**: `htb_rate_annual` (config, default `0.0` = off; e.g. `0.02` for easy-to-borrow) converted to a daily compound rate `(1 + annual)^(1/252) - 1` and debited from cash each day a short is held. Set to `0.0` to disable.
 - **Short collateral / buying power (#430)**: each open equity short reserves `notional * short_margin_requirement` (default `0.5`) in `reserved_short_collateral`, stored as `spos['collateral']` and released on every cover path (strategy/stop/PIT cover loop and `_close_short_now`, which covers the intrabar-trailing and fill-bar stop paths). Any new equity entry, long or short, sees only `cash - reserved_short_collateral`; the configured sizing method and `size_mults` choose desired units, then the positive-requirement clamp uses `buying_power / (entry_price * requirement + commission_per_unit)`. At 0.5 the short book is capped near 2x gross. It is a constraint, not a cash debit: `total_equity` stays `cash + MTM`. Futures shorts keep using `reserved_margin`. `0.0` restores the legacy unbounded behaviour. Tests: `tests/test_short_collateral.py`.
 - **Short handling in the daily loop:**
   1. **Borrow cost debit**: iterates `short_positions`, subtracts `notional × htb_rate_daily` from cash and accumulates `spos['total_borrow_cost']`.
@@ -697,7 +734,7 @@ A short, wide banner figure (`figsize=(10, 3), dpi=150`) that shows the full dra
 rtk python main.py --init
 ```
 
-Interactive four-step wizard for first-time setup. Writes `config_starter.py` to the project root.
+Interactive four-step wizard for first-time setup. Writes `config.py` in the project root (after confirmation).
 
 **Four steps:**
 1. **Data provider** — choose `yahoo` / `csv` / `polygon` / `norgate`. If Polygon is selected, optionally enter the API key (appended to `.env`).
@@ -709,7 +746,7 @@ Interactive four-step wizard for first-time setup. Writes `config_starter.py` to
 - Stdlib only (`sys`, `os`, `pathlib`, `textwrap`, `datetime`, `argparse`) — zero new dependencies.
 - No network calls.
 - Nothing written without explicit user confirmation at Step 4.
-- Will not overwrite `config.py` if it already exists; warns and instructs the user to copy sections manually.
+- If `config.py` already exists it is patched in place (`_patch_existing_config`): only `data_provider`, `initial_capital`, `start_date` and `portfolios` are rewritten, and keys it cannot match are skipped. A fresh `config.py` is built by `_build_config` with a dynamic `datetime.now()` end date.
 - Polygon API key appended to `.env` only if `POLYGON_API_KEY=` is not already present.
 
 **Interactive prompt functions** (`_ask`, `_confirm`) require a TTY and are not unit-tested. `_build_config` and colour helpers are fully unit-tested.
@@ -811,7 +848,7 @@ Controlled by two config keys in SECTION 11 (opt-in — keep disabled for normal
 - **Strategy naming and the task tuple (#434)**: the result `Strategy` is `<name> <stop suffix>` from `main._build_strat_name`/`_stop_label`: `none` -> bare name; `percentage` -> `w/ 5% SL`; `atr` -> `w/ 3.0x ATR(14) SL`; `points` -> `w/ 10pt SL`; `signal_bar` -> `w/ SigBar(b0,buf0.0) SL`; `trailing_atr` -> `w/ TrailATR(1.0x,T0.0,tr1.0) SL` (engine defaults for absent keys; never raises). At task-creation time `_assign_unique_names` guarantees `(portfolio, name)` uniqueness by appending ` #2`, ` #3` to repeats. The final name is computed in the parent and carried as an **optional 10th tuple element**, a small dict `{strat_name, base_strategy, param_label, stop_label}` (strings only, no DataFrames); `run_single_simulation` unpacks `args[:9]` and reads `args[9]` if present, else derives the same fields (legacy 9-element tuples still work). Every result, real or stub, carries `base_strategy`, `param_label` (`(base)` unless a sensitivity-sweep variant) and `stop_label` (`""` for none) for the sensitivity report grouping.
 - **Measurement (#427)**: each fold calls `evaluate_wfa` with `equity_curve=portfolio_timeline`, IS window `(actual_start, oos_start)` and OOS window `(oos_start, oos_end)` (`evaluate_rolling_wfa(..., equity_curve=None, actual_start=None)`); without a curve it uses the realised-equity base described under Walk-Forward Analysis.
 - **Result key**: `wfa_rolling_verdict` → summary column `Rolling WFA`, placed after `WFA Verdict` in all four summary functions.
-- **Tests**: `tests/test_wfa_rolling.py` — 11 tests across 3 classes: `TestConfigDefaults`, `TestGetFoldDates`, `TestEvaluateRollingWfa`.
+- **Tests**: `tests/test_wfa_rolling.py` — 22 collected tests across 6 classes, including `TestConfigDefaults`, `TestGetFoldDates`, `TestEvaluateRollingWfa`, `TestFoldZeroNotScored` and `TestAnchoredFoldDates`.
 
 ## ML Trade Feature Export
 
@@ -845,6 +882,31 @@ Every strategy x stop x portfolio task yields a result; none silently vanish (#4
 - `generate_per_portfolio_summary` ends with `Not shown: N with 0 trades, M errored`, listing the strategy names (errors with their message).
 - `generate_sensitivity_report` receives stubs and counts them as **not profitable**, so "profitable in X% of variants" includes zero-trade and crashed variants (labelled `[0 trades]` / `[ERROR]`).
 - Tests: `tests/test_main_results_accounting.py`.
+
+## Cross-Sectional Rotation (SECTION 30, #294)
+
+- **`helpers/rotation.py`**: `run_rotation(data, rank_fn, config, *, regime_gate=None, params=None, entry_gate=None)` and `run_rotation_from_config(data, config)` (honours `rotation.enabled` / `rotation.rank_strategy`). Plugins register with `@register_rotation(name, dependencies, params, regime_gate, entry_gate)`; the plugin supplies only the ranking. Not called from `main.py`'s Pool.
+- **`regime_gate(data, rebalance_date) -> bool`**: `False` liquidates the book to cash for that rebalance.
+- **`entry_gate(data, rebalance_date) -> bool` (#515/#517)**: same contract, called with the signal date. `False` = sells run as normal, held names keep the target weights they would have had un-gated (withheld slots stay in cash, not re-spread), no new names are bought, drift top-ups are blocked, over-weight trims still run. `regime_gate=False` takes precedence. Only a real bool (`bool` / `numpy.bool_`) is a verdict: anything else, or an exception, logs a warning, fails open and is counted in `entry_gate_errors`. Only with a gate supplied does the result carry `entry_gate_closed_rebalances`, `entry_gate_blocked_entries` and `entry_gate_errors`; `entry_gate=None` is byte-for-byte unchanged, result keys included.
+- Missing quotes: a `pd.NA` / `None` Open or Close behaves like a float NaN (#532).
+- Full contract: the `run_rotation` docstring. Tests: `tests/test_rotation*.py`.
+
+## Target-Weight Portfolio Strategies (#487)
+
+A separate, explicit path for fully funded **multi-asset baskets** (several products held at once + an idle-cash sleeve), which the per-symbol engine cannot express. Full reference: `docs/TARGET_WEIGHT_PORTFOLIOS.md`.
+
+- **Opt-in only.** `CONFIG["portfolio_strategy"]` (default `None`) / `--portfolio-strategy`. `main.py` returns from that branch before the single-asset pipeline; `get_active_strategies()` returns signal-kind plugins only, so `kind="target_weight"` plugins never reach the Pool. `report.py` uses the portfolio tearsheet only when `analyzer_csvs/<P>/<Strategy>.portfolio.json` exists. `helpers/portfolio_simulations.py` is untouched.
+- **Plugin:** `@register_target_weight(name, symbols, cash_symbol, signal_symbols, exposure, cost_bps, band, params, ...)`; `fn(data, **params) -> DataFrame` of per-close risk weights (>= 0, sum <= 1); extra columns are diagnostics. Plugin: `custom_strategies/vix_evrp_sgov.py`.
+- **Engine invariants** (`simulate_target_weights`): prior-close target → next-open execution, session 0 all cash sleeve; rebalance on first session / product exit / exposure sign change / `|drift| > band`; sale proceeds are receivables until settled (T+2, T+1 from 2024-05-28; data sessions minus US federal holidays); only settled cash buys; all settled cash parked in the cash sleeve each open; costs in bps of traded notional; no borrowing/negative cash/negative shares (`FundingViolation`), self-financing asserted every open.
+- **Settlement modes (PR #489 review):** every run simulates `settled_only` (stricter than Reg T; parity path), `gfv_aware` (Reg T: risk buys may spend unsettled proceeds, but those shares are locked until the proceeds settle; per-lot log `result.restrictions` / `gfv_restricted_lots.csv`) and `immediate` (upper bound, can commit good-faith violations); `portfolio_settlement` picks the headline. `comparison_ledger.csv` keeps its meaning (immediate, or settled_only for an immediate run) because `scripts/vix_evrp_parity.py` reads it; each other mode also gets `comparison_ledger_<mode>.csv`.
+- **Price basis (PR #489 review):** `price_basis(config)` → `total_return` (norgate, yahoo), `price_only` (polygon: `adjusted=true` is split-only; or any `price_adjustment != "total_return"`), `as_supplied` (parquet/csv). `price_only` raises `PortfolioConfigError` unless `portfolio_allow_price_only=True`; `validation.distribution_treatment` is derived from it, never hardcoded. Plugins may declare `valid_from=(date, reason)` (the VIX eVRP plugin uses 2018-02-28, SVXY's -1x → -0.5x change). `portfolio_symbol_map` remaps to a different instrument are recorded in `summary["substitutions"]` and flagged on page 1. The rf Sharpe uses `risk_free_rate` (`sharpe_rf`); `sharpe_rf2` stays for study parity.
+- **Full exits zero shares exactly (PR #489 review #1):** a zero target sets `q = 0`, and residue at or below the dust threshold is cleared. Before this, `q - sale/price` could leave ~1e-17 shares, `product_exit` then fired every session, and the band was disabled.
+- **Review round 3 (PR #489, F1–F4):** products, the benchmark and signal roles share one data key space, so `_requests()` is the single `{key: ticker}` map used by `fetch_inputs` and `substitutions()` (a signal role named like a product is reported as that product's substitution). A benchmark whose data comes from another ticker raises `PortfolioConfigError` unless `portfolio_allow_benchmark_substitution=True`. The ledger's `product_unfilled_at_open` flags a rebalance session where any product misses its own target weight by more than the band (`unfilled_product_days`); `target_unfilled_at_open` keeps its aggregate meaning because the PR #179 parity checks it. gfv restricted lots are logged only above the dust threshold, like BUY fills.
+- **Review round 4 (PR #489, F5–F8):** `_same_instrument()` replaces the prefix-stripping `_bare()`: tickers are the same series only on an exact case-insensitive match, or when both carry an index prefix (`I:`, `$I:`, `^`, `$`) naming the same index, so `SPY` vs `$SPY` (separate corpus files) is a benchmark substitution and is refused. `llm_verdict.json` keys and words a substituted benchmark or cash sleeve by the instrument used (`BEATS QQQ (substituted for SPY)`, `beats_qqq`, `substituted_for`, `benchmark_substitution`). `fills_gfv_aware.csv` is written next to `gfv_restricted_lots.csv` so every lot has its BUY. `product_unfilled_at_open` includes the cash sleeve.
+- **Validation (PR #489 QA):** `portfolio_cost_bps` keys must be the strategy's product tickers (case-sensitive; an unknown key is refused, never ignored) and every cost finite, `>= 0`, `< 10000` bps; band finite `>= 0`. Bad `portfolio_*` values raise `PortfolioConfigError`; `main.py` prints `[ERROR]` and exits 1 for that and for `PortfolioDataError`. `--set` JSON-decodes `portfolio_cost_bps`, `portfolio_symbol_map` and `portfolio_settlement_rules`. Dust purchases (`<= 1e-14 x capital`) are not logged as fills; `activity.rebalance_sessions` = rule fired, `rebalance_sessions_traded` = executed a rebalance fill.
+- **Artifacts:** `analyzer_csvs/<P>/<Strategy>.csv` (fills, not round trips), `_equity.csv` (NAV), `.portfolio.json` (marker), `portfolio_runs/<P>/<Strategy>/{ledger,comparison_ledger,fills,signals,daily_returns,annual_returns,settlement_calendar}.csv + metrics.json`, `overall_portfolio_summary.csv`, `llm_verdict.json` (vs SPY and the cash sleeve). The trade analyzer / MC / WFA are not used for these runs.
+- **PR #179 parity:** `scripts/vix_evrp_stage_frozen_inputs.py` (frozen, licensed inputs → git-ignored `output/frozen_inputs/`), then the CLI run, then `scripts/vix_evrp_parity.py` against `sgov_study.py --output <scratch>`: 211/211 baseline and 173/173 stress checks pass (ledger rtol 1e-10 vs the reference's `%.12g` CSV, metrics atol 1e-9).
+- **Tests:** `tests/test_target_weight_portfolio.py` (funding/settlement/costs/band/causality/scale, signal states and causality, registry isolation, runner refusals, report dispatch; a `slow` end-to-end `main.py` → `report.py` test). Other test modules clear `_REGISTRY`, so those tests reload the plugin module when needed.
 
 ## Common Pitfalls
 - `get_bars_for_period('14d', TIMEFRAME, MULTIPLIER)` — always use this for indicator periods, not raw integers, so strategies work across timeframes

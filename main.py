@@ -356,6 +356,10 @@ def _classify_short_lived(window_idx, start_date, end_date, tol_days=7):
     return reasons
 
 
+# Strategy-output columns forwarded to the engine next to Signal (#500/#501).
+_SIGNAL_AUX_COLUMNS = ("raw_low", "entry_score")
+
+
 def run_single_simulation(args):
     """
     Function to run one combination of (portfolio, strategy, stop-loss).
@@ -416,6 +420,14 @@ def run_single_simulation(args):
 
         # The simulator now handles stop-loss logic internally.
         final_signals = {symbol: df['Signal'] for symbol, df in base_signals_with_dfs.items()}
+        # Optional per-bar columns a strategy may return next to Signal: the raw
+        # (unadjusted) signal-bar low for the signal_bar_low stop (#501) and an
+        # entry score for entry_priority="score" (#500). Read at the signal bar.
+        signal_aux = {}
+        for symbol, df in base_signals_with_dfs.items():
+            _aux_cols = [c for c in _SIGNAL_AUX_COLUMNS if c in df.columns]
+            if _aux_cols:
+                signal_aux[symbol] = df[_aux_cols]
 
         # --- PIT SIGNAL GATING ---
         # When the portfolio was built from a ``pit:`` universe, apply two filters:
@@ -447,6 +459,7 @@ def run_single_simulation(args):
             delisting_dates=delisting_dates_global,
             intrabar_data=intrabar_data_global,
             start_date=CONFIG["start_date"],
+            signal_aux=signal_aux or None,
         )
         
         # Zero trades: run_portfolio_simulation returns None. Return a stub so the
@@ -529,13 +542,12 @@ def run_single_simulation(args):
 
             # --- WFA ---
             if wfa_split_date and result.get('trade_log'):
-                from helpers.wfa import split_trades as _split_trades, evaluate_wfa as _evaluate_wfa
-                _is, _oos = _split_trades(result['trade_log'], wfa_split_date)
-                result.update(_evaluate_wfa(
-                    _is, _oos, result['initial_capital'],
+                # Shared with trade_analyzer/analyzer.py so the PDF matches (#477).
+                from helpers.wfa import evaluate_run_wfa as _evaluate_run_wfa
+                result.update(_evaluate_run_wfa(
+                    result['trade_log'], result['initial_capital'],
+                    wfa_split_date, spy_actual_start, spy_actual_end,
                     equity_curve=result.get('portfolio_timeline'),
-                    is_window=(spy_actual_start, wfa_split_date),
-                    oos_window=(wfa_split_date, pd.Timestamp(spy_actual_end) + pd.Timedelta(days=1)),
                 ))
             else:
                 result.update({'oos_pnl_pct': None, 'wfa_verdict': 'N/A'})
@@ -667,6 +679,26 @@ def _correlation_csv_path(run_folder_name, portfolio_name):
         f"{safe_path_component(portfolio_name)}_strategy_correlation.csv")
 
 
+
+def build_config_snapshot(config: dict) -> dict:
+    """The run's config plus the module defaults it fell back to (#475 review).
+
+    A key left unset is not in CONFIG, so a later default change (such as
+    ``universe_min_price``, #474) would silently change what re-running an old
+    config means. ``_resolved_defaults`` records the value each such key
+    actually resolved to; a ``None`` falls back to the default, as the module does."""
+    snapshot = dict(config)
+    try:
+        from helpers.rule_based_universe import DEFAULTS as rbu_defaults
+    except Exception:  # never lose the snapshot over this extra record
+        return snapshot
+    snapshot["_resolved_defaults"] = {
+        "rule_based_universe": {
+            k: (config[k] if config.get(k) is not None else v) for k, v in rbu_defaults.items()
+        },
+    }
+    return snapshot
+
 def main():
     # --- ARGUMENT PARSING (full parser, applied before any CONFIG reads) ---
     from helpers.cli_config import build_parser, apply_overrides, print_help_config, resolve_verbose
@@ -685,7 +717,12 @@ def main():
         return
 
     # Apply all CLI overrides to CONFIG before any downstream code reads it
-    apply_overrides(CONFIG, args)
+    from helpers.cli_config import OverrideError
+    try:
+        apply_overrides(CONFIG, args)
+    except OverrideError as _override_err:  # malformed structured --set value (#487)
+        print(f"\n[ERROR] {_override_err}\n")
+        sys.exit(1)
     # --- END ARGUMENT PARSING ---
 
     # --- S1: API KEY CHECK ---
@@ -729,7 +766,7 @@ def main():
     if not (0 < alloc <= 1.0):
         errors.append(f"  - allocation_per_trade ({alloc}) must be between 0 (exclusive) and 1.0 (inclusive)")
 
-    if not CONFIG.get("portfolios"):
+    if not CONFIG.get("portfolios") and not CONFIG.get("portfolio_strategy"):
         errors.append("  - portfolios is empty. Add at least one entry to run, e.g. \"My Symbols\": [\"AAPL\"].")
 
     # PR #187 Fix 6 — validator consolidation (review item: duplicate module)
@@ -766,8 +803,9 @@ def main():
 
     try:
         _snapshot_path = os.path.join(run_base_dir, "config_snapshot.json")
+        _snapshot = build_config_snapshot(CONFIG)
         with open(_snapshot_path, "w", encoding="utf-8") as _f:
-            _json.dump(CONFIG, _f, indent=2, default=_config_serializer)
+            _json.dump(_snapshot, _f, indent=2, default=_config_serializer)
     except Exception as _e:
         print(f"[WARNING] Could not write config_snapshot.json: {_e}")
     # --- END C1 ---
@@ -780,6 +818,41 @@ def main():
             logging.FileHandler(os.path.join(run_base_dir, "logs", f"run_{timestamp}.log"), encoding="utf-8"),
         ],
     )
+
+    # --- TARGET-WEIGHT PORTFOLIO MODE (#487) ---
+    # An explicit, separate path: a fully funded multi-asset basket with its own
+    # NAV ledger. The single-asset pipeline below is not entered, so its
+    # behaviour is unchanged when portfolio_strategy is unset (the default).
+    if CONFIG.get("portfolio_strategy"):
+        from helpers.target_weight_runner import (
+            PortfolioConfigError, PortfolioDataError, resolve_settings, resolve_strategy,
+            run_target_weight_backtest,
+        )
+        try:
+            _tw_name, _tw_entry = resolve_strategy(CONFIG)
+            # Validated here as well so that --dry-run reports a bad portfolio_* value.
+            resolve_settings(_tw_entry, CONFIG)
+        except (KeyError, PortfolioConfigError) as _tw_err:
+            _tw_msg = _tw_err.args[0] if isinstance(_tw_err, KeyError) and _tw_err.args else _tw_err
+            print(f"\n[ERROR] {_tw_msg}\n")
+            sys.exit(1)
+        logger.info(f"  Run ID        : {run_folder_name}")
+        logger.info(f"  Data provider : {CONFIG.get('data_provider', 'polygon')}")
+        logger.info(f"  Period Selected : {CONFIG['start_date']} -> {CONFIG['end_date']}")
+        if args.dry_run:
+            logger.info(f"[DRY RUN] Target-weight strategy '{_tw_name}' resolved; exiting before data fetch.")
+            sys.exit(0)
+        try:
+            run_target_weight_backtest(CONFIG, run_base_dir, run_folder_name, get_data_service())
+        except (PortfolioConfigError, PortfolioDataError) as _tw_err:
+            # Expected, user-actionable refusals (bad portfolio_* value, data that
+            # cannot fund the ledger). Engine invariant failures still raise.
+            logger.error(f"Target-weight run refused: {_tw_err}")
+            print(f"\n[ERROR] {_tw_err}\n")
+            sys.exit(1)
+        logger.info(f"Run complete in {time.monotonic() - start_time:.1f}s: {run_base_dir}")
+        return
+    # --- END TARGET-WEIGHT PORTFOLIO MODE ---
 
     _portfolios = CONFIG.get("portfolios") or {}
 
@@ -937,6 +1010,13 @@ def main():
             f"  WFA split date   : {wfa_split_date}  "
             f"(IS: {_spy_actual_start} -> {wfa_split_date} | OOS: {wfa_split_date} -> {_spy_actual_end})"
         )
+        # Persist the exact inputs so report.py reproduces this split (#477).
+        from helpers.wfa import save_wfa_inputs as _save_wfa_inputs
+        if _save_wfa_inputs(run_base_dir, wfa_split_date, _spy_actual_start,
+                            _spy_actual_end, float(_wfa_ratio),
+                            initial_capital=CONFIG.get("initial_capital")) is None:
+            logger.warning("Could not write wfa_inputs.json; report.py will fall back "
+                           "to a closed-trade WFA approximation.")
     else:
         logger.info("  WFA              : disabled (wfa_split_ratio not set)")
     # --- END WFA SPLIT DATE ---

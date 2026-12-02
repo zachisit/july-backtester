@@ -100,6 +100,9 @@ CONFIG = {
     "allocation_per_trade": 0.10,   # fraction of equity per position
     "max_pct_adv": 0.05,            # max order size as % of 20-day avg daily volume
     "execution_time": "open",       # "open" = next-day open fill
+    # Under "open", entries are sized (and heat-checked) from equity marked at
+    # the fill bar's Open: held positions at that Open, or the prior Close when
+    # it is missing (#494). Before 1.17.0 the held book was marked at the Close.
     "roc_thresholds": [0.0, 0.5],
 
     # ============================================================
@@ -115,6 +118,11 @@ CONFIG = {
     #     "bars_back" (default 0) walks the anchor further back: 1 = the bar
     #     BEFORE the trigger, for setups that defend the level preceding the
     #     reversal bar rather than the reversal bar itself.
+    # Also: {"type": "signal_bar_low", ...} (raw-low structural stop with an
+    #     optional ATR trail, issue #501; see the "fixed_risk" block in SECTION 25
+    #     and docs/README_full.md), "points" and "trailing_atr". The session-count
+    #     "time_stop" and the entry-day "gap_below_stop_on_entry" are set in
+    #     SECTION 28.
     "stop_loss_configs": [
         {"type": "none"},
     ],
@@ -227,6 +235,8 @@ CONFIG = {
     #                            (entry_random_seed, date): reproducible for a
     #                            given seed; run several seeds for a sensitivity
     #                            distribution (#412)
+    # "score"                  — by the strategy's per-bar `entry_score` column
+    #                            at the signal bar (#500); see the keys below
     "entry_priority": "alphabetical",
     "entry_random_seed": 42,
 
@@ -239,7 +249,9 @@ CONFIG = {
     #                     every hold bar entry-eligible under this mode.
     #
     # DEFAULT FLIPPED TO "edge" (#401). Under "level" a forward-filled state
-    # series re-enters on the SAME BAR a stop closed the position — measured
+    # series re-entered on the SAME BAR a stop closed the position (under
+    # execution_time="open" the open_exec_same_bar_reentry_guard, #483, now
+    # refuses that re-entry; "close" runs are not guarded) — measured
     # 2 trades where the strategy emitted one decision — and WHICH bar gets
     # taken becomes a function of book size. 29 of 50 functions in
     # helpers/indicators.py forward-fill, so the default library is hold-state
@@ -270,6 +282,23 @@ CONFIG = {
     # Asymmetry to know: -2 exits a long, but 1 does not cover a short, so a
     # direct -2 -> 1 stays short; a flip needs a -1 bar in between.
     "entry_trigger": "edge",
+    # Score priority + per-bar limits (issue #500). entry_priority="score" takes
+    # a bar's entries in order of the strategy's `entry_score` column (read at
+    # the signal bar), descending unless entry_score_ascending=True, ties
+    # alphabetical. No entry_score column -> the run fails (no silent fallback).
+    "entry_score_ascending": False,
+    # Per-bar caps on NEW entries, applied after cash / ADV / heat in priority
+    # order; a candidate that fails is skipped and the next one is tried.
+    "max_new_positions_per_bar": None,   # int, or None = no limit
+    "max_new_risk_per_bar": None,        # fraction of equity: sum of shares*(entry-stop)
+    # Candidate audit log: every signalled entry with its score, whether it was
+    # taken and why not (cash | heat | bar_risk | bar_count | adv | zero_size | duplicate_symbol
+    # | same_bar_reentry | pit | gap_below_stop). Saved as *_entry_candidates.csv.
+    "log_entry_candidates": False,
+    # Shadow outcome for budget-skipped candidates (needs log_entry_candidates):
+    # each is re-run alone through the same engine. Slow on busy universes.
+    "shadow_skipped_candidates": False,
+    "shadow_horizon_bars": 260,
 
     # ============================================================
     # SECTION 21: VERBOSE SUMMARY TABLE
@@ -277,7 +306,8 @@ CONFIG = {
     # When False (default), terminal summary tables show a compact
     # 7-column view: Strategy, P&L (%), vs. SPY (B&H), Sharpe,
     # Max DD, MC Score, WFA Verdict.
-    # When True, all 23 columns are displayed.
+    # When True, two more tables are printed: Extended Metrics and Robustness
+    # (benchmark columns beyond the first depend on the benchmarks configured).
     # Override at runtime with: python main.py --verbose
     "verbose_output": False,
     "exclude_open_positions": False,
@@ -323,7 +353,8 @@ CONFIG = {
     # ============================================================
     # SECTION 25: POSITION SIZING
     # ============================================================
-    # Position sizing method: "fixed", "kelly", "vol_parity", "risk_parity"
+    # Position sizing method: "fixed", "kelly", "vol_parity", "risk_parity",
+    # "risk_pct_capped", "fixed_contracts", "fixed_risk"
     "position_sizing_method": "fixed",
 
     # Fixed method: % of equity per trade (used by "fixed" method)
@@ -342,6 +373,16 @@ CONFIG = {
     # 0.10 = 10% of equity can be at risk simultaneously
     # 1.0 = no limit (allow full portfolio risk)
     "max_portfolio_heat": 0.10,
+
+    # --- "fixed_risk" method (issue #501) ---------------------------------
+    # shares = floor(min(risk_per_trade * equity / (entry - stop),
+    #                    max_position_pct * equity / entry))
+    # The stop is the one the position actually gets (same resolver), so this
+    # needs a stop type that yields a level: percentage, points, atr, signal_bar,
+    # signal_bar_low, trailing_atr. No stop / stop at or above entry -> no trade.
+    # max_position_pct (SECTION 30) is shared with rotation: a per-position
+    # notional cap as a fraction of equity. Default 1.0 = no cap beyond cash.
+    "risk_per_trade": 0.005,
 
     # --- "risk_pct_capped" method (issue #385) ---------------------------
     # These three existed only in config_validator.KNOWN_KEYS, so the
@@ -478,11 +519,37 @@ CONFIG = {
     # Sleeve A parity: an ARMED trailing_atr trail fills at the exact trail level
     # (gap or not). Set "open" to apply stop_gap_fill to armed trails too.
     "stop_gap_fill_armed_trail": "level",
+    # Entry-day gap through the initial stop (issue #499). A structural stop
+    # (atr / signal_bar / signal_bar_low) is fixed before the fill; when the fill (the open under
+    # execution_time="open") is already AT OR BEYOND it, the stop was gapped
+    # through before it could rest. "skip" (default) = no trade, counted in
+    # sizing_diagnostics as skipped_gap_below_stop. "exit_at_open" = take the
+    # entry and stop out at the same fill, ExitReason "Stop Loss (gap, <type>)".
+    # "ignore" = legacy pre-#499 behaviour (enter anyway; a signal_bar level
+    # above the fill is not armed, an atr level above it fires on the fill bar).
+    # Any stop that fills worse than its level is also labelled
+    # "Stop Loss (gap, <type>)" in the trade log (#511; was "Stop Loss (gap)").
+    "gap_below_stop_on_entry": "skip",
+    # Session-count time stop (issue #501). None = off. {"sessions": N, "exit":
+    # "next_open"} exits at the open of session N+1 after entry (the entry bar is
+    # session 1); "close" exits at the close of session N. A stop hit earlier
+    # wins. Counts the symbol's own trading sessions, not calendar days.
+    # ExitReason "Time Stop". A "time_stop" key inside a stop_loss_configs entry
+    # overrides this for that stop config only.
+    "time_stop": None,
     # Fill-bar stop check (issue #426). Under execution_time="open" the entry fills at
     # the bar Open, so that bar's Low (High for shorts) is live against the initial
     # stop: a breach closes the trade on the fill bar. False = legacy (first stop
     # check on the NEXT bar). No effect under execution_time="close".
     "entry_bar_stop_check": True,
+    # Same-bar re-entry guard (#401 follow-up). Under execution_time="open" an
+    # entry fills at the bar Open, before any intrabar exit. True = a symbol
+    # closed this bar by a stop, margin call or last-close PIT liquidation
+    # cannot be re-entered (either side) at this bar's open, which would be a
+    # fill booked while the old position was still held. Exits that fill at
+    # the open (strategy exit / cover) do not block. False = legacy. No effect
+    # under execution_time="close".
+    "open_exec_same_bar_reentry_guard": True,
     # Finer-resolution timeframe fetched per symbol when intrabar_resolution is on.
     "intrabar_timeframe": "MIN",     # "MIN" | "H"
     "intrabar_multiplier": 1,        # e.g. 5 for 5-minute sub-bars
@@ -511,6 +578,9 @@ CONFIG = {
     # is "a ranking function + this config": the framework owns top-N selection,
     # weighting, rebalance/trim/add mechanics and all cost/accounting (reusing
     # helpers/instruments.py); the plugin supplies only the ranking (the alpha).
+    # Gates are plugin arguments, not keys here: @register_rotation(regime_gate=...)
+    # liquidates on False; entry_gate=... (#517) keeps holdings but buys nothing
+    # new on False. See helpers/rotation.run_rotation.
     # DISABLED by default -> existing runs are completely unaffected.
     "rotation": {
         "enabled": False,          # master switch for the rotation capability
@@ -540,4 +610,36 @@ CONFIG = {
     # min(cpu_count(), number of tasks); 1 runs every task serially in one
     # invocation, keeping the combined summary. CLI: --workers N.
     "max_workers": None,
+
+    # ============================================================
+    # SECTION 32: TARGET-WEIGHT PORTFOLIO STRATEGIES (#487)
+    # ============================================================
+    # Fully funded multi-asset baskets (helpers/target_weight_portfolio.py),
+    # e.g. "VIX eVRP Dual (SGOV funded)". None (default) = the normal
+    # single-asset run; nothing below is read. A name runs that
+    # @register_target_weight plugin INSTEAD of `portfolios`/`strategies`.
+    # CLI: --portfolio-strategy "<name>". See docs/TARGET_WEIGHT_PORTFOLIOS.md.
+    "portfolio_strategy": None,
+    # "settled_only" = purchases use settled cash only (stricter than Reg T);
+    # "gfv_aware"    = Reg T cash account: risk buys may use unsettled proceeds,
+    #                  but those shares are never sold before the funds settle;
+    # "immediate"    = same-open reuse of sale proceeds (upper bound, can commit
+    #                  good-faith violations; not executable).
+    # Every run reports all three; this picks the headline series.
+    "portfolio_settlement": "settled_only",
+    # [effective_date, lag_sessions] rules: T+2, then T+1 from 2024-05-28.
+    "portfolio_settlement_rules": [["1900-01-01", 2], ["2024-05-28", 1]],
+    "portfolio_rebalance_band": None,       # None = the strategy's registered band
+    "portfolio_cost_bps": None,             # e.g. {"VIXY": 20, "SVXY": 20, "SGOV": 5}; None = strategy's
+    "portfolio_symbol_map": {},             # provider ticker remap, e.g. {"vix": "$VIX"}
+    "portfolio_benchmark_ticker": "SPY",    # buy-and-hold comparison (cash sleeve is always shown)
+    "portfolio_benchmark_cost_bps": 5.0,    # one-time entry cost on the benchmark
+    # Funded baskets need total-return prices (the cash sleeve's yield arrives as
+    # distributions). Polygon's adjusted=true is split-only, so a Polygon run is
+    # refused unless this is True; the report then labels the run price-only.
+    "portfolio_allow_price_only": False,
+    # A benchmark whose data would come from a different ticker (via
+    # portfolio_symbol_map, or a signal role with the benchmark's name) is
+    # refused unless this is True; the run then warns and the report flags it.
+    "portfolio_allow_benchmark_substitution": False,
 }
