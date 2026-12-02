@@ -704,14 +704,54 @@ class PitResolutionError(RuntimeError):
     ----------
     failures : list[tuple[str, str, list[str]]]
         ``(bare_ticker, membership_date, candidate_descriptions)`` triples.
+    clean_start : str | None
+        The first membership-schedule date after the last failure, from which
+        every snapshot in the window resolved; ``None`` when there is none, or
+        when the schedule was not supplied (``schedule_checked=False``).
     """
 
-    def __init__(self, failures, message: str | None = None):
+    def __init__(self, failures, message: str | None = None, *,
+                 clean_start: str | None = None, schedule_checked: bool = False):
         self.failures = list(failures)
-        super().__init__(message or _format_pit_failures(self.failures))
+        self.clean_start = clean_start
+        super().__init__(message or _format_pit_failures(
+            self.failures, clean_start=clean_start, schedule_checked=schedule_checked))
 
 
-def _format_pit_failures(failures) -> str:
+def _start_date_hint(failures, clean_start: str | None, schedule_checked: bool) -> list[str]:
+    """Say which ``--start`` inside this run's window avoids every failure (#190).
+
+    The last failing date alone is not enough: a member that cannot be resolved
+    on its last membership snapshot is carried into any start snapshot before
+    the next membership change, so a start one day later still aborts. Only
+    the next schedule date is guaranteed to reproduce the clean snapshots.
+    "Or later" is not guaranteed either: a run's first snapshot is resolved on
+    its own start date, so another start can meet a gap this run never saw
+    (pit:nq100 aborts for starts 2016-04-26..2016-06-09 although a 2015 start
+    resolves).
+    """
+    if not failures:
+        return []
+    last_failure = max(str(date)[:10] for _, date, _ in failures)
+    if clean_start:
+        text = (f"Within this run's dates, every unresolvable member above falls on "
+                f"or before {last_failure}, and every membership snapshot from the "
+                f"next index change, {clean_start}, resolves: --start {clean_start} "
+                f"avoids them. A start before {clean_start} can still abort, and any "
+                f"other start is resolved on its own date, so it can hit gaps not "
+                f"listed here.")
+    elif schedule_checked:
+        text = (f"The last unresolvable date, {last_failure}, is this run's final "
+                f"membership snapshot, so this window has no later index change to "
+                f"name as a --start that is sure to avoid the abort.")
+    else:
+        text = f"The last unresolvable membership date in this run is {last_failure}."
+    return ["", text + " Known corpus gaps are listed in CLAUDE.md under "
+            "'What still aborts'."]
+
+
+def _format_pit_failures(failures, *, clean_start: str | None = None,
+                         schedule_checked: bool = False) -> str:
     """Render every unresolvable member, grouped by ticker, with its candidates."""
     by_ticker: dict[str, list] = {}
     for ticker, date, candidates in failures:
@@ -738,13 +778,8 @@ def _format_pit_failures(failures) -> str:
         else:
             lines.append("      no security with this bare ticker exists in the "
                          "parquet corpus at all.")
-    last_failure = max(str(date) for _, date, _ in failures)
+    lines += _start_date_hint(failures, clean_start, schedule_checked)
     lines += [
-        "",
-        f"Within this run's dates, every unresolvable member above falls on or "
-        f"before {last_failure}: a later --start avoids them, but an earlier or "
-        f"longer window may hit others. Known corpus gaps are listed in CLAUDE.md "
-        f"under 'What still aborts'.",
         "",
         "A security ID can be requested directly (e.g. 'CB-201601' instead of "
         "'CB') — the same remedy the parquet loader's own masking warning "
@@ -1170,5 +1205,7 @@ def resolve_schedule_to_securities(schedule, config: dict | None):
         roster_tickers,
     )
     if failures:
-        raise PitResolutionError(failures)
+        last_failure = max(str(f[1])[:10] for f in failures)
+        clean_start = next((str(d)[:10] for d, _ in schedule if str(d)[:10] > last_failure), None)
+        raise PitResolutionError(failures, clean_start=clean_start, schedule_checked=True)
     return out
