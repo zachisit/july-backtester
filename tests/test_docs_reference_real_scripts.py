@@ -17,6 +17,7 @@ nothing about whether the surrounding prose is accurate — that is not mechanic
 checkable, and pretending otherwise would make this test a place where judgement
 goes to die.
 """
+import posixpath
 import re
 import subprocess
 from pathlib import Path
@@ -34,6 +35,11 @@ SCRIPT_REF = re.compile(r"(?<![\w.\-/])((?:[\w.\-]+/)*(?:scripts|tools)/[\w/\-]+
 # they legitimately reference as missing.
 SKIP_DIRS = {".git", ".venv", "node_modules", "output", "data_cache",
              "__pycache__", ".pytest_cache", "custom_strategies", "parquet_data"}
+
+
+def _referenced_paths(text: str) -> list[str]:
+    """Script paths named in ``text``, normalised (`./scripts/x.py` -> `scripts/x.py`)."""
+    return [posixpath.normpath(p) for p in SCRIPT_REF.findall(text)]
 
 
 def _tracked_files() -> set[str]:
@@ -55,7 +61,7 @@ def test_every_documented_script_path_exists():
     missing: dict[str, list[str]] = {}
     for doc in _docs():
         text = doc.read_text(encoding="utf-8", errors="replace")
-        for path in SCRIPT_REF.findall(text):
+        for path in _referenced_paths(text):
             if path not in tracked:
                 missing.setdefault(path, []).append(str(doc.relative_to(ROOT)))
     assert not missing, (
@@ -77,6 +83,9 @@ def test_the_check_would_actually_catch_a_missing_script(tmp_path):
     assert SCRIPT_REF.findall("python3 .github/scripts/discord_release_body.py") == \
         [".github/scripts/discord_release_body.py"]
     assert SCRIPT_REF.findall("see `pkg/sub/scripts/a.py`") == ["pkg/sub/scripts/a.py"]
+    # Capturing the leading components must not turn `./scripts/x.py` into a
+    # path that can never match `git ls-files`.
+    assert _referenced_paths("run ./scripts/x.py") == ["scripts/x.py"]
 
 
 def test_it_scans_more_than_zero_docs():
