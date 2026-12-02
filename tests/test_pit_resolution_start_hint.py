@@ -32,7 +32,7 @@ def test_clean_start_is_named_as_the_safe_start():
     assert "ATGE @ 2009-06-09" in msg  # existing per-ticker listing is unchanged
 
 
-def test_failure_on_final_snapshot_says_no_later_start_helps():
+def test_failure_on_final_snapshot_names_no_start():
     msg = str(PitResolutionError([("XYZ", "2010-01-04", [])], schedule_checked=True))
     assert "2010-01-04, is this run's final membership snapshot" in msg
     assert "no later index change to name as a --start" in msg
