@@ -118,3 +118,25 @@ def test_cli_reads_stdin_and_writes_converted_utf8_stdout():
         [sys.executable, script], input="é\n| A | B | C |\n|---|---|---|\n| x | y | z |\n".encode(),
         capture_output=True, timeout=30, check=True)
     assert proc.stdout.decode("utf-8") == "é\n• **x**: y\n  ↳ *C:* z"
+
+
+def test_pipeless_gfm_table_is_converted():
+    # GFM tables need no leading/trailing pipes (Codex QA on #544).
+    body = "Intro\n\nSetting | Behavior | Compat\n--- | :-: | ---\na | b | c\n`x|y` | z |\n\nAfter"
+    assert drb.convert_tables(body) == (
+        "Intro\n\n• **a**: b\n  ↳ *Compat:* c\n• **`x|y`**: z\n\nAfter")
+
+
+def test_pipe_text_that_is_not_a_table_passes_through():
+    for body in (
+        "a | b\n---",                    # setext underline / rule, no pipe
+        "a | b | c\n--- | ---",          # separator cell count != header
+        "a | b\nplain line",             # no separator row
+        "Title\n---\n\nx | y",         # rule then a lone piped line
+    ):
+        assert drb.convert_tables(body) == body, body
+
+
+def test_table_ends_at_a_line_without_pipes():
+    body = "| A | B |\n|---|---|\n| x | y |\nNot a row.\n| C | D |"
+    assert drb.convert_tables(body) == "• **x**: y\nNot a row.\n• **C**: D"

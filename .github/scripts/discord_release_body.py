@@ -106,6 +106,27 @@ def _is_table_line(line: str) -> bool:
     return line.lstrip().startswith("|")
 
 
+def _is_row(line: str) -> bool:
+    """A table row: leading ``|``, or at least one column-separating ``|``.
+
+    GFM rows need neither a leading nor a trailing pipe (``a | b``).
+    """
+    return _is_table_line(line) or len(split_row(line)) > 1
+
+
+def _starts_pipeless_table(line: str, nxt: str | None) -> bool:
+    """A GFM table whose header has no leading pipe: ``A | B`` then ``--- | ---``.
+
+    As in GFM, the separator must match the header's cell count. That also
+    rules out a bare ``---`` (a thematic break or setext underline), which
+    splits into a single cell.
+    """
+    if nxt is None:
+        return False
+    header, sep = split_row(line), split_row(nxt)
+    return len(header) > 1 and len(sep) == len(header) and _is_separator(sep)
+
+
 def _is_separator(cells: list[str]) -> bool:
     return bool(cells) and all(_SEPARATOR_CELL.match(c.replace(" ", "")) for c in cells)
 
@@ -132,11 +153,16 @@ def _table_to_bullets(rows: list[str]) -> list[str]:
 
 
 def convert_tables(body: str) -> str:
-    """Rewrite every Markdown table in ``body`` as bullet lines."""
+    """Rewrite every Markdown table in ``body`` as bullet lines.
+
+    A table starts at a line with a leading ``|``, or at a pipeless header
+    followed by its separator row, and runs until a blank line or a line with
+    no column-separating ``|``.
+    """
     lines = body.splitlines()
     out, block = [], []
     fence = ""  # the opening fence marker while inside a fenced code block
-    for line in lines:
+    for i, line in enumerate(lines):
         m = _FENCE.match(line)
         if fence:
             out.append(line)
@@ -151,7 +177,11 @@ def convert_tables(body: str) -> str:
             fence = m.group(1)
             out.append(line)
             continue
-        if _is_table_line(line):
+        nxt = lines[i + 1] if i + 1 < len(lines) else None
+        if line.strip() and (
+                _is_table_line(line)
+                or (block and _is_row(line))
+                or _starts_pipeless_table(line, nxt)):
             block.append(line)
             continue
         if block:
