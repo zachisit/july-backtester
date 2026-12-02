@@ -115,9 +115,10 @@ The engine runs every strategy in `custom_strategies/` against SPY, prints a res
 > starts before **2014-06-28**, because the corpus has no price history for
 > `LMCK` (NQ100 2004-14) or `DISCK` (2004-05) on those dates. It also stops for
 > starts between 2016-04-26 and 2016-06-09 (`LMCA`/`LMCK`). Run with
-> `--start 2015-01-02`, for example. The error message names a `--start` that
-> avoids every member it lists. The abort is deliberate: dropping the members
-> would reintroduce survivorship bias.
+> `--start 2015-01-02`, for example. When the run's window has a later index
+> change, the error message names it as a `--start` that avoids every member it
+> lists. The abort is deliberate: dropping the members would reintroduce
+> survivorship bias.
 
 The standard S3 data sync installs the ticker-history YAML beside the Parquet
 corpus and the backtester discovers it automatically:
