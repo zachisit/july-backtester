@@ -86,10 +86,12 @@ jobs:
                 }]
               }')
 
-          # ?wait=true returns the created message, so its ID can be used to edit
-          # or delete the post through the webhook later (#543).
+          # wait=true returns the created message, so its ID can be used to edit
+          # or delete the post through the webhook later (#543). Append it with
+          # `&` if the URL already has a query (e.g. ?thread_id=...).
+          case "$DISCORD_WEBHOOK_URL" in *\?*) qs_sep='&' ;; *) qs_sep='?' ;; esac
           resp=$(curl -sf --max-time 30 -H "Content-Type: application/json" \
-                   -d "$payload" "${DISCORD_WEBHOOK_URL}?wait=true")
+                   -d "$payload" "${DISCORD_WEBHOOK_URL}${qs_sep}wait=true")
           msg_id=$(jq -r '.id // empty' <<<"$resp")
           echo "Discord message id: ${msg_id:-unknown}"
           {

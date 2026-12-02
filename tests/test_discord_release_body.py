@@ -140,3 +140,11 @@ def test_pipe_text_that_is_not_a_table_passes_through():
 def test_table_ends_at_a_line_without_pipes():
     body = "| A | B |\n|---|---|\n| x | y |\nNot a row.\n| C | D |"
     assert drb.convert_tables(body) == "• **x**: y\nNot a row.\n• **C**: D"
+
+
+def test_fence_closes_only_on_a_bare_marker():
+    # A closing fence may have only whitespace after it, so "```example" inside
+    # a block is content and the table-like line after it stays code.
+    body = "```\n```example\n| a | b |\n|---|---|\n```  \n| H | I |\n|---|---|\n| x | y |"
+    assert drb.convert_tables(body) == (
+        "```\n```example\n| a | b |\n|---|---|\n```  \n• **x**: y")

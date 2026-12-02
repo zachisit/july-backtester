@@ -166,8 +166,10 @@ def convert_tables(body: str) -> str:
         m = _FENCE.match(line)
         if fence:
             out.append(line)
-            # Closes on the same character, at least as long as the opener.
-            if m and m.group(1)[0] == fence[0] and len(m.group(1)) >= len(fence):
+            # Closes on the same character, at least as long as the opener, with
+            # only whitespace after it (```` ```example ```` is content).
+            if (m and m.group(1)[0] == fence[0] and len(m.group(1)) >= len(fence)
+                    and not line[m.end():].strip()):
                 fence = ""
             continue
         if m:
