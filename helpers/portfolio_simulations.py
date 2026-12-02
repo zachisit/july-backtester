@@ -660,19 +660,18 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
     # instrument reproduces the engine's prior arithmetic byte-for-byte (see
     # helpers/instruments.py); futures branch on margin_mode / integer_units.
     instruments = {sym: _inst.resolve_instrument(sym, CONFIG) for sym in portfolio_data}
-    # A cash_full instrument debits full notional at entry through
-    # margin_required (which applies point_value), but every cash_full long
-    # exit credits shares * exit_price with no multiplier. point_value != 1
-    # on cash_full therefore leaks cash on every round trip ($100 quote,
-    # point_value 2.5: a flat trade ended at $39,972 instead of $99,960).
-    # Reject the setting rather than price one side of it (#510 review).
-    _bad_pv = sorted(s for s, i in instruments.items()
-                     if i.margin_mode == _inst.CASH_FULL and i.point_value != 1.0)
-    if _bad_pv:
+    # cash_full LONGS price point_value on entry, exits and marks. The cash_full
+    # SHORT entry still budgets and reserves collateral as shares * price with
+    # no multiplier, so point_value != 1 shorts stay rejected (#510 W2, #525 C1).
+    _bad_pv_short = sorted(
+        s for s, i in instruments.items()
+        if i.margin_mode == _inst.CASH_FULL and i.point_value != 1.0
+        and s in signals and (signals[s] == -2).any())
+    if _bad_pv_short:
         raise ValueError(
             "point_value != 1 is not supported for cash_full (cash-funded) "
-            f"instruments: {', '.join(_bad_pv)}. Use point_value 1.0, or an "
-            "initial_margin (futures) instrument for a multiplier.")
+            f"SHORT entries: {', '.join(_bad_pv_short)}. Longs are supported; "
+            "use an initial_margin (futures) instrument to short a multiplier.")
 
     cash = initial_capital
     reserved_margin = 0.0  # initial margin reserved by open futures positions (buying-power)
@@ -734,8 +733,9 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
             reserved_margin -= pos.get('margin', 0.0)
             net_pnl = gross_pnl - (2 * commission)
         else:
-            cash += (pos['shares'] * exit_price) - commission
-            net_pnl = ((exit_price - pos['entry_price']) * pos['shares']) - (2 * commission)
+            # Credit at the entry debit's scale: margin_required applies point_value.
+            cash += _inst.market_value(_exit_inst, pos['shares'], exit_price) - commission
+            net_pnl = ((exit_price - pos['entry_price']) * pos['shares'] * _exit_inst.point_value) - (2 * commission)
         cumulative_profit += net_pnl
         duration = _hold_duration_days(pos['entry_date'], exit_date)
         position_value = _inst.notional(_exit_inst, pos['shares'], pos['entry_price'])
@@ -1159,9 +1159,9 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                 reserved_margin -= pos.get('margin', 0.0)
                 net_pnl = gross_pnl - (2 * commission)
             else:
-                net_pnl = ((exit_price - pos['entry_price']) * pos['shares']) - (2 * commission)
+                net_pnl = ((exit_price - pos['entry_price']) * pos['shares'] * _dl_inst.point_value) - (2 * commission)
                 # Realised proceeds return to cash (delisting is a real liquidation).
-                cash += (pos['shares'] * exit_price) - commission
+                cash += _inst.market_value(_dl_inst, pos['shares'], exit_price) - commission
             _initial_sl = pos.get('initial_stop_loss_level')
             if pd.notna(_initial_sl) and _initial_sl > 0 and _initial_sl < pos['entry_price']:
                 _initial_risk_per_share = pos['entry_price'] - _initial_sl
@@ -1383,8 +1383,8 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                         pos['margin'] = pos.get('margin', 0.0) - _prel
                         _pnet = _pgross - (2 * _pcomm)
                     else:
-                        cash += (_pexit_shares * _pexit) - _pcomm
-                        _pnet = ((_pexit - pos['entry_price']) * _pexit_shares) - (2 * _pcomm)
+                        cash += _inst.market_value(_pinst, _pexit_shares, _pexit) - _pcomm
+                        _pnet = ((_pexit - pos['entry_price']) * _pexit_shares * _pinst.point_value) - (2 * _pcomm)
                     cumulative_profit += _pnet
                     trade_counter += 1
                     _ptdf = portfolio_data[symbol].loc[pos['entry_date']:date]
@@ -1492,8 +1492,9 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                 reserved_margin -= pos.get('margin', 0.0)
                 net_pnl = gross_pnl - (2 * commission)
             else:
-                cash += (pos['shares'] * exit_price) - commission
-                net_pnl = ((exit_price - pos['entry_price']) * pos['shares']) - (2 * commission)
+                # Credit at the entry debit's scale: margin_required applies point_value.
+                cash += _inst.market_value(_exit_inst, pos['shares'], exit_price) - commission
+                net_pnl = ((exit_price - pos['entry_price']) * pos['shares'] * _exit_inst.point_value) - (2 * commission)
             cumulative_profit += net_pnl
             duration = _hold_duration_days(pos['entry_date'], exit_date)
             position_value = _inst.notional(_exit_inst, pos['shares'], pos['entry_price'])
@@ -2830,7 +2831,8 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                 if inst.margin_mode != _inst.INITIAL_MARGIN:
                     capital_needed = _inst.margin_required(inst, shares, entry_price)
                     if capital_needed > _bp:
-                        shares = _bp / entry_price
+                        # Per-unit cost carries point_value (== entry_price at pv 1).
+                        shares = _bp / _inst.margin_required(inst, 1, entry_price)
                         _sizing_diag.record("clamped_by_cash", symbol)
 
                 # --- VOLUME-BASED LIQUIDITY FILTER ---
