@@ -4,6 +4,8 @@ tables."""
 
 import importlib.util
 import os
+import subprocess
+import sys
 
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _spec = importlib.util.spec_from_file_location(
@@ -106,3 +108,13 @@ def test_unmatched_backtick_does_not_swallow_the_row():
     # still split cells.
     assert drb.split_row("| it's `x | y | z |") == ["it's `x", "y", "z"]
     assert drb.split_row("| ``a` | b |") == ["``a`", "b"]
+
+
+def test_cli_reads_stdin_and_writes_converted_utf8_stdout():
+    # The workflow pipes the release body through the script, so exercise that
+    # path (stdin -> stdout, non-ASCII output) rather than only the functions.
+    script = os.path.join(_ROOT, ".github", "scripts", "discord_release_body.py")
+    proc = subprocess.run(
+        [sys.executable, script], input="é\n| A | B | C |\n|---|---|---|\n| x | y | z |\n".encode(),
+        capture_output=True, timeout=30, check=True)
+    assert proc.stdout.decode("utf-8") == "é\n• **x**: y\n  ↳ *C:* z"
