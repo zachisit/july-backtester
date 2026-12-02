@@ -315,3 +315,34 @@ class TestCashPreClampScalesByPointValue:
         assert trade["Shares"] == pytest.approx(CASH / (P * pv + CV), rel=1e-12)
         assert trade["Shares"] * P * pv + trade["Shares"] * CV <= CASH
         _assert_books_close(result)
+
+
+# --------------------------------------------------------------------------
+class TestPointValueMustBeFinitePositive:
+    """#525 review (Whiz): pv=-2.5 turned a +$2,490 winner into a $2,510 loss,
+    and pv=0 opened a position with zero purchase value. A point_value that is
+    not a finite number > 0 is now refused when the instrument is resolved."""
+
+    @pytest.mark.parametrize("pv", [-2.5, 0, 0.0, float("nan"), float("inf"), -float("inf"), True, "2.5"])
+    def test_bad_point_value_rejected(self, frictionless, monkeypatch, pv):
+        monkeypatch.setitem(CONFIG, "instruments", {
+            "default_asset_class": "equity",
+            "overrides": {"T": {"point_value": pv, "commission_value": CV}}})
+        with pytest.raises(ValueError, match="point_value for T must be a finite number > 0"):
+            _run([_bar(P), _bar(P), _bar(110.0), _bar(110.0), _bar(110.0)], [0, 1, 0, -1, 0])
+
+    def test_bad_futures_point_value_rejected(self, frictionless, monkeypatch):
+        monkeypatch.setitem(CONFIG, "instruments", {
+            "default_asset_class": "equity",
+            "overrides": {"T": {"asset_class": "future", "point_value": -20.0,
+                                "commission_value": 1.0, "initial_margin_pct": 0.1}}})
+        with pytest.raises(ValueError, match="finite number > 0"):
+            _run([_bar(P)] * 6, [0, 1, 0, 0, -1, 0])
+
+    def test_whiz_positive_case_unchanged(self, frictionless):
+        # 100-unit long $100 -> $110 at pv 2.5: +$2,500 gross, +$2,490 after fees.
+        import numpy as np
+        for pv in (2.5, np.float64(2.5), 5):
+            from helpers import instruments as _inst
+            cfg = {"instruments": {"overrides": {"T": {"point_value": pv}}}}
+            assert _inst.resolve_instrument("T", cfg).point_value == pv
