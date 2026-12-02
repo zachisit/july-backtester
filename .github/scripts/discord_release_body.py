@@ -35,39 +35,64 @@ _SEPARATOR_CELL = re.compile(r"^:?-+:?$")
 _FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
 
 
+def _code_span_mask(text: str) -> list[bool]:
+    """Mark which characters of ``text`` lie inside an inline code span.
+
+    As in GFM, a span opens at a run of N backticks and closes at the next run
+    of exactly N; a run with no matching closer is literal text.
+    """
+    mask = [False] * len(text)
+    i = 0
+    while i < len(text):
+        if text[i] != "`":
+            i += 1
+            continue
+        j = i
+        while j < len(text) and text[j] == "`":
+            j += 1
+        run, k = j - i, j
+        close = -1
+        while k < len(text):
+            if text[k] == "`":
+                m = k
+                while m < len(text) and text[m] == "`":
+                    m += 1
+                if m - k == run:
+                    close = m
+                    break
+                k = m
+            else:
+                k += 1
+        if close < 0:  # unmatched: literal backticks, not a span
+            i = j
+            continue
+        for q in range(i, close):
+            mask[q] = True
+        i = close
+    return mask
+
+
 def split_row(line: str) -> list[str]:
     """Split a Markdown table row into stripped cells.
 
-    A ``|`` inside an inline code span (including double-backtick spans) or escaped as ``\\|`` is part of the cell, not a
-    column boundary.
+    A ``|`` inside an inline code span (including double-backtick spans) or
+    escaped as ``\\|`` is part of the cell, not a column boundary. An unmatched
+    backtick is literal and does not swallow the rest of the row.
     """
     text = line.strip()
     if text.startswith("|"):
         text = text[1:]
     if text.endswith("|") and not text.endswith("\\|"):
         text = text[:-1]
-    cells, current, code_run, i = [], [], 0, 0
+    in_code = _code_span_mask(text)
+    cells, current, i = [], [], 0
     while i < len(text):
         ch = text[i]
         if ch == "\\" and i + 1 < len(text) and text[i + 1] == "|":
             current.append("|")
             i += 2
             continue
-        if ch == "`":
-            # A code span opens with a run of N backticks and closes only at a
-            # run of exactly N, so measure the whole run.
-            j = i
-            while j < len(text) and text[j] == "`":
-                j += 1
-            run = j - i
-            if code_run == 0:
-                code_run = run
-            elif run == code_run:
-                code_run = 0
-            current.append(text[i:j])
-            i = j
-            continue
-        if ch == "|" and not code_run:
+        if ch == "|" and not in_code[i]:
             cells.append("".join(current).strip())
             current = []
         else:

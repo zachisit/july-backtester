@@ -99,3 +99,10 @@ def test_tables_inside_fenced_code_blocks_are_left_alone():
 
 def test_multi_backtick_code_span_keeps_its_pipe():
     assert drb.split_row("| ``a|b`` | `c` | ``d`e|f`` |") == ["``a|b``", "`c`", "``d`e|f``"]
+
+
+def test_unmatched_backtick_does_not_swallow_the_row():
+    # GFM: a backtick run with no matching closer is literal, so later pipes
+    # still split cells.
+    assert drb.split_row("| it's `x | y | z |") == ["it's `x", "y", "z"]
+    assert drb.split_row("| ``a` | b |") == ["``a`", "b"]
