@@ -2,6 +2,7 @@
 """Where #509's split history comes from: the corpus ``_splits.json`` (parquet
 runs) or Polygon's split reference (Polygon runs, cached). No network."""
 import json
+import math
 import os
 import sys
 import time
@@ -48,7 +49,8 @@ def _corpus(tmp_path, doc=None, stems=("AAA", "BBB", "CCC", "WB-200812"),
             entry = (doc.get("files") or {}).get(stem) or {"events": []}
             evs = [(e["ex"], e["split_to"] / e["split_from"]) for e in entry["events"]]
             ex, ratio = se.latest_split(evs) or (None, 1.0)      # None: the no-split stamp
-            _set_stamp(tmp_path / f"{stem}.parquet", {"security": stem, "ex": ex, "ratio": ratio})
+            _set_stamp(tmp_path / f"{stem}.parquet", {"security": stem, "ex": ex, "ratio": ratio,
+                                                      "n": len(evs), "cum": math.prod(r for _, r in evs)})
     for stem, stamp in (stamps or {}).items():
         _set_stamp(tmp_path / f"{stem}.parquet", stamp)
     return str(tmp_path)
@@ -308,8 +310,12 @@ def test_direct_stems_skip_the_parquet_resolver(tmp_path, monkeypatch):
 
 # --- the split stamp: each file's own basis must match _splits.json (data #66) ---
 
-def _st(sid, ex, ratio):
-    return {"security": sid, "ex": ex, "ratio": ratio}
+def _st(sid, ex, ratio, n=None, cum=None):
+    if ex is None:
+        return {"security": sid, "ex": None, "ratio": ratio, "n": 0 if n is None else n,
+                "cum": 1.0 if cum is None else cum}
+    return {"security": sid, "ex": ex, "ratio": ratio, "n": 1 if n is None else n,
+            "cum": ratio if cum is None else cum}
 
 
 def test_matching_stamps_use_the_file(tmp_path, caplog):
@@ -338,8 +344,11 @@ def test_a_stamp_ahead_falls_back(tmp_path, caplog):
 
 
 @pytest.mark.parametrize("stamp", [
-    {"security": "WB-200812", "ex": None, "ratio": 2.0},
-    {"security": "WB-200812", "ex": None, "ratio": True},
+    {"security": "WB-200812", "ex": None, "ratio": 2.0, "n": 0, "cum": 1.0},
+    {"security": "WB-200812", "ex": None, "ratio": True, "n": 0, "cum": 1.0},
+    {"security": "WB-200812", "ex": None, "ratio": 1.0, "n": 1, "cum": 1.0},
+    {"security": "WB-200812", "ex": None, "ratio": 1.0, "n": 0, "cum": 2.0},
+    {"security": "WB-200812", "ex": None, "ratio": 1.0},             # no n / cum
     {"security": "WB-200812", "ex": None},
 ])
 def test_a_malformed_no_split_stamp_falls_back(tmp_path, stamp):
@@ -385,7 +394,7 @@ def test_no_stamp_falls_back(tmp_path, caplog):
 def test_a_no_split_stamp_with_events_falls_back(tmp_path, caplog):
     d = _corpus(tmp_path, _DOC, stamps={"AAA": _st("AAA", None, 1.0)})
     assert "AAA" not in se.corpus_split_events(["AAA"], d)
-    assert "verified split-free" in caplog.text
+    assert "no split recorded" in caplog.text
 
 
 @pytest.mark.parametrize("stamp", [
@@ -603,7 +612,7 @@ def test_the_stamp_is_the_one_the_bars_were_loaded_with(tmp_path, monkeypatch, c
         {"ex": "2025-01-02", "split_from": 10, "split_to": 1},
         {"ex": "2026-12-04", "split_from": 1, "split_to": 2}]}}}
     (tmp_path / "_splits.json").write_text(json.dumps(newer))
-    _set_stamp(tmp_path / "AAA.parquet", _st("AAA", "2026-12-04", 2.0))
+    _set_stamp(tmp_path / "AAA.parquet", _st("AAA", "2026-12-04", 2.0, n=2, cum=0.2))
     assert "AAA" not in se.corpus_split_events(["AAA"], d)
     assert "stamp behind" in caplog.text
     # Reloaded: the bars are now the new ones, and so is the stamp.
@@ -656,3 +665,60 @@ def test_an_index_cache_hit_records_no_basis_and_attrs_are_not_kept(cache_dir, m
     out = poly.get_price_data("AAA", "2024-01-01", "2024-01-10", _price_cfg())
     assert poly.price_basis_day("AAA") is not None
     assert "cache_mtime" not in out.attrs
+
+
+
+def test_a_lowercase_symbol_uses_the_stamp_its_bars_were_loaded_with(tmp_path, monkeypatch, caplog):
+    # QA session 15: on a case-insensitive filesystem the loader may open
+    # aaa.parquet while the reader lists AAA.parquet; one key for both.
+    from services import parquet_service as ps
+    monkeypatch.setattr(ps, "_LOADED_SPLIT_STAMPS", {})
+    d = _corpus(tmp_path, _DOC)
+    ps._note_loaded_split_stamp(os.path.join(d, "aaa.parquet") if os.path.exists(os.path.join(d, "aaa.parquet"))
+                                else os.path.join(d, "AAA.parquet"), os.stat(os.path.join(d, "AAA.parquet")))
+    assert ps.loaded_split_stamp(os.path.join(d, "AAA.parquet"))[0]
+    assert ps.loaded_split_stamp(os.path.join(d, "aaa.parquet"))[0]
+    assert ps._stamp_key(os.path.join(d, "aaa.parquet")) == ps._stamp_key(os.path.join(d, "AAA.parquet"))
+    # A sync after the load: a newer stamp and file. The loaded stamp decides.
+    newer = {**_DOC, "through": "2026-12-05", "files": {**_DOC["files"], "AAA": {"events": [
+        {"ex": "2025-01-02", "split_from": 10, "split_to": 1},
+        {"ex": "2026-12-04", "split_from": 1, "split_to": 2}]}}}
+    (tmp_path / "_splits.json").write_text(json.dumps(newer))
+    _set_stamp(tmp_path / "AAA.parquet", _st("AAA", "2026-12-04", 2.0))
+    assert "aaa" not in se.corpus_split_events(["aaa"], d)
+    assert "stamp behind" in caplog.text
+
+
+
+def test_an_earlier_split_listed_later_falls_back(tmp_path, caplog):
+    # data #66 QA session 2: Polygon back-lists a split before the latest one.
+    # The latest ex and ratio are the same; the count and product are not.
+    doc = {**_DOC, "known_since_coverage": [], "known": ["AAA"], "files": {"AAA": {"events": [
+        {"ex": "2014-06-09", "split_from": 1, "split_to": 7},
+        {"ex": "2025-01-02", "split_from": 10, "split_to": 1}]}}}
+    d = _corpus(tmp_path, doc, stamps={"AAA": _st("AAA", "2025-01-02", 0.1)})   # stamped before 2014 was listed
+    assert "AAA" not in se.corpus_split_events(["AAA"], d)
+    assert "stamp different" in caplog.text
+    _set_stamp(tmp_path / "AAA.parquet", _st("AAA", "2025-01-02", 0.1, n=2, cum=0.7))
+    assert se.corpus_split_events(["AAA"], d)["AAA"]["events"] == [("2014-06-09", 7.0), ("2025-01-02", 0.1)]
+    # A revised earlier ratio (same count): the product differs.
+    _set_stamp(tmp_path / "AAA.parquet", _st("AAA", "2025-01-02", 0.1, n=2, cum=0.3))
+    assert "AAA" not in se.corpus_split_events(["AAA"], d)
+
+
+@pytest.mark.parametrize("bad", [{"n": True}, {"n": 1.0}, {"cum": "0.1"}, {"cum": None}, {"n": None}])
+def test_a_stamp_with_a_bad_count_or_product_falls_back(tmp_path, bad):
+    d = _corpus(tmp_path, _DOC, stamps={"AAA": {**_st("AAA", "2025-01-02", 0.1), **bad}})
+    assert "AAA" not in se.corpus_split_events(["AAA"], d)
+
+
+@pytest.mark.parametrize("stamp", [
+    {"security": "AAA", "ex": "2025-01-02", "ratio": 0.2, "n": 2, "cum": 0.7},   # only the latest ratio wrong
+    {"security": "AAA", "ex": "2025-01-02", "ratio": 0.1, "n": 3, "cum": 0.7},   # only the count wrong
+])
+def test_each_stamp_field_is_checked_on_its_own(tmp_path, stamp):
+    doc = {**_DOC, "known_since_coverage": [], "known": ["AAA"], "files": {"AAA": {"events": [
+        {"ex": "2014-06-09", "split_from": 1, "split_to": 7},
+        {"ex": "2025-01-02", "split_from": 10, "split_to": 1}]}}}
+    d = _corpus(tmp_path, doc, stamps={"AAA": stamp})
+    assert "AAA" not in se.corpus_split_events(["AAA"], d)

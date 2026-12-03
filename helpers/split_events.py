@@ -26,6 +26,9 @@ Sources, by ``data_provider``:
   disagree. Those fall back, each on its own; the rest are used. (The file's
   ``corpus_last_session`` is not checked: one corpus-wide SPY date cannot say
   which files a partial sync updated, and it does not change over a weekend.)
+  A security verified never to have split carries an explicit no-split stamp;
+  a file with NO stamp has an unknown basis and falls back too, so an
+  unstamped corpus gives no history for any security.
 * ``polygon`` with ``price_adjustment="total_return"`` (Polygon's
   ``adjusted=true`` bars) -- Polygon's ``/v3/reference/splits`` per symbol,
   cached with the price cache's TTL (:func:`services.polygon_service.get_splits`).
@@ -120,9 +123,11 @@ def _coverage_fields(path: str):
 
 
 #: Parquet key-value metadata key of a corpus file's split stamp (data repo
-#: ``scripts/split_stamp.py``): ``{"security", "ex", "ratio"}`` of the latest
-#: split its stored bars are adjusted for, ``"ex": null`` (ratio 1) for bars
-#: verified to have no split. No key = unknown.
+#: ``scripts/split_stamp.py``): ``{"security", "ex", "ratio", "n", "cum"}`` for
+#: the split events its stored bars are adjusted for (the latest ex-date and
+#: its ratio, the number of events, the product of all their ratios);
+#: ``"ex": null, "ratio": 1, "n": 0, "cum": 1`` when none is recorded. No key =
+#: unknown.
 STAMP_KEY = b"july.split_basis"
 
 
@@ -161,19 +166,27 @@ def stamp_mismatch(sid: str, events, stamp) -> str | None:
         return "its file changed while its bars were being loaded"
     if stamp is None:
         return "no split stamp (its split basis is unknown)"
-    ex, ratio = stamp.get("ex"), stamp.get("ratio")
+    ex, ratio, n, cum = (stamp.get(k) for k in ("ex", "ratio", "n", "cum"))
+
+    def _num(v):
+        return isinstance(v, (int, float)) and not isinstance(v, bool)
     if str(stamp.get("security", "")).upper() != sid or not (ex is None or isinstance(ex, str)) \
-            or isinstance(ratio, bool) or not isinstance(ratio, (int, float)) \
-            or (ex is None and ratio != 1):
+            or not (_num(ratio) and _num(cum) and isinstance(n, int) and not isinstance(n, bool)) \
+            or (ex is None and (ratio != 1 or n != 0 or cum != 1)):
         return f"its split stamp is not this security's ({stamp!r})"
     if ex is None:
         return None if want is None else \
-            f"stamp behind: its bars are verified split-free, _splits.json's latest split is {want[0]}"
+            f"stamp behind: no split recorded for its bars, _splits.json's latest split is {want[0]}"
     if want is None:
         return f"stamp ahead: its bars are adjusted for a {ex} split _splits.json does not list"
     if ex != want[0] or not math.isclose(ratio, want[1], rel_tol=1e-9):
         side = "behind" if ex < want[0] else "ahead" if ex > want[0] else "different"
         return f"stamp {side}: its bars are on the {ex} split, _splits.json's latest is {want[0]}"
+    want_cum = math.prod(r for _, r in events)
+    if n != len(events) or not math.isclose(cum, want_cum, rel_tol=1e-9):
+        # An earlier split listed (or revised) after the bars were stamped.
+        return (f"stamp different: its bars reflect {n} split(s) (product {cum:.6g}), "
+                f"_splits.json lists {len(events)} (product {want_cum:.6g})")
     return None
 
 

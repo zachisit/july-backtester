@@ -304,8 +304,12 @@ _LOADED_SPLIT_STAMPS: dict = {}
 CHANGED_WHILE_LOADED = "changed while loaded"
 
 
-def _stamp_key(path: str) -> str:
-    return os.path.normcase(os.path.abspath(path))
+def _stamp_key(path: str) -> tuple[str, str]:
+    """The directory plus the UPPER-cased file name: on a case-insensitive
+    filesystem the loader may open ``aaa.parquet`` while the reader lists the
+    file as ``AAA.parquet`` (corpus stems are compared case-insensitively)."""
+    full = os.path.abspath(path)
+    return os.path.normcase(os.path.dirname(full)), os.path.basename(full).upper()
 
 
 def _note_loaded_split_stamp(path: str, stat_before) -> None:
