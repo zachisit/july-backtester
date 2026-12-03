@@ -27,6 +27,23 @@ def _hold_duration_days(entry_dt, exit_dt):
     return int(total_days) if float(total_days).is_integer() else round(total_days, 4)
 
 
+def _whole_units(inst, sizing_method):
+    """True when a cash clamp must land on whole units (#507).
+
+    Mirrors how the sized path decides it: integer-unit instruments go
+    through ``round_units`` and ``fixed_risk`` floors in the sizer (#501).
+    Every other equity method returns a fractional count by design.
+    """
+    return bool(inst.integer_units) or sizing_method == "fixed_risk"
+
+
+def _clamp_units(units, whole):
+    """Floor a cash-clamped count to whole units when ``whole``. The 1e-9
+    matches ``_fixed_risk``'s tolerance so ``3 * p / p`` stays 3; any float
+    overshoot is removed by the caller's one-unit step-down."""
+    return float(max(0.0, np.floor(units + 1e-9))) if whole else units
+
+
 def _equity_contribution(inst, pos, close, side="long"):
     """A position's contribution to account equity, honouring its margin mode.
 
@@ -2241,9 +2258,17 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                         continue
                     if _s_bp / _s_unit_budget < shares:
                         _sizing_diag.record("clamped_by_cash", symbol)
-                    shares = min(shares, _s_bp / _s_unit_budget)
-                    while shares * _s_budget_price + _inst.commission(inst_se, shares) > _s_bp:
-                        shares = float(np.nextafter(shares, 0.0))
+                    # #507: a clamped count keeps the method's unit rule
+                    # (whole shares under fixed_risk), as on the long leg.
+                    _s_whole = _whole_units(inst_se, _s_eq_sizing_method)
+                    _s_cash_whole = False   # cash bound under the whole-unit rule
+                    if _s_bp / _s_unit_budget < shares:
+                        shares = _clamp_units(_s_bp / _s_unit_budget, _s_whole)
+                        _s_cash_whole = _s_whole
+                    while (shares > 0 and shares * _s_budget_price
+                           + _inst.commission(inst_se, shares) > _s_bp):
+                        shares = ((shares - 1.0) if _s_whole
+                                  else float(np.nextafter(shares, 0.0)))
                     if shares <= 0:
                         _cand(symbol, "short", sig_date, False,
                               "zero_size" if _s_sized_zero else "cash")
@@ -2261,6 +2286,14 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                                 continue
                             if _s_max_shares < shares:
                                 _sizing_diag.record("clamped_by_adv", symbol)
+                                # #507 review: keep a cash-bound whole-unit
+                                # count whole through the ADV cut; 0 whole
+                                # units is an ADV refusal (mirror of long).
+                                if _s_cash_whole:
+                                    _s_max_shares = _clamp_units(_s_max_shares, True)
+                                    if _s_max_shares <= 0:
+                                        _cand(symbol, "short", sig_date, False, "adv")
+                                        continue
                             shares = min(shares, _s_max_shares)
 
                     # Market impact: a short SALE fills LOWER as size grows
@@ -2761,6 +2794,7 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                 shares = shares * _size_mult
                 _sized_zero = not (shares > 0)   # sizing itself declined (e.g. no stop distance)
                 _adv_cut = False                  # the ADV cap reduced this order
+                _cash_whole = False               # cash bound under the whole-unit rule (#507)
 
                 # risk_pct_capped and fixed_contracts already answer in UNITS
                 # (contracts/shares); the other four return equity-equivalent
@@ -2827,7 +2861,10 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                     capital_needed = _inst.margin_required(inst, shares, entry_price)
                     if capital_needed > _bp:
                         # Per-unit cost carries point_value (== entry_price at pv 1).
-                        shares = _bp / _inst.margin_required(inst, 1, entry_price)
+                        # #507: keep the method's unit rule through the clamp.
+                        _cash_whole = _whole_units(inst, sizing_method)
+                        shares = _clamp_units(
+                            _bp / _inst.margin_required(inst, 1, entry_price), _cash_whole)
                         _sizing_diag.record("clamped_by_cash", symbol)
 
                 # --- VOLUME-BASED LIQUIDITY FILTER ---
@@ -2843,6 +2880,16 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                         if max_shares_allowed < shares:
                             _sizing_diag.record("clamped_by_adv", symbol)
                             _adv_cut = True
+                            # #507 review: once cash has bound a whole-unit
+                            # count, the ADV cut must not hand back a fraction
+                            # (1 share -> 0.5). Floor it; 0 whole units is an
+                            # ADV refusal. ADV-only cuts keep their size.
+                            if _cash_whole:
+                                max_shares_allowed = _clamp_units(
+                                    max_shares_allowed, True)
+                                if max_shares_allowed <= 0:
+                                    _cand(symbol, "long", signal_date, False, "adv")
+                                    continue
                         shares = min(shares, max_shares_allowed)
 
                 # --- VOLUME-BASED MARKET IMPACT ---
@@ -2906,29 +2953,33 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                     total_cost = _entry_cost(shares)
                     if total_cost > _bp:
                         _sizing_diag.record("clamped_by_cash", symbol)
-                        # Largest size the cash covers, from the per-unit cost.
+                        # Largest size the cash covers, from the per-unit cost
+                        # (#496 instrument cost helpers).
                         _unit_cost = _entry_cost(1.0)
-                        # Re-apply the instrument's rounding rule to the clamped
-                        # size: round_units ran above on the pre-clamp size, so
-                        # an integer_units override was left fractional here
-                        # (999.50025 shares at $100 + $0.05). Identity for
-                        # fractional-unit equities.
-                        shares = (_inst.round_units(inst, _bp / _unit_cost)
+                        # Whole units when the instrument is integer-unit (#510
+                        # review W1) or the method is (fixed_risk, #507), so the
+                        # clamp cannot hand back a fractional size and leftover
+                        # cash can still fund a cheaper later candidate on this
+                        # bar. Identity for fractional-unit methods.
+                        _whole = _whole_units(inst, sizing_method)
+                        shares = (_clamp_units(_bp / _unit_cost, _whole)
                                   if _unit_cost > 0 else 0.0)
-                        if shares <= 0:  # Cannot afford even a fraction of a share
+                        if shares <= 0:  # Cannot afford even a fraction (or one whole unit)
                             _cand(symbol, "long", signal_date, False, "cash")
                             continue
                         total_cost = _entry_cost(shares)
                         # Division followed by separate notional/fee products can
                         # round a fully affordable trade a few ULPs above cash
                         # (#488). Step down to a representable size that really
-                        # fits, rather than rejecting the entire entry or overdrawing.
-                        # Whole-unit instruments step down one unit, as the
-                        # futures branch does, so the size stays whole.
-                        while total_cost > _bp:
-                            shares = (shares - 1.0 if inst.integer_units
+                        # fits (one whole unit at a time under the whole-unit
+                        # rule), rather than rejecting the entire entry or overdrawing.
+                        while total_cost > _bp and shares > 0:
+                            shares = (shares - 1.0 if _whole
                                       else float(np.nextafter(shares, 0.0)))
                             total_cost = _entry_cost(shares)
+                        if shares <= 0:
+                            _cand(symbol, "long", signal_date, False, "cash")
+                            continue
                     can_afford = _bp >= total_cost and shares > 0.001
 
                 # Final check: Ensure we can afford the trade and it's a meaningful size
