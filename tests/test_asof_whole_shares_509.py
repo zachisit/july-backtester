@@ -504,7 +504,8 @@ def test_a_cash_funded_futures_override_is_still_futures():
     assert "zero_size_adjusted_scale" not in _reasons(res)
 
 
-def test_hourly_run_fills_the_evening_before_a_split_on_the_pre_split_scale():
+@pytest.mark.parametrize("tf, mult", [("H", 1), ("MIN", 5)])
+def test_hourly_run_fills_the_evening_before_a_split_on_the_pre_split_scale(tf, mult):
     # timeframe "H", UTC bars. The fill is the 19:00 ET bar of 2024-01-09
     # (00:00 UTC on the 10th); the 1:10 reverse split executes on the 10th,
     # so at the fill the adjusted $300 traded at $30: 5,000 / 30 = 166 real
@@ -514,7 +515,20 @@ def test_hourly_run_fills_the_evening_before_a_split_on_the_pre_split_scale():
                            tz="UTC", name="Datetime")
     res = _run({"REV": _flat(300.0, idx=idx)}, {"REV": [0, 1, 0, 0, 0, 0]},
                split_events={"REV": {"events": [("2024-01-10", 0.1)], "from": None}},
-               timeframe="H", timeframe_multiplier=1)
+               timeframe=tf, timeframe_multiplier=mult)
     t, = res["trade_log"]
     assert t["EntryDate"].startswith("2024-01-10T00:00")
     assert t["Shares"] * 10 == pytest.approx(166.0)
+
+
+@pytest.mark.parametrize("signal", [1, -2], ids=["long", "short"])
+def test_an_integer_unit_floor_refusal_is_counted(signal):
+    # An equity integer_units override under "fixed": 10% of 100,000 at an
+    # adjusted $27,000 floors to 0 whole adjusted units; a source was
+    # consulted with no history for REV: counted (OK trades for a result).
+    over = {"instruments": {"overrides": {"REV": {"integer_units": True}}}}
+    res = _run({"OK": _flat(50.0), "REV": _flat(27_000.0)},
+               {"OK": [1, 0, 0, 0, 0, 0], "REV": [signal, 0, 0, 0, 0, 0]},
+               split_events={}, position_sizing_method="fixed", **over)
+    assert "REV" not in [t["Symbol"] for t in res["trade_log"]]
+    assert _diag(res, "zero_size_adjusted_scale") == 1

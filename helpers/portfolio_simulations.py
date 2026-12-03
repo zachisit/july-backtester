@@ -984,7 +984,7 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
         (#509), or ``None`` when no as-traded price is known. Sources: the
         strategy's raw Low at the signal bar (``raw_low`` / ``Low_raw``, which
         wins) and the symbol's split history (``split_events``)."""
-        # Splits are a cash-funded (equity) concept: a back-adjusted futures
+        # Splits are an equity concept: a back-adjusted futures
         # series' raw/adjusted ratio is a roll offset, not a share scale.
         if not _splits_apply(instruments[symbol]):
             return None
@@ -2458,7 +2458,10 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                     # clamp and ADV cap, as the long path rounds after its cap
                     # (#525). Flooring only shrinks the size, so it still fits;
                     # identity for fractional units (QA on #530).
+                    _s_pre_round = shares
                     shares = _round_units_traded(inst_se, shares, _s_scale)
+                    if inst_se.integer_units and _s_flag_adj and _s_pre_round > 0 and shares <= 0:
+                        _sizing_diag.record("zero_size_adjusted_scale", symbol)
                     # Match the cash-long minimum meaningful equity size.
                     if shares * (_s_scale or 1.0) <= 0.001:
                         _cand(symbol, "short", sig_date, False,
@@ -2669,7 +2672,7 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                 _scale = (_entry_scale(symbol, df, signal_date, date)
                           if _whole_units(instruments[symbol], sizing_method) else None)
                 # A refusal by an adjusted-scale whole-unit floor, where a split
-                # history was consulted for a cash-funded name (#509).
+                # history was consulted for an equity (#509).
                 _flag_adj = (_scale is None and split_events is not None
                              and _splits_apply(instruments[symbol]))
                 if sizing_method == "fixed_risk":
@@ -3067,7 +3070,10 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                         entry_impact_bps = round(impact_additional * 10000, 1)
 
                 # Integer contracts for futures; fractional shares pass through for equities.
+                _pre_round = shares
                 shares = _round_units_traded(inst, shares, _scale)
+                if inst.integer_units and _flag_adj and _pre_round > 0 and shares <= 0:
+                    _sizing_diag.record("zero_size_adjusted_scale", symbol)
                 if inst.integer_units and shares < 1 and not _adv_cut:
                     _sized_zero = True   # target under one contract: a size outcome, not cash
 

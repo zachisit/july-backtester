@@ -14,8 +14,9 @@ Sources, by ``data_provider``:
   repo's ``scripts/split_history.py``; read with #538's
   :func:`helpers.rule_based_universe.load_corpus_splits`). A security in
   ``known`` gets its events for every fill; one in ``known_since_coverage`` only
-  for fills on/after ``coverage_start`` (its earlier splits may be missing). Any
-  other security gets none.
+  for fills on/after ``coverage_start`` (its earlier splits may be missing);
+  either only from its ``verified_from`` day when the file gives one (the
+  writer's check starts there). Any other security gets none.
 * ``polygon`` with ``price_adjustment="total_return"`` (Polygon's
   ``adjusted=true`` bars) -- Polygon's ``/v3/reference/splits`` per symbol,
   cached with the price cache's TTL (:func:`services.polygon_service.get_splits`).
@@ -28,7 +29,7 @@ A symbol without events keeps the adjusted floor; a refusal that causes is
 counted as ``zero_size_adjusted_scale`` in the run's sizing diagnostics.
 
 Only fetched when the run sizes in whole units (``fixed_risk``, or an
-``integer_units`` instrument override): other methods never floor, so the
+``integer_units`` override on an equity): other methods never floor, so the
 lookup would cost API calls for nothing.
 """
 from __future__ import annotations
@@ -53,7 +54,7 @@ def needs_split_events(config: dict) -> bool:
     overrides = ((config.get("instruments") or {}).get("overrides") or {})
     if not any(isinstance(o, dict) and o.get("integer_units") for o in overrides.values()):
         return False
-    # Only a cash-funded (equity) integer-unit override can split; a futures
+    # Only an equity integer-unit override can split; a futures
     # override would only cost API calls for a scale the engine never uses.
     from helpers import instruments as _inst
     return any(isinstance(o, dict) and o.get("integer_units")
@@ -81,19 +82,27 @@ def get_split_events(symbols, config: dict) -> dict | None:
 
 
 def _coverage_fields(path: str):
-    """``(coverage_start | None, frozenset(known_since_coverage))``, validated
-    like the rest of the file (strict dates, string IDs)."""
+    """``(coverage_start | None, frozenset(known_since_coverage), verified_from)``,
+    validated like the rest of the file (strict dates, string IDs).
+    ``verified_from`` is ``{SECURITY_ID (upper): "YYYY-MM-DD"}``."""
     from helpers.rule_based_universe import _parse_split_date
 
     with open(path, encoding="utf-8") as fh:
         raw = json.load(fh)
+    vf_raw = raw.get("verified_from") or {}
+    if not isinstance(vf_raw, dict):
+        # ValueError like every other malformed-file case (#538's reader): the
+        # caller handles exactly (OSError, ValueError).
+        raise ValueError(f"{path}: 'verified_from' must be an object")  # noqa: TRY004
+    verified_from = {str(k).upper(): _parse_split_date(v, path, "verified_from", k).strftime("%Y-%m-%d")
+                     for k, v in vf_raw.items()}
     ids = raw.get("known_since_coverage") or []
     if not isinstance(ids, list) or any(not isinstance(s, str) or not s.strip() for s in ids):
         raise ValueError(f"{path}: 'known_since_coverage' must be an array of security-ID strings")
     if not ids:
-        return None, frozenset()
+        return None, frozenset(), verified_from
     start = _parse_split_date(raw.get("coverage_start"), path, "coverage_start")
-    return start.strftime("%Y-%m-%d"), frozenset(ids)
+    return start.strftime("%Y-%m-%d"), frozenset(ids), verified_from
 
 
 def corpus_split_events(symbols, data_dir: str) -> dict:
@@ -108,7 +117,7 @@ def corpus_split_events(symbols, data_dir: str) -> dict:
                        "counted as zero_size_adjusted_scale, #509)", SPLITS_FILE, data_dir)
         return {}
     events, known = load_corpus_splits(data_dir)
-    coverage_start, since_cov = _coverage_fields(path)
+    coverage_start, since_cov, verified_from = _coverage_fields(path)
     # Security IDs compared case-insensitively: the parquet lookup is, and on a
     # case-insensitive filesystem it hands back the spelling it was asked for.
     ev_u = {k.upper(): v for k, v in events.items()}
@@ -118,10 +127,14 @@ def corpus_split_events(symbols, data_dir: str) -> dict:
     for sym in symbols:
         found = _find_parquet(sym, data_dir)
         sid = (os.path.splitext(os.path.basename(found))[0] if found else str(sym)).upper()
+        # verified_from (when the file has it) is where the writer's check
+        # started: a split before it is unverified, so the history applies to
+        # fills from there on.
         if known_u is None or sid in known_u:
-            out[sym] = {"events": ev_u.get(sid, []), "from": None}
+            out[sym] = {"events": ev_u.get(sid, []), "from": verified_from.get(sid)}
         elif sid in since_u:
-            out[sym] = {"events": ev_u.get(sid, []), "from": coverage_start}
+            out[sym] = {"events": ev_u.get(sid, []),
+                        "from": max(filter(None, (coverage_start, verified_from.get(sid))))}
         else:
             missing += 1
     if missing:

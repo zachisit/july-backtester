@@ -243,3 +243,18 @@ def test_future_filter_uses_the_exchange_date_and_applies_on_every_read(cache_di
     # A fresh fetch ON the execution day includes it (executed today).
     monkeypatch.setattr(poly.SESSION, "get", lambda *a, **k: _Resp(body))
     assert poly.get_splits("YY") == [("2026-12-04", 0.1)]
+
+
+def test_verified_from_is_the_usable_start(tmp_path):
+    doc = {**_DOC, "verified_from": {"AAA": "2004-02-27", "BBB": "2003-09-30", "WB-200812": "1990-01-31"}}
+    out = se.corpus_split_events(["AAA", "BBB", "WB-200812"], _corpus(tmp_path, doc))
+    assert out["AAA"]["from"] == "2004-02-27"
+    assert out["BBB"]["from"] == "2003-09-30"          # later than coverage_start
+    assert out["WB-200812"]["from"] == "1990-01-31"
+
+
+def test_bad_verified_from_raises(tmp_path):
+    with pytest.raises(ValueError):
+        se.corpus_split_events(["AAA"], _corpus(tmp_path, {**_DOC, "verified_from": {"AAA": "2004-2-27"}}))
+    with pytest.raises(ValueError):
+        se.corpus_split_events(["AAA"], _corpus(tmp_path, {**_DOC, "verified_from": ["AAA"]}))

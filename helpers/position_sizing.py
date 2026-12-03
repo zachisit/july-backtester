@@ -140,7 +140,7 @@ def _fixed_risk(equity: float, price: float, config: dict, **kwargs) -> float:
     ``units * unit_scale`` and mapped back. ``None`` means no as-traded price
     is known: the adjusted floor stays, and a refusal it causes is recorded as
     ``zero_size_adjusted_scale`` when the engine sets ``flag_adjusted_scale``
-    (a split source was consulted for a cash-funded instrument).
+    (a split source was consulted for an equity).
     """
     stop_distance_points = kwargs.get("stop_distance_points")
     point_value = float(kwargs.get("point_value", 1.0) or 1.0)
