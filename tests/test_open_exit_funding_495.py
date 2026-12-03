@@ -567,3 +567,15 @@ def test_futures_margin_withholding_is_released_on_the_next_bar():
                alloc=0.1, fixed_contracts_per_trade=2000, **_FUT)
     mesz, = _trades(res, "MESZ6")
     assert mesz["EntryDate"][:10] == "2024-01-05" and mesz["Shares"] == 1000.0
+
+
+@pytest.mark.parametrize("bbb_signal", [1, -2], ids=["long_entry", "short_entry"])
+def test_heat_counts_a_short_stopped_on_its_fill_bar(bbb_signal):
+    # AAA shorts at the d3 open (1% heat) and its fill-bar stop covers at 105.
+    # It was held at the open, so BBB (another 1%) breaches the 1.5% cap.
+    res = _run({"AAA": _dips_d3(low=100.0, high=106.0), "BBB": _flat(50)},
+               {"AAA": [0, 0, -2, 0, 0, 0], "BBB": [0, 0, bbb_signal, 0, 0, 0]}, alloc=0.5,
+               max_portfolio_heat=0.015, target_risk_per_trade=0.02)
+    aaa, = _trades(res, "AAA")
+    assert aaa["EntryDate"][:10] == aaa["ExitDate"][:10] == "2024-01-04"
+    assert _trades(res, "BBB") == []
