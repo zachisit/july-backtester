@@ -87,9 +87,17 @@ def _as_traded_scale(events_entry, fill_day, raw_scale_at_signal=None, signal_da
     from helpers.corporate_actions import ADJUSTED_TO_TODAY, split_adjustment_factor
 
     def _day(ts):
-        # Bars are UTC-aware, split dates naive calendar days: compare dates.
+        # Split dates are exchange (New York) calendar days; bars are
+        # UTC-aware. A daily bar is stamped at midnight (a date label): use
+        # its date. An intraday bar is compared in New York time, so a
+        # post-market bar the evening before a split (already the next day in
+        # UTC) is still before it.
         ts = pd.Timestamp(ts)
-        return ts.tz_localize(None) if ts.tzinfo is not None else ts
+        if ts.tzinfo is None:
+            return ts
+        if ts == ts.normalize():
+            return ts.tz_localize(None)
+        return ts.tz_convert("America/New_York").tz_localize(None)
     fill_day = _day(fill_day)
     if signal_day is not None:
         signal_day = _day(signal_day)
@@ -971,7 +979,8 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
         wins) and the symbol's split history (``split_events``)."""
         # Splits are a cash-funded (equity) concept: a back-adjusted futures
         # series' raw/adjusted ratio is a roll offset, not a share scale.
-        if instruments[symbol].margin_mode != _inst.CASH_FULL:
+        if (instruments[symbol].margin_mode != _inst.CASH_FULL
+                or instruments[symbol].asset_class != _inst.EQUITY):
             return None
         raw_scale = None
         if pd.notna(signal_date) and signal_date in df.index:

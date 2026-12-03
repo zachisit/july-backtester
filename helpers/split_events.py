@@ -51,7 +51,14 @@ def needs_split_events(config: dict) -> bool:
     if str(config.get("position_sizing_method", "fixed")).strip().lower() == "fixed_risk":
         return True
     overrides = ((config.get("instruments") or {}).get("overrides") or {})
-    return any(isinstance(o, dict) and o.get("integer_units") for o in overrides.values())
+    if not any(isinstance(o, dict) and o.get("integer_units") for o in overrides.values()):
+        return False
+    # Only a cash-funded (equity) integer-unit override can split; a futures
+    # override would only cost API calls for a scale the engine never uses.
+    from helpers import instruments as _inst
+    return any(isinstance(o, dict) and o.get("integer_units")
+               and _inst.resolve_instrument(sym, config).asset_class == _inst.EQUITY
+               for sym, o in overrides.items())
 
 
 def get_split_events(symbols, config: dict) -> dict | None:
@@ -96,7 +103,7 @@ def corpus_split_events(symbols, data_dir: str) -> dict:
 
     path = os.path.join(data_dir, SPLITS_FILE)
     if not os.path.exists(path):
-        logger.warning("fixed_risk whole-share sizing: no %s in %s, so shares are floored on "
+        logger.warning("whole-share sizing: no %s in %s, so shares are floored on "
                        "split-adjusted prices (names that later reverse-split can be refused; "
                        "counted as zero_size_adjusted_scale, #509)", SPLITS_FILE, data_dir)
         return {}

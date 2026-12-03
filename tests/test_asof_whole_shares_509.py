@@ -454,3 +454,28 @@ def test_load_split_events_none_vs_consulted(monkeypatch, caplog):
     monkeypatch.setattr(se, "get_split_events", boom)
     assert main._load_split_events(["X"], {"position_sizing_method": "fixed_risk"}) == {}
     assert "bad _splits.json" in caplog.text
+
+
+def test_split_day_is_the_new_york_date_for_an_after_hours_fill():
+    # 19:30 ET on the evening before a split is already the split's date in
+    # UTC; the split has not executed yet, so the full scale still applies.
+    ev = {"events": [("2024-01-10", 0.1)], "from": None}
+    after_hours = pd.Timestamp("2024-01-09 19:30", tz="America/New_York").tz_convert("UTC")
+    assert ps._as_traded_scale(ev, after_hours)[0] == pytest.approx(10.0)
+    next_open = pd.Timestamp("2024-01-10 09:30", tz="America/New_York").tz_convert("UTC")
+    assert ps._as_traded_scale(ev, next_open)[0] == pytest.approx(1.0)
+
+
+def test_the_affordability_clamp_refusal_is_counted():
+    # AAA takes 70% (30,000 left). REV is sized to 3 adjusted shares; the
+    # notional pre-clamp cuts it to floor(30,000 / 27,000) = 1; its $5,000
+    # commission then pushes that past cash, and the affordability clamp's
+    # adjusted floor (30,000 / 32,000 -> 0) refuses it. Only that clamp counts.
+    seventy = {"AAA": pd.Series(0.7, index=_IDX)}
+    over = {"instruments": {"overrides": {"REV": {"commission_value": 5_000.0}}}}
+    res = _run({"AAA": _flat(50.0), "REV": _flat(27_000.0)},
+               {"AAA": [1, 0, 0, 0, 0, 0], "REV": [1, 0, 0, 0, 0, 0]},
+               split_events={}, size_mults=seventy, max_position_pct=1.0, risk_per_trade=1.0,
+               **over)
+    assert "REV" not in [t["Symbol"] for t in res["trade_log"]]
+    assert _diag(res, "zero_size_adjusted_scale") == 1

@@ -194,6 +194,10 @@ def test_get_splits_drops_announced_future_splits(cache_dir, monkeypatch):
 def test_integer_unit_override_also_fetches():
     cfg = {"position_sizing_method": "fixed", "instruments": {"overrides": {"X": {"integer_units": True}}}}
     assert se.needs_split_events(cfg) is True
+    # A futures symbol's integer_units override fetches nothing.
+    fut = {"position_sizing_method": "fixed",
+           "instruments": {"overrides": {"MESM6": {"asset_class": "futures", "integer_units": True}}}}
+    assert se.needs_split_events(fut) is False
     assert se.needs_split_events({"position_sizing_method": "fixed"}) is False
 
 
