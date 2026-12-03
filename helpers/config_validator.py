@@ -259,6 +259,17 @@ def validate_config(config: dict) -> list[str]:
             warnings.append(msg)
             logger.warning(msg)
 
+    # Rotation sub-keys (#491 review item 6). KNOWN_KEYS covers only the top-level
+    # "rotation" key, so a typo such as "rebalance_shedule" silently ran the 21-bar
+    # stride. Unknown sub-keys and a rebalance_schedule that can never be valid are
+    # reported here, at config load (also under --dry-run).
+    rot = config.get("rotation")
+    if isinstance(rot, dict):
+        from helpers.rotation import validate_rotation_config
+        for msg in validate_rotation_config(rot):
+            warnings.append(msg)
+            logger.warning(msg)
+
     # Value-level checks for the position-sizing numerics (#385). These four
     # are read via CONFIG.get(key, default) deep inside the entry loop in
     # helpers/position_sizing.py, so a bad value does not surface as a config
