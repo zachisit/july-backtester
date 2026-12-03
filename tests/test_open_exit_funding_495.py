@@ -264,10 +264,10 @@ def test_fill_bar_short_stop_collateral_does_not_fund_a_later_entry_on_that_open
     # trades to 90, and the 5% stop is what the engine logs (it is checked
     # first, a pre-existing ordering) -- but the sell order was already in at
     # the open, so its proceeds (95,000 as booked) fund BBB: 1,900 sh.
-    ([1, 0, -1, 0, 0, 0], dict(low=90.0), 1900.0),
+    ([1, 0, -1, 0, 0, 0], {"low": 90.0}, 1900.0),
     # Short mirror: AAA's -1 cover order is in at the d3 open; d3 trades to
     # 106 and the stop at 105 is logged. Its released collateral funds BBB.
-    ([-2, 0, -1, 0, 0, 0], dict(low=100.0, high=106.0), 1900.0),
+    ([-2, 0, -1, 0, 0, 0], {"low": 100.0, "high": 106.0}, 1900.0),
 ], ids=["long", "short"])
 def test_pending_strategy_exit_logged_as_stop_still_funds_the_open(aaa_signals, d3, want_bbb):
     res = _run({"AAA": _dips_d3(**d3), "BBB": _flat(50)},
@@ -311,3 +311,37 @@ def test_at_open_pit_exit_funds_same_bar_entry():
     assert aaa_t["ExitReason"] == "PIT Membership Exit"
     bbb, = _trades(res, "BBB")
     assert bbb["Shares"] == 2000.0
+
+
+def test_pending_exit_without_an_open_does_not_fund():
+    # No d3 Open: the -1 order could not fill at the open, so the stop that
+    # fills intrabar is a later-in-bar exit and BBB's order sees $0.
+    aaa = _dips_d3()
+    aaa.loc[_IDX[3], "Open"] = float("nan")
+    res = _run({"AAA": aaa, "BBB": _flat(50)},
+               {"AAA": [1, 0, -1, 0, 0, 0], "BBB": [0, 0, 1, 0, 0, 0]}, alloc=1.0)
+    assert _trades(res, "AAA")[0]["ExitReason"].startswith("Stop Loss")
+    assert _trades(res, "BBB") == []
+
+
+def test_pending_partial_scale_out_logged_as_stop_does_not_fund():
+    # A -0.5 is a partial scale-out, not a full exit order. When the stop
+    # takes the whole position on that bar, nothing is treated as filled at
+    # the open (conservative; the fill ordering is #554).
+    res = _run({"AAA": _dips_d3(), "BBB": _flat(50)},
+               {"AAA": [1, 0, -0.5, 0, 0, 0], "BBB": [0, 0, 1, 0, 0, 0]}, alloc=1.0)
+    assert _trades(res, "AAA")[0]["ExitReason"].startswith("Stop Loss")
+    assert _trades(res, "BBB") == []
+
+
+def test_next_open_time_stop_without_an_open_fills_at_close_and_does_not_fund():
+    # The next_open time stop falls back to the Close when the bar has no Open:
+    # that fill is later in the bar, so it cannot fund BBB's order at the open.
+    aaa = _flat(100)
+    aaa.loc[_IDX[2], "Open"] = float("nan")
+    res = _run({"AAA": aaa, "BBB": _flat(50)},
+               {"AAA": [1, 0, 0, 0, 0, 0], "BBB": [0, 1, 0, 0, 0, 0]}, alloc=1.0,
+               stop={"type": "none", "time_stop": {"sessions": 1, "exit": "next_open"}})
+    aaa_t = _trades(res, "AAA")[0]
+    assert aaa_t["ExitReason"] == "Time Stop" and aaa_t["ExitDate"][:10] == "2024-01-03"
+    assert [t for t in _trades(res, "BBB") if t["EntryDate"][:10] == "2024-01-03"] == []

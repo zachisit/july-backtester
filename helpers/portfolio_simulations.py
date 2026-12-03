@@ -705,9 +705,11 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
         """Close a long position immediately, logging it exactly like the main
         exit path (helpers.instruments slippage/commission, R-multiple, MAE/MFE).
 
-        Only used by the opt-in entry-bar intrabar-parity check (a same-bar
-        entry+exit — the position never enters ``positions`` at all in that
-        case). The ordinary multi-bar exit path is untouched by this helper.
+        Used for same-bar entry+exit closes on the fill bar (the entry-day gap
+        exit, the entry-bar intrabar check, the fill-bar stop, the 1-session
+        close time stop). The ordinary multi-bar exit path is untouched by this
+        helper. Under execution_time="open" its proceeds do not fund later
+        entries on the same open (#495).
         """
         nonlocal cash, reserved_margin, cumulative_profit, trade_counter
         trade_df = portfolio_data[symbol].loc[pos['entry_date']:exit_date]
