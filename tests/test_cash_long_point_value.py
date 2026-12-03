@@ -256,14 +256,21 @@ class TestEndOfBacktest:
 
 
 # --------------------------------------------------------------------------
-class TestCashFullShortPointValueRejected:
-    """#525 C1: the cash_full SHORT entry still reserves collateral as
-    shares * price (no multiplier), so pv != 1 shorts remain rejected while
-    longs are supported."""
+class TestCashFullShortPointValueSupported:
+    """#525 C1 kept pv != 1 cash_full shorts rejected because their collateral
+    ignored the multiplier. #528 scales it, so shorts run; the collateral,
+    clamp, borrow and P&L checks live in tests/test_cash_short_point_value.py."""
 
-    def test_short_entry_rejected(self, frictionless):
-        with pytest.raises(ValueError, match="cash_full.*SHORT entries: T"):
-            _run([_bar(P)] * 6, [0, -2, 0, 0, -1, 0])
+    def test_short_entry_supported(self, frictionless):
+        # Default requirement 0.5: 400 units ($100k notional) need $50k
+        # collateral, so the all-in sizing is not clamped. Flat round trip
+        # costs two commissions only.
+        result, _ = _run([_bar(P)] * 6, [0, -2, 0, 0, -1, 0])
+        trade, = result["trade_log"]
+        assert trade["Trade"].startswith("Short") and trade["ExitReason"] == "Short Cover"
+        assert trade["Shares"] == pytest.approx(CASH / P / PV, rel=1e-12)
+        assert trade["Profit"] == pytest.approx(-2 * trade["Shares"] * CV, rel=1e-12)
+        assert _final(result) == pytest.approx(CASH + trade["Profit"], rel=RTOL)
 
     def test_long_only_signals_not_rejected(self, frictionless):
         # -1 exits and fractional exits are not short entries.
