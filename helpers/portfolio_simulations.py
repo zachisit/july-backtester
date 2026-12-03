@@ -988,29 +988,42 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
 
     def _entry_scale(symbol, df, signal_date, fill_date):
         """As-traded units per adjusted unit for an entry filling on ``fill_date``
-        (#509), or ``None`` when no as-traded price is known. Sources: the
-        strategy's raw Low at the signal bar (``raw_low`` / ``Low_raw``, which
-        wins) and the symbol's split history (``split_events``)."""
+        (#509), or ``None`` when no as-traded price is known. Sources: a raw
+        print (``raw_low`` / ``Low_raw``, which wins) and the symbol's split
+        history (``split_events``). The print is taken from the FILL bar when it
+        has one -- its adjusted/raw ratio is the split factor in force at that
+        open, so a split between the signal and the fill is in it even with no
+        history (Codex QA) -- else from the signal bar, bridged to the fill by
+        the history's events between the two."""
         # Splits are an equity concept: a back-adjusted futures
         # series' raw/adjusted ratio is a roll offset, not a share scale.
         if not _splits_apply(instruments[symbol]):
             return None
-        raw_scale = None
-        if pd.notna(signal_date) and signal_date in df.index:
-            _rl = _aux_value(symbol, signal_date, 'raw_low')
+
+        def _raw_scale_at(day):
+            if pd.isna(day) or day not in df.index:
+                return None
+            _rl = _aux_value(symbol, day, 'raw_low')
             if pd.isna(_rl):
                 for _c in ('Low_raw', 'raw_low'):
                     if _c in df.columns:
-                        _rl = df.at[signal_date, _c]
+                        _rl = df.at[day, _c]
                         break
-            _al = df.at[signal_date, 'Low'] if 'Low' in df.columns else np.nan
+            _al = df.at[day, 'Low'] if 'Low' in df.columns else np.nan
             if pd.notna(_rl) and pd.notna(_al) and _rl > 0 and _al > 0:
-                raw_scale = float(_al) / float(_rl)
+                return float(_al) / float(_rl)
+            return None
+
+        raw_day = fill_date
+        raw_scale = _raw_scale_at(fill_date)
+        if raw_scale is None:
+            raw_day = signal_date
+            raw_scale = _raw_scale_at(signal_date)
         entry = split_events.get(symbol) if split_events else None
         if raw_scale is None and entry is None:
             return None
         scale, conflict = _as_traded_scale(
-            entry, fill_date, raw_scale, signal_date if pd.notna(signal_date) else None,
+            entry, fill_date, raw_scale, raw_day if pd.notna(raw_day) else None,
             intraday=str(CONFIG.get("timeframe", "D")).upper() in ("H", "MIN"))
         if conflict:
             _sizing_diag.record("split_factor_conflict", symbol)
@@ -1018,7 +1031,7 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                 _split_conflict_warned.add(symbol)
                 logger.warning("%s: raw_low/Low_raw and the split history disagree on the "
                                "as-traded scale at %s; using the raw price (#509)",
-                               symbol, signal_date)
+                               symbol, raw_day)
         return scale
 
     def _signal_bar_low_level(symbol, df, signal_date):
@@ -1527,8 +1540,9 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                         intraday=str(CONFIG.get("timeframe", "D")).upper() in ("H", "MIN"))
                 elif _pscale is not None:
                     # No history: the entry scale came from a raw print, so take
-                    # today's from the exit signal bar's raw print (a split
-                    # during the hold changes it); keep the entry's if none.
+                    # today's from today's raw print, else the exit signal
+                    # bar's (a split during the hold changes it); keep the
+                    # entry's if neither has one.
                     _ps_now = _entry_scale(symbol, portfolio_data[symbol], signal_date_to_check, date)
                     if _ps_now is not None:
                         _pscale = _ps_now

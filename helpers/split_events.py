@@ -17,6 +17,12 @@ Sources, by ``data_provider``:
   for fills on/after ``coverage_start`` (its earlier splits may be missing);
   either only from its ``verified_from`` day when the file gives one (the
   writer's check starts there). Any other security gets none.
+  The whole file is refused (every symbol keeps the adjusted floor, with a
+  warning) unless its ``corpus_last_session`` equals the last bar of the
+  local ``SPY.parquet``: a file and parquets from different syncs are off by
+  a full split ratio for every security that split on the run day, and the
+  reader cannot tell which bars were re-based. A file without the field
+  (written before it existed) is refused the same way.
 * ``polygon`` with ``price_adjustment="total_return"`` (Polygon's
   ``adjusted=true`` bars) -- Polygon's ``/v3/reference/splits`` per symbol,
   cached with the price cache's TTL (:func:`services.polygon_service.get_splits`).
@@ -106,6 +112,55 @@ def _coverage_fields(path: str):
     return start.strftime("%Y-%m-%d"), frozenset(ids), verified_from
 
 
+#: The corpus file whose last bar ``corpus_last_session`` records.
+SESSION_FILE = "SPY.parquet"
+
+
+def _local_last_session(data_dir: str) -> str | None:
+    """Last bar of the local ``SPY.parquet`` as ``YYYY-MM-DD`` (UTC date, as
+    the writer reads it), or ``None`` if there is no such file or bar."""
+    import pandas as pd
+
+    spy = os.path.join(data_dir, SESSION_FILE)
+    if not os.path.exists(spy):
+        return None
+    idx = pd.DatetimeIndex(pd.read_parquet(spy, columns=["Close"]).index)
+    if not len(idx):
+        return None
+    last = idx[-1]
+    if last.tzinfo is not None:
+        last = last.tz_convert("UTC")
+    return last.strftime("%Y-%m-%d")
+
+
+def corpus_session_mismatch(path: str, data_dir: str) -> str | None:
+    """Why the ``_splits.json`` at ``path`` does not match the local corpus,
+    or ``None`` when its ``corpus_last_session`` equals the local SPY's last bar.
+
+    The writer records the corpus session it verified against (data repo
+    #64). Today's file over yesterday's parquets applies a run-day split to
+    bars that were never re-based; yesterday's file over today's re-based
+    parquets misses it. Either is a full split ratio wrong, so on any mismatch
+    -- or a file too old to say -- nothing in the file is used.
+    """
+    from helpers.rule_based_universe import _parse_split_date
+
+    with open(path, encoding="utf-8") as fh:
+        raw = json.load(fh)
+    if "corpus_last_session" not in raw:
+        return ("it has no corpus_last_session (written before the field existed), "
+                "so it cannot be matched to the local parquets")
+    built = _parse_split_date(raw["corpus_last_session"], path,
+                              "corpus_last_session").strftime("%Y-%m-%d")
+    local = _local_last_session(data_dir)
+    if local is None:
+        return f"there is no local {SESSION_FILE} to match its corpus_last_session {built} against"
+    if local != built:
+        return (f"it was built on the corpus session {built} but the local {SESSION_FILE} "
+                f"ends {local} (the file and the parquets are from different syncs)")
+    return None
+
+
 def corpus_split_events(symbols, data_dir: str) -> dict:
     """Events from the corpus ``_splits.json``, keyed by the run's symbols."""
     from helpers.rule_based_universe import SPLITS_FILE, load_corpus_splits
@@ -116,6 +171,15 @@ def corpus_split_events(symbols, data_dir: str) -> dict:
         logger.warning("whole-share sizing: no %s in %s, so shares are floored on "
                        "split-adjusted prices (names that later reverse-split can be refused; "
                        "counted as zero_size_adjusted_scale, #509)", SPLITS_FILE, data_dir)
+        return {}
+    why = corpus_session_mismatch(path, data_dir)
+    if why is not None:
+        # {} (a source consulted, no history): every symbol keeps the adjusted
+        # floor and each refusal it causes is counted as zero_size_adjusted_scale.
+        logger.warning("whole-share sizing: not using %s in %s: %s. Shares are floored on "
+                       "split-adjusted prices (names that later reverse-split can be refused; "
+                       "counted as zero_size_adjusted_scale, #509). Re-sync the corpus so the "
+                       "file and the parquets match.", SPLITS_FILE, data_dir, why)
         return {}
     events, known = load_corpus_splits(data_dir)
     coverage_start, since_cov, verified_from = _coverage_fields(path)

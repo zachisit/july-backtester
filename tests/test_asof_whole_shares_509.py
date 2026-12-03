@@ -623,3 +623,53 @@ def test_partial_after_a_split_with_only_a_raw_print(split, sold_real, events):
     part = [t for t in res["trade_log"] if t["ExitReason"] == "Partial Scale-Out"]
     assert len(part) == 1
     assert part[0]["Shares"] == pytest.approx(float(sold_real))
+
+
+# --- a split on the fill day, with only a raw print (Codex QA) ------------------
+
+@pytest.mark.parametrize("source", ["Low_raw", "raw_low"])
+@pytest.mark.parametrize("events", [
+    None, {}, {"R": {"events": [(str(_IDX[2].date()), 0.1)], "from": None}},
+], ids=["no_source", "no_history", "history"])
+def test_raw_print_split_on_the_fill_day_uses_the_fill_bars_print(source, events):
+    # Signal 01-02 (raw $30, adjusted $300: a 1:10 reverse split is still
+    # ahead), fill 01-03 open, the split's ex-date: the fill trades at $300,
+    # so 5,000 / 300 = 16 whole shares. The signal bar's 10x ratio carried to
+    # the fill would size 166 as-traded shares on a $30 basis = 16.6 adjusted.
+    # With the history too, the fill bar's print is already post-split: it is
+    # not bridged by the 01-03 split again (that would size 1.6).
+    raw = [30.0, 30.0, 300.0, 300.0, 300.0, 300.0]
+    df = _flat(300.0)
+    aux = None
+    if source == "Low_raw":
+        df["Low_raw"] = raw
+    else:
+        aux = {"R": pd.DataFrame({"raw_low": raw}, index=_IDX)}
+    res = _run({"R": df}, {"R": [0, 1, 0, 0, 0, 0]}, split_events=events, signal_aux=aux)
+    t, = res["trade_log"]
+    assert t["EntryDate"][:10] == str(_IDX[2].date())
+    assert t["Shares"] == 16.0
+
+
+def test_raw_print_on_the_signal_bar_is_used_when_the_fill_bar_has_none():
+    # No print on the fill bar: the signal bar's ratio (900x) is used, as before.
+    df = _flat(27_000.0)
+    df["Low_raw"] = [30.0, 30.0, float("nan"), 30.0, 30.0, 30.0]
+    res = _run({"REV": df}, {"REV": [0, 1, 0, 0, 0, 0]})
+    assert res["trade_log"][0]["Shares"] * 900 == pytest.approx(166.0)
+
+
+def test_partial_with_only_a_raw_print_and_a_split_on_its_fill_day():
+    # Entry 01-02 at $30 (333 shares), the -0.5 signal on 01-03 (still $30),
+    # the partial fills 01-04: a 1:10 reverse split's ex-date, 33.3 shares
+    # held at $300. It rounds on the FILL day's print: floor(16.65) = 16.
+    over = {"instruments": {"overrides": {"REV": {"integer_units": True}}}}
+    adj = 300.0
+    raw = [30.0, 30.0, 30.0, adj, adj, adj]
+    aux = {"REV": pd.DataFrame({"raw_low": raw}, index=_IDX)}
+    res = _run({"REV": _flat(adj)}, {"REV": [1, 0, -0.5, 0, 0, 0]}, signal_aux=aux,
+               position_sizing_method="fixed", **over)
+    part = [t for t in res["trade_log"] if t["ExitReason"] == "Partial Scale-Out"]
+    assert len(part) == 1
+    assert part[0]["ExitDate"][:10] == str(_IDX[3].date())
+    assert part[0]["Shares"] == pytest.approx(16.0)

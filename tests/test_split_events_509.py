@@ -17,18 +17,24 @@ from helpers import split_events as se
 from services import polygon_service as poly
 
 
-def _corpus(tmp_path, doc=None, stems=("AAA", "BBB", "CCC", "WB-200812")):
+def _bars(path, days):
+    pd.DataFrame({"Open": 1.0, "High": 1.0, "Low": 1.0, "Close": 1.0, "Volume": 1.0},
+                 index=pd.DatetimeIndex(days, tz="UTC", name="Datetime")).to_parquet(path)
+
+
+def _corpus(tmp_path, doc=None, stems=("AAA", "BBB", "CCC", "WB-200812"),
+            spy_days=("2024-01-01", "2024-01-02")):
     for stem in stems:
-        pd.DataFrame({"Open": [1.0], "High": [1.0], "Low": [1.0], "Close": [1.0], "Volume": [1.0]},
-                     index=pd.DatetimeIndex(["2024-01-02"], tz="UTC")).to_parquet(
-            tmp_path / f"{stem}.parquet")
+        _bars(tmp_path / f"{stem}.parquet", ["2024-01-02"])
+    if spy_days is not None:
+        _bars(tmp_path / "SPY.parquet", list(spy_days))
     if doc is not None:
         (tmp_path / "_splits.json").write_text(json.dumps(doc))
     return str(tmp_path)
 
 
 _DOC = {
-    "version": 1, "through": "2026-12-03",
+    "version": 1, "through": "2026-12-03", "corpus_last_session": "2024-01-02",
     "known": ["AAA", "WB-200812"],
     "coverage_start": "2003-09-10", "known_since_coverage": ["BBB"],
     "files": {"AAA": {"events": [{"ex": "2025-01-02", "split_from": 10, "split_to": 1}]},
@@ -277,3 +283,78 @@ def test_direct_stems_skip_the_parquet_resolver(tmp_path, monkeypatch):
     out = se.corpus_split_events(["AAA", "aaa", "BRK-B"], d)
     assert calls == ["BRK-B"]
     assert set(out) == {"AAA", "aaa", "BRK-B"}
+
+
+# --- corpus_last_session: the file must match the local parquets (data #64) ---
+
+def test_matching_session_uses_the_file(tmp_path, caplog):
+    out = se.corpus_split_events(["AAA"], _corpus(tmp_path, _DOC))
+    assert out["AAA"]["events"] == [("2025-01-02", 0.1)]
+    assert "not using" not in caplog.text
+
+
+def test_todays_file_over_yesterdays_parquets_is_refused(tmp_path, caplog):
+    # The file was built after today's sync; the local SPY still ends a day
+    # earlier, so a run-day split in the file was never applied to these bars.
+    doc = {**_DOC, "corpus_last_session": "2024-01-03"}
+    out = se.corpus_split_events(["AAA", "BBB"], _corpus(tmp_path, doc))
+    assert out == {}
+    assert "2024-01-03" in caplog.text and "ends 2024-01-02" in caplog.text
+    assert "zero_size_adjusted_scale" in caplog.text
+
+
+def test_yesterdays_file_over_todays_parquets_is_refused(tmp_path, caplog):
+    # Today's parquets are already re-based for a run-day split the old file lacks.
+    doc = {**_DOC, "corpus_last_session": "2024-01-01"}
+    d = _corpus(tmp_path, doc, spy_days=("2024-01-01", "2024-01-02"))
+    assert se.corpus_split_events(["AAA", "BBB"], d) == {}
+    assert "2024-01-01" in caplog.text and "different syncs" in caplog.text
+
+
+def test_file_without_the_field_is_refused_with_a_warning(tmp_path, caplog):
+    doc = {k: v for k, v in _DOC.items() if k != "corpus_last_session"}
+    assert se.corpus_split_events(["AAA"], _corpus(tmp_path, doc)) == {}
+    assert "no corpus_last_session" in caplog.text
+    assert "zero_size_adjusted_scale" in caplog.text
+
+
+def test_no_local_spy_is_refused(tmp_path, caplog):
+    assert se.corpus_split_events(["AAA"], _corpus(tmp_path, _DOC, spy_days=None)) == {}
+    assert "no local SPY.parquet" in caplog.text
+
+
+def test_refused_file_counts_refusals_as_zero_size_adjusted_scale(tmp_path):
+    # {} is "a source was consulted": a 27,000 adjusted bar is refused on the
+    # adjusted floor and the refusal is counted (none would be, with None).
+    from test_asof_whole_shares_509 import _diag, _flat, _run
+    doc = {**_DOC, "corpus_last_session": "2024-01-03",
+           "known": ["REV", "OK"], "known_since_coverage": [],
+           "files": {"REV": {"events": [{"ex": "2025-01-02", "split_from": 900, "split_to": 1}]}}}
+    d = _corpus(tmp_path, doc, stems=("REV", "OK"))
+    events = se.corpus_split_events(["OK", "REV"], d)
+    assert events == {}
+    res = _run({"OK": _flat(50.0), "REV": _flat(27_000.0)},
+               {"OK": [1, 0, 0, 0, 0, 0], "REV": [1, 0, 0, 0, 0, 0]}, split_events=events)
+    assert [t["Symbol"] for t in res["trade_log"]] == ["OK"]
+    assert _diag(res, "zero_size_adjusted_scale") == 1
+    # The same file with a matching session sizes REV on its as-traded scale.
+    doc["corpus_last_session"] = "2024-01-02"
+    (tmp_path / "_splits.json").write_text(json.dumps(doc))
+    events = se.corpus_split_events(["OK", "REV"], d)
+    res = _run({"OK": _flat(50.0), "REV": _flat(27_000.0)},
+               {"OK": [1, 0, 0, 0, 0, 0], "REV": [1, 0, 0, 0, 0, 0]}, split_events=events)
+    assert sorted(t["Symbol"] for t in res["trade_log"]) == ["OK", "REV"]
+
+
+@pytest.mark.parametrize("bad", [None, "2024-01-02T00:00:00", "2024-02-30", 20240102])
+def test_malformed_session_raises(tmp_path, bad):
+    with pytest.raises(ValueError):
+        se.corpus_split_events(["AAA"], _corpus(tmp_path, {**_DOC, "corpus_last_session": bad}))
+
+
+def test_538_reader_accepts_the_new_envelope(tmp_path):
+    # #538's load_corpus_splits (the universe screen) ignores unknown keys.
+    from helpers.rule_based_universe import load_corpus_splits
+    events, known = load_corpus_splits(_corpus(tmp_path, _DOC))
+    assert events["AAA"] == [("2025-01-02", 0.1)]
+    assert known == frozenset({"AAA", "WB-200812"})
