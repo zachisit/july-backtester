@@ -131,6 +131,8 @@ def get_price_data(symbol, start_date, end_date, config):
     if cached_df is not None:
         if _adjusted:
             _note_price_basis(polygon_symbol, cached_df.attrs.get("cache_mtime"))
+        # Read once, here: kept in attrs it would ride every derived frame.
+        cached_df.attrs.pop("cache_mtime", None)
         return cached_df
     _fetch_epoch = _time.time()
 

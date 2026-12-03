@@ -44,11 +44,11 @@ def _corpus(tmp_path, doc=None, stems=("AAA", "BBB", "CCC", "WB-200812"),
         _bars(tmp_path / "SPY.parquet", list(spy_days))
     if doc is not None:
         (tmp_path / "_splits.json").write_text(json.dumps(doc))
-        for stem, entry in (doc.get("files") or {}).items():
+        for stem in stems:
+            entry = (doc.get("files") or {}).get(stem) or {"events": []}
             evs = [(e["ex"], e["split_to"] / e["split_from"]) for e in entry["events"]]
-            if stem in stems and evs:
-                ex, ratio = se.latest_split(evs)
-                _set_stamp(tmp_path / f"{stem}.parquet", {"security": stem, "ex": ex, "ratio": ratio})
+            ex, ratio = se.latest_split(evs) or (None, 1.0)      # None: the no-split stamp
+            _set_stamp(tmp_path / f"{stem}.parquet", {"security": stem, "ex": ex, "ratio": ratio})
     for stem, stamp in (stamps or {}).items():
         _set_stamp(tmp_path / f"{stem}.parquet", stamp)
     return str(tmp_path)
@@ -316,7 +316,7 @@ def test_matching_stamps_use_the_file(tmp_path, caplog):
     out = se.corpus_split_events(["AAA", "BBB", "WB-200812"], _corpus(tmp_path, _DOC))
     assert out["AAA"]["events"] == [("2025-01-02", 0.1)]
     assert out["BBB"]["events"] == [("2014-06-09", 7.0)]
-    assert out["WB-200812"]["events"] == []                 # never split: no stamp, no events
+    assert out["WB-200812"]["events"] == []                 # never split: the no-split stamp
     assert "not on the split basis" not in caplog.text
 
 
@@ -335,6 +335,16 @@ def test_a_stamp_ahead_falls_back(tmp_path, caplog):
     d = _corpus(tmp_path, _DOC, stamps={"AAA": _st("AAA", "2026-12-03", 2.0)})
     assert "AAA" not in se.corpus_split_events(["AAA"], d)
     assert "stamp ahead" in caplog.text
+
+
+@pytest.mark.parametrize("stamp", [
+    {"security": "WB-200812", "ex": None, "ratio": 2.0},
+    {"security": "WB-200812", "ex": None, "ratio": True},
+    {"security": "WB-200812", "ex": None},
+])
+def test_a_malformed_no_split_stamp_falls_back(tmp_path, stamp):
+    d = _corpus(tmp_path, _DOC, stamps={"WB-200812": stamp})
+    assert "WB-200812" not in se.corpus_split_events(["WB-200812"], d)
 
 
 def test_a_stamp_on_a_security_the_file_says_never_split_falls_back(tmp_path, caplog):
@@ -363,11 +373,19 @@ def test_weekend_build_pair_is_caught_both_ways(tmp_path):
 
 
 def test_no_stamp_falls_back(tmp_path, caplog):
-    # A file written before stamps existed (or by a writer that dropped it).
-    d = _corpus(tmp_path, _DOC, stamps={"AAA": None})
-    out = se.corpus_split_events(["AAA", "BBB"], d)
-    assert "AAA" not in out and "BBB" in out
+    # A file written before stamps existed, or by a writer that changed its
+    # basis without proof: unknown, even for a security the file says never
+    # split (data #66 QA session 1).
+    d = _corpus(tmp_path, _DOC, stamps={"AAA": None, "WB-200812": None})
+    out = se.corpus_split_events(["AAA", "BBB", "WB-200812"], d)
+    assert set(out) == {"BBB"}
     assert "no split stamp" in caplog.text
+
+
+def test_a_no_split_stamp_with_events_falls_back(tmp_path, caplog):
+    d = _corpus(tmp_path, _DOC, stamps={"AAA": _st("AAA", None, 1.0)})
+    assert "AAA" not in se.corpus_split_events(["AAA"], d)
+    assert "verified split-free" in caplog.text
 
 
 @pytest.mark.parametrize("stamp", [
@@ -376,6 +394,7 @@ def test_no_stamp_falls_back(tmp_path, caplog):
     _st("AAA", "2025-01-02", "0.1"),           # ratio not a number
     _st("AAA", "2025-01-02", True),
     _st("AAA", 20250102, 0.1),                 # ex not a string
+    _st("AAA", None, 0.1),                     # no-split stamp must have ratio 1
     _st("AAA", "2025-01-02", 0.2),             # same day, different ratio
 ])
 def test_a_stamp_that_does_not_describe_this_file_falls_back(tmp_path, stamp):
@@ -566,3 +585,74 @@ def test_the_price_basis_day_is_the_new_york_date():
     epoch = pd.Timestamp("2024-01-02 03:00", tz="UTC").timestamp()
     assert poly._ny_day(epoch) == "2024-01-01"
     assert poly._ny_day(pd.Timestamp("2024-01-02 15:00", tz="UTC").timestamp()) == "2024-01-02"
+
+
+# --- QA session 14: the stamp the bars were loaded with; resolver names; Polygon attrs ---
+
+def test_the_stamp_is_the_one_the_bars_were_loaded_with(tmp_path, monkeypatch, caplog):
+    # A sync between the load and the check rewrites AAA (re-based bars, a new
+    # stamp) and _splits.json to match each other: the bars in memory are the
+    # OLD ones, so the new file must not vouch for them.
+    from services import parquet_service as ps
+    monkeypatch.setattr(ps, "_LOADED_SPLIT_STAMPS", {})
+    d = _corpus(tmp_path, _DOC)
+    cfg = {"parquet_data_dir": d}
+    assert ps.get_price_data("AAA", "2024-01-01", "2024-01-31", cfg) is not None
+    assert se.corpus_split_events(["AAA"], d)["AAA"]["events"] == [("2025-01-02", 0.1)]
+    newer = {**_DOC, "through": "2026-12-05", "files": {**_DOC["files"], "AAA": {"events": [
+        {"ex": "2025-01-02", "split_from": 10, "split_to": 1},
+        {"ex": "2026-12-04", "split_from": 1, "split_to": 2}]}}}
+    (tmp_path / "_splits.json").write_text(json.dumps(newer))
+    _set_stamp(tmp_path / "AAA.parquet", _st("AAA", "2026-12-04", 2.0))
+    assert "AAA" not in se.corpus_split_events(["AAA"], d)
+    assert "stamp behind" in caplog.text
+    # Reloaded: the bars are now the new ones, and so is the stamp.
+    ps.get_price_data("AAA", "2024-01-01", "2024-01-31", cfg)
+    assert len(se.corpus_split_events(["AAA"], d)["AAA"]["events"]) == 2
+
+
+def test_a_file_that_changed_while_loading_falls_back(tmp_path, monkeypatch, caplog):
+    from services import parquet_service as ps
+    monkeypatch.setattr(ps, "_LOADED_SPLIT_STAMPS", {})
+    d = _corpus(tmp_path, _DOC)
+    path = os.path.join(d, "AAA.parquet")
+    before = os.stat(path)
+    _set_stamp(tmp_path / "AAA.parquet", _st("AAA", "2025-01-02", 0.1))   # rewritten mid-load
+    os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns + 10**9))
+    ps._note_loaded_split_stamp(path, before)
+    assert ps.loaded_split_stamp(path) == (True, ps.CHANGED_WHILE_LOADED)
+    assert "AAA" not in se.corpus_split_events(["AAA"], d)
+    assert "changed while its bars were being loaded" in caplog.text
+
+
+@pytest.mark.parametrize("stem, sym", [("BRK.B", "BRK-B"), ("ALTR-201512", "ALTR")])
+def test_a_resolved_symbol_reads_its_own_files_stamp(tmp_path, stem, sym):
+    doc = {**_DOC, "known": [stem], "known_since_coverage": [],
+           "files": {stem: {"events": [{"ex": "2014-06-09", "split_from": 1, "split_to": 2}]}}}
+    d = _corpus(tmp_path, doc, stems=(stem,))
+    assert se.corpus_split_events([sym], d)[sym]["events"] == [("2014-06-09", 2.0)]
+    _set_stamp(tmp_path / f"{stem}.parquet", None)
+    assert sym not in se.corpus_split_events([sym], d)
+
+
+def test_a_stamp_for_a_split_after_through_falls_back(tmp_path):
+    # The reader drops events after `through`; a stamp for one is "ahead".
+    doc = {**_DOC, "files": {**_DOC["files"], "AAA": {"events": [
+        {"ex": "2025-01-02", "split_from": 10, "split_to": 1},
+        {"ex": "2026-12-05", "split_from": 1, "split_to": 2}]}}}
+    d = _corpus(tmp_path, doc)                 # auto-stamped with the 2026-12-05 split
+    assert "AAA" not in se.corpus_split_events(["AAA"], d)
+
+
+def test_an_index_cache_hit_records_no_basis_and_attrs_are_not_kept(cache_dir, monkeypatch, basis):
+    from helpers import caching
+    df = pd.DataFrame({"Open": [1.0], "High": [1.0], "Low": [1.0], "Close": [1.0], "Volume": [1.0]},
+                      index=pd.DatetimeIndex(["2024-01-02"], tz="UTC", name="Datetime"))
+    for sym in ("I:VIX", "AAA"):
+        caching.set_cached_data(df, sym, "2024-01-01", "2024-01-10", "day", 1)
+    monkeypatch.setattr(poly.SESSION, "get", lambda *a, **k: pytest.fail("cache hit expected"))
+    poly.get_price_data("I:VIX", "2024-01-01", "2024-01-10", _price_cfg())
+    assert poly.price_basis_day("I:VIX") is None
+    out = poly.get_price_data("AAA", "2024-01-01", "2024-01-10", _price_cfg())
+    assert poly.price_basis_day("AAA") is not None
+    assert "cache_mtime" not in out.attrs

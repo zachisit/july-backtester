@@ -121,7 +121,8 @@ def _coverage_fields(path: str):
 
 #: Parquet key-value metadata key of a corpus file's split stamp (data repo
 #: ``scripts/split_stamp.py``): ``{"security", "ex", "ratio"}`` of the latest
-#: split its stored bars are adjusted for; no key = no split.
+#: split its stored bars are adjusted for, ``"ex": null`` (ratio 1) for bars
+#: verified to have no split. No key = unknown.
 STAMP_KEY = b"july.split_basis"
 
 
@@ -150,16 +151,24 @@ def latest_split(events) -> tuple[str, float] | None:
     return ex, ratio
 
 
-def stamp_mismatch(sid: str, events, stamp: dict | None) -> str | None:
+def stamp_mismatch(sid: str, events, stamp) -> str | None:
     """Why the parquet's stamp does not describe the bars ``events`` assume,
-    or ``None`` when it does (no events and no stamp included)."""
+    or ``None`` when it does. No stamp is unknown: never a match."""
+    from services.parquet_service import CHANGED_WHILE_LOADED
+
     want = latest_split(events)
+    if stamp == CHANGED_WHILE_LOADED:
+        return "its file changed while its bars were being loaded"
     if stamp is None:
-        return None if want is None else f"no split stamp; _splits.json's latest split is {want[0]}"
+        return "no split stamp (its split basis is unknown)"
     ex, ratio = stamp.get("ex"), stamp.get("ratio")
-    if str(stamp.get("security", "")).upper() != sid or not isinstance(ex, str) \
-            or isinstance(ratio, bool) or not isinstance(ratio, (int, float)):
+    if str(stamp.get("security", "")).upper() != sid or not (ex is None or isinstance(ex, str)) \
+            or isinstance(ratio, bool) or not isinstance(ratio, (int, float)) \
+            or (ex is None and ratio != 1):
         return f"its split stamp is not this security's ({stamp!r})"
+    if ex is None:
+        return None if want is None else \
+            f"stamp behind: its bars are verified split-free, _splits.json's latest split is {want[0]}"
     if want is None:
         return f"stamp ahead: its bars are adjusted for a {ex} split _splits.json does not list"
     if ex != want[0] or not math.isclose(ratio, want[1], rel_tol=1e-9):
@@ -174,13 +183,16 @@ def corpus_split_events(symbols, data_dir: str) -> dict:
     A verified security's events are used only when its parquet's split stamp
     matches its latest event (:func:`stamp_mismatch`): the stamp is written
     into the file with the bars it describes, so it says exactly which splits
-    THOSE bars are adjusted for, whichever sync they came from. A mismatch
+    THOSE bars are adjusted for, whichever sync they came from. The stamp is
+    the one recorded when the run loaded the bars
+    (:func:`services.parquet_service.loaded_split_stamp`), so a sync between
+    the load and this check cannot vouch for bars already in memory. A mismatch
     (a stamp behind or ahead of the file, or none) falls back for that
     security only -- the adjusted floor, unless a raw print gives its scale,
     with refusals counted as ``zero_size_adjusted_scale``.
     """
     from helpers.rule_based_universe import SPLITS_FILE, load_corpus_splits
-    from services.parquet_service import _find_parquet
+    from services.parquet_service import _find_parquet, loaded_split_stamp
 
     path = os.path.join(data_dir, SPLITS_FILE)
     if not os.path.exists(path):
@@ -232,7 +244,15 @@ def corpus_split_events(symbols, data_dir: str) -> dict:
             missing += 1
             continue
         evs = ev_u.get(sid, [])
-        why = stamp_mismatch(sid, evs, read_split_stamp(os.path.join(data_dir, fname)) if fname else None)
+        stamp = None
+        if fname:
+            # The stamp the bars in memory were loaded with (a sync after the
+            # load must not vouch for them); a file not loaded here is read now.
+            fpath = os.path.join(data_dir, fname)
+            loaded, stamp = loaded_split_stamp(fpath)
+            if not loaded:
+                stamp = read_split_stamp(fpath)
+        why = stamp_mismatch(sid, evs, stamp)
         if why is not None:
             stale.append(f"{sym} ({why})")
             continue
