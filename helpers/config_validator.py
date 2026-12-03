@@ -57,6 +57,7 @@ KNOWN_KEYS: set[str] = {
     "universe_rebase",        # "annual" (default) | "quarterly" | "monthly" | "none"
     "universe_span_cache",
     "parquet_data_dir",
+    "parquet_bare_index_files",  # True = I:VIX may read a bare VIX.parquet as the index (#521)
     "merged_data_root",
     # SECTION 2: Backtest Period & Capital
     "start_date",

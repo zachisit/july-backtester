@@ -72,6 +72,11 @@ def _load_equity_file(path: Path) -> "pd.Series | None":
             series = series[series.index.notna()]
             if series.empty:
                 return None
+        if not series.index.is_monotonic_increasing:
+            # Date order before anything reads its ends: the capital inference
+            # and the scale checks below take values.iloc[0] as the opening
+            # balance (#520 review, a reversed file was rejected as off-scale).
+            series = series.sort_index(kind="mergesort")
         return series
     except Exception:
         return None
@@ -294,8 +299,28 @@ def _wfa_inputs_capital(wfa_inputs: "dict | None") -> float | None:
     return None
 
 
+def _last_exit_date(trades_df: "pd.DataFrame | None") -> "pd.Timestamp | None":
+    """The last trade exit date (day precision, wall time), or None if unknown."""
+    if trades_df is None:
+        return None
+    col = next((c for c in ('Ex. date', 'ExitDate') if c in trades_df.columns), None)
+    if col is None:
+        return None
+    stamps = []
+    for v in trades_df[col].dropna():
+        try:
+            ts = pd.Timestamp(v)
+        except (TypeError, ValueError):
+            continue
+        if pd.isna(ts):
+            continue
+        stamps.append(ts.tz_localize(None) if ts.tzinfo is not None else ts)
+    return max(stamps).normalize() if stamps else None
+
+
 def _curve_for_report(timeline: "pd.Series | None", capital: float | None,
-                      equity_path: Path, *, warn: bool = True) -> "pd.Series | None":
+                      equity_path: Path, *, warn: bool = True,
+                      last_exit: "pd.Timestamp | None" = None) -> "pd.Series | None":
     """The equity curve to hand the report, or None when its scale is unknown.
 
     The report reads the curve as dollar balances (equity chart, drawdown $,
@@ -307,6 +332,12 @@ def _curve_for_report(timeline: "pd.Series | None", capital: float | None,
     :func:`_fallback_initial_capital` has verified it. With no known capital
     (the default is being assumed) the scale is unverified, so the curve is
     left out and the dollar figures come from the trade log.
+
+    A curve whose last valid point falls before ``last_exit`` (the last trade
+    exit date) is also left out: the curve and the trade log then cover
+    different periods, and the trades after the curve's end would be shown as
+    "not in the trade log" (#520 review). Trailing blank rows are fine as long
+    as the remaining curve still covers every exit.
     """
     if timeline is None:
         return None
@@ -314,7 +345,13 @@ def _curve_for_report(timeline: "pd.Series | None", capital: float | None,
     if values.empty:
         return timeline
     first = float(values.iloc[0])
-    if capital is None:
+    if len(values) < 2:
+        why = ("it has no ending balance (fewer than two valid points), so it cannot "
+               "give a period's change")
+    elif last_exit is not None and _wall_date(values.index[-1]) < last_exit:
+        why = (f"its last valid point ({_wall_date(values.index[-1]).date()}) is before "
+               f"the last trade exit ({last_exit.date()}), so it does not cover every trade")
+    elif capital is None:
         why = "its scale could not be verified"
     elif not _all_finite(values):
         why = "it contains values that are not finite (inf)"
@@ -329,10 +366,17 @@ def _curve_for_report(timeline: "pd.Series | None", capital: float | None,
     return None
 
 
+def _wall_date(ts) -> "pd.Timestamp":
+    ts = pd.Timestamp(ts)
+    return (ts.tz_localize(None) if ts.tzinfo is not None else ts).normalize()
+
+
 def _configure_report_curves(config: dict, timeline: "pd.Series | None",
-                             capital: float | None, equity_path: Path) -> None:
+                             capital: float | None, equity_path: Path,
+                             trades_df: "pd.DataFrame | None" = None) -> None:
     """Validate the report and WFA equity curves on their own capital bases."""
-    report_curve = _curve_for_report(timeline, capital, equity_path)
+    last_exit = _last_exit_date(trades_df)
+    report_curve = _curve_for_report(timeline, capital, equity_path, last_exit=last_exit)
     if report_curve is not None:
         config['PORTFOLIO_TIMELINE'] = report_curve
 
@@ -340,7 +384,7 @@ def _configure_report_curves(config: dict, timeline: "pd.Series | None",
     if wfa_capital is not None and wfa_capital != capital:
         # A missing WFA curve triggers its own closed-trade basis message.
         config['WFA_PORTFOLIO_TIMELINE'] = _curve_for_report(
-            timeline, wfa_capital, equity_path, warn=False)
+            timeline, wfa_capital, equity_path, warn=False, last_exit=last_exit)
 
 
 def _load_strategy_verdicts(run_dir: Path) -> list[dict]:
@@ -662,7 +706,8 @@ def main():
                     portfolio_timeline, _batch_equity_path, trades_df)
                 if _capital is not None:
                     this_config['INITIAL_EQUITY'] = _capital
-            _configure_report_curves(this_config, portfolio_timeline, _capital, _batch_equity_path)
+            _configure_report_curves(this_config, portfolio_timeline, _capital, _batch_equity_path,
+                                     trades_df)
             _verdict_match = _match_strategy_verdict(_strategy_verdicts, csv_file.stem,
                                                     csv_file.parent.name)
             if _verdict_match is not None:
@@ -755,7 +800,8 @@ def main():
             'NOISE_CSV_PATH': _noise_csv_single,
         }
         _capital = args.equity if args.equity is not None else initial_capital
-        _configure_report_curves(config_params, portfolio_timeline, _capital, _equity_path)
+        _configure_report_curves(config_params, portfolio_timeline, _capital, _equity_path,
+                                 trades_df)
         if bars_per_year is not None:
             config_params['TRADING_DAYS_PER_YEAR'] = bars_per_year
         if risk_free_rate is not None:

@@ -255,12 +255,13 @@ class TestIntegerUnitsClampStaysWhole:
 
 
 # --------------------------------------------------------------------------
-# (f) #510 review W2: point_value != 1 on a cash_full instrument is rejected.
-#     Entry debits notional * point_value; every cash_full long exit credits
-#     shares * price with no multiplier, so the setting leaked cash on each
-#     round trip ($99,960 expected, $39,972 booked on a flat trade).
+# (f) #510 review W2: point_value != 1 on a cash_full instrument. Entry debits
+#     notional * point_value, so every long exit must credit the same scale
+#     ($99,960.01 on Whiz's flat trade, not $39,972.01). #510 rejected the
+#     setting; it is now supported. Per-exit-path coverage lives in
+#     tests/test_cash_long_point_value.py.
 # --------------------------------------------------------------------------
-class TestCashFullPointValueRejected:
+class TestCashFullPointValueSupported:
     def _run(self, override):
         dates = pd.bdate_range("2024-01-02", periods=6)
         sig = pd.Series([0, 1, 0, 0, -1, 0], index=dates)
@@ -269,21 +270,30 @@ class TestCashFullPointValueRejected:
             {"T": _flat(dates, 100.0)}, {"T": sig}, CASH, 1.0,
             None, None, None, {"type": "none"})
 
-    @pytest.mark.parametrize("override", [
-        {"point_value": 2.5},                                   # Whiz's repro
-        {"point_value": 0.5, "commission_value": 0.05},
-        # A future forced onto cash_full keeps its multiplier: same mismatch.
-        {"asset_class": "future", "point_value": 20.0, "margin_mode": "cash_full"},
-    ])
-    def test_rejected(self, frictionless, monkeypatch, override):
+    def test_whiz_repro_ends_at_cash_minus_fees(self, frictionless, monkeypatch):
         monkeypatch.setitem(CONFIG, "instruments", {})
-        with pytest.raises(ValueError, match="point_value != 1 is not supported for cash_full"):
-            self._run(override)
-
-    def test_unit_point_value_still_runs(self, frictionless, monkeypatch):
-        monkeypatch.setitem(CONFIG, "instruments", {})
-        result = self._run({"point_value": 1.0, "commission_value": 0.05})
+        result = self._run({"point_value": 2.5, "commission_value": 0.05})
         trade, = result["trade_log"]
+        assert trade["Shares"] == pytest.approx(CASH / (100.0 * 2.5 + 0.05), rel=1e-12)
+        assert result["portfolio_timeline"].iloc[-1] == pytest.approx(99_960.01, abs=0.005)
+
+    @pytest.mark.parametrize("override, commission", [
+        ({"point_value": 2.5}, COMMISSION),
+        ({"point_value": 0.5, "commission_value": 0.05}, 0.05),
+        # A future forced onto cash_full keeps its multiplier and is funded in full.
+        ({"asset_class": "future", "point_value": 20.0, "margin_mode": "cash_full",
+          "commission_value": 0.05}, 0.05),
+        ({"point_value": 1.0, "commission_value": 0.05}, 0.05),
+    ])
+    def test_flat_round_trip_books_close(self, frictionless, monkeypatch, override, commission):
+        monkeypatch.setitem(CONFIG, "instruments", {})
+        result = self._run(override)
+        trade, = result["trade_log"]
+        pv = override["point_value"]
+        # A futures asset_class keeps its tick slippage, so price the fills.
+        assert trade["Profit"] == pytest.approx(
+            (trade["ExitPrice"] - trade["EntryPrice"]) * trade["Shares"] * pv
+            - 2 * trade["Shares"] * commission, rel=1e-9)
         assert result["portfolio_timeline"].iloc[-1] == pytest.approx(
             CASH + trade["Profit"], rel=CASH_RTOL)
 

@@ -253,6 +253,22 @@ class TestZeroTradeGatedRun:
         assert res is None
         assert _counter_records(caplog) == []
 
+    def test_idle_cash_zero_trade_run_carries_counters_in_result(self, caplog):
+        # With idle cash earning a return (#516) a no-trade run returns its
+        # cash-only result instead of None, so the gate counters go in that
+        # result like any other, and no counter log record is emitted.
+        cfg = _cfg()
+        cfg["rotation"]["cash_rate_annual"] = 0.05
+        gate = _scheduled(None, None)
+        with caplog.at_level(logging.DEBUG, logger="helpers.rotation"):
+            res = rotation.run_rotation(_universe(), _rank, cfg, regime_gate=gate,
+                                        entry_gate=lambda d, dt: True)
+        assert res is not None and res["Trades"] == 0
+        assert res["cash_interest_total"] > 0
+        assert res["regime_gate_errors"] == len(gate.calls) > 0
+        assert res["entry_gate_errors"] == 0
+        assert _counter_records(caplog) == []
+
     def test_traded_run_logs_no_counter_record(self, caplog):
         with caplog.at_level(logging.DEBUG, logger="helpers.rotation"):
             res = rotation.run_rotation(_universe(), _rank, _cfg(), regime_gate=lambda d, dt: True)
