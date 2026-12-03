@@ -345,3 +345,35 @@ def test_next_open_time_stop_without_an_open_fills_at_close_and_does_not_fund():
     aaa_t = _trades(res, "AAA")[0]
     assert aaa_t["ExitReason"] == "Time Stop" and aaa_t["ExitDate"][:10] == "2024-01-03"
     assert [t for t in _trades(res, "BBB") if t["EntryDate"][:10] == "2024-01-03"] == []
+
+
+@pytest.mark.parametrize("gap_fill", ["open", "level"])
+def test_pending_exit_releases_only_what_the_open_paid(gap_fill):
+    # AAA (600 sh at 100) has a -1 pending and gaps to an 80 Open, below its
+    # 95 stop. Its sell order was in at the open, so 600 * 80 = 48,000 funds
+    # that open: 40,000 + 48,000 = 88,000. BBB (60% of equity at the open,
+    # 40,000 + 600 * 80 = 88,000 -> 52,800) fills; CCC gets the remaining
+    # 35,200 -> 704 sh. Under stop_gap_fill="level" the stop is booked at 95
+    # (57,000), but only the 48,000 the open paid may fund the open.
+    d = _frame([100, 100, 100, 80, 80, 80], [100, 100, 100, 80, 80, 80],
+               [100, 100, 100, 80, 80, 80], [100, 100, 100, 80, 80, 80])
+    res = _run({"AAA": d, "BBB": _flat(50), "CCC": _flat(50)},
+               {"AAA": [1, 0, -1, 0, 0, 0], "BBB": [0, 0, 1, 0, 0, 0],
+                "CCC": [0, 0, 1, 0, 0, 0]}, alloc=0.6, stop_gap_fill=gap_fill)
+    assert _trades(res, "BBB")[0]["Shares"] == 1056.0
+    assert _trades(res, "CCC")[0]["Shares"] == 704.0
+
+
+def test_heat_book_keeps_every_later_in_bar_exit_with_reentry_guard_off():
+    # Guard off: AAA (0.6% heat) is stopped later on d3, re-enters at the d3
+    # open and is stopped again on its fill bar -- two closed AAA positions,
+    # both held at the open. With BBB that is 1.8% > 1.5%: BBB is refused.
+    # Keying the heat book by symbol collapsed the two AAA entries (1.2%).
+    res = _run({"AAA": _dips_d3(), "BBB": _flat(50)},
+               {"AAA": [1, 0, 1, 0, 0, 0], "BBB": [0, 0, 1, 0, 0, 0]}, alloc=0.3,
+               max_portfolio_heat=0.015, target_risk_per_trade=0.02,
+               open_exec_same_bar_reentry_guard=False, entry_trigger="level")
+    aaa = _trades(res, "AAA")
+    assert [t["ExitDate"][:10] for t in aaa] == ["2024-01-04", "2024-01-04"]
+    assert _trades(res, "BBB") == []
+
