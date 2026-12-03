@@ -448,3 +448,88 @@ def test_pending_exit_does_not_count_toward_heat():
                max_portfolio_heat=0.015, target_risk_per_trade=0.02)
     assert _trades(res, "AAA")[0]["ExitReason"].startswith("Stop Loss")
     assert len(_trades(res, "BBB")) == 1
+
+
+# --- (6) every later-in-bar exit kind the issue names is withheld ----------
+
+def test_close_mode_time_stop_does_not_fund_the_open():
+    # A 2-session close-mode time stop sells AAA at the d2 Close: BBB's order
+    # at the d2 open saw $0 of cash.
+    res = _run({"AAA": _flat(100), "BBB": _flat(50)},
+               {"AAA": [1, 0, 0, 0, 0, 0], "BBB": [0, 1, 0, 0, 0, 0]}, alloc=1.0,
+               stop={"type": "none", "time_stop": {"sessions": 2, "exit": "close"}})
+    aaa, = _trades(res, "AAA")
+    assert aaa["ExitReason"] == "Time Stop" and aaa["ExitDate"][:10] == "2024-01-03"
+    assert _trades(res, "BBB") == []
+
+
+def test_last_close_pit_exit_does_not_fund_the_open():
+    aaa = _flat(100)
+    aaa["_pit_force_exit"] = [False, False, True, False, False, False]
+    res = _run({"AAA": aaa, "BBB": _flat(50)},
+               {"AAA": [1, 0, 0, 0, 0, 0], "BBB": [0, 1, 0, 0, 0, 0]}, alloc=1.0,
+               stop={"type": "none"})
+    aaa_t, = _trades(res, "AAA")
+    assert aaa_t["ExitReason"] == "PIT Membership Exit (last available close)"
+    assert _trades(res, "BBB") == []
+
+
+@pytest.mark.parametrize("side, sig, px", [
+    ("long", [1, 0, 0, 0, 0, 0], 94), ("short", [-2, 0, 0, 0, 0, 0], 106)])
+def test_futures_margin_call_at_close_does_not_fund_the_open(side, sig, px):
+    # 1500 MES post 75,000 margin: 25,000 free at the d3 open -> 500 contracts.
+    # The margin call at the d3 Close loses 45,000 and frees 75,000 (55,000
+    # free after it); that must not fund the open (it gave 1,100).
+    d = _frame([100] * 6, [100, 100, 100, max(px, 100), max(px, 100), max(px, 100)],
+               [100, 100, 100, min(px, 100), min(px, 100), min(px, 100)],
+               [100, 100, 100, px, px, px])
+    res = _run({"MESM6": d, "MESZ6": _mes([100] * 6, [100] * 6)},
+               {"MESM6": sig, "MESZ6": [0, 0, 1, 0, 0, 0]},
+               alloc=0.1, fixed_contracts_per_trade=1500, maintenance_margin_pct=0.05,
+               stop={"type": "none"}, **_FUT)
+    assert _trades(res, "MESM6")[0]["ExitReason"] == "Margin Call"
+    assert _trades(res, "MESZ6")[0]["Shares"] == 500.0
+
+
+def test_later_in_bar_loss_binds_without_double_counting():
+    # MESH6 + MESM6 hold 600 contracts each (60,000 margin, 40,000 free at the
+    # open). MESM6 gaps to 80 and loses 60,000 while freeing 30,000: free
+    # margin after the bar is 10,000. The loss binds (200 contracts, not the
+    # open's 800) and is charged once (not 0).
+    gap = _frame([100, 100, 100, 80, 80, 80], [100, 100, 100, 80, 80, 80],
+                 [100, 100, 100, 80, 80, 80], [100, 100, 100, 80, 80, 80])
+    res = _run({"MESH6": _flat(100), "MESM6": gap, "MESZ6": _flat(100)},
+               {"MESH6": [1, 0, 0, 0, 0, 0], "MESM6": [1, 0, 0, 0, 0, 0],
+                "MESZ6": [0, 0, 1, 0, 0, 0]},
+               alloc=0.1, fixed_contracts_per_trade=600, **_FUT)
+    assert _trades(res, "MESZ6")[0]["Shares"] == 200.0
+
+
+# --- (7) the Open cap is exact under impact and tick slippage ---------------
+
+@pytest.mark.parametrize("side", ["long", "short"])
+def test_open_cap_includes_market_impact(side):
+    d, sig = _gap_book(side)
+    d["Volume"] = 6000.0
+    shares = {}
+    for gap_fill in ("open", "level"):
+        res = _run({"AAA": d, "BBB": _flat(50)}, {"AAA": sig, "BBB": [0, 0, 1, 0, 0, 0]},
+                   alloc=1.0, stop_gap_fill=gap_fill, volume_impact_coeff=0.1)
+        shares[gap_fill] = _trades(res, "BBB")[0]["Shares"]
+    assert shares["level"] == pytest.approx(shares["open"], rel=1e-12), shares
+
+
+@pytest.mark.parametrize("side", ["long", "short"])
+def test_open_cap_includes_tick_slippage(side):
+    # 4-tick futures slippage is additive, so the slippage direction matters.
+    _, sig = _gap_book(side)
+    px = 90 if side == "long" else 110
+    rows = [100, 100, 100, px, px, px]
+    fut = {**_FUT, "instruments": {**_FUT["instruments"], "futures_slippage_ticks": 4.0}}
+    got = {}
+    for gap_fill in ("open", "level"):
+        res = _run({"MESM6": _frame(rows, rows, rows, rows), "MESZ6": _flat(400)},
+                   {"MESM6": sig, "MESZ6": [0, 0, 1, 0, 0, 0]},
+                   alloc=0.1, fixed_contracts_per_trade=500, stop_gap_fill=gap_fill, **fut)
+        got[gap_fill] = _trades(res, "MESZ6")[0]["Shares"]
+    assert got == {"open": 349.0, "level": 349.0}
