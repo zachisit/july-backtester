@@ -546,3 +546,18 @@ def test_integer_unit_override_keeps_an_exact_as_traded_count(signal, k):
                max_position_pct=(k + 0.5) * 30 / 100_000, **over)
     t, = res["trade_log"]
     assert t["Shares"] * 900 == pytest.approx(float(k))
+
+
+@pytest.mark.parametrize("signal", [1, -2], ids=["long", "short"])
+def test_a_margined_equity_is_outside_the_fix_and_not_counted(signal):
+    # An equity on initial_margin sizes through the margin branch (whole
+    # adjusted units): no as-traded scale there, so it is neither rescaled nor
+    # counted -- with or without a history (documented exclusion).
+    over = {"instruments": {"overrides": {"REV": {"asset_class": "equity", "margin_mode": "initial_margin",
+                                                   "initial_margin_pct": 1.0}}}}
+    for events in ({}, {"REV": {"events": _LATER, "from": None}}):
+        res = _run({"OK": _flat(50.0), "REV": _flat(27_000.0)},
+                   {"OK": [1, 0, 0, 0, 0, 0], "REV": [signal, 0, 0, 0, 0, 0]},
+                   split_events=events, **over)
+        assert "REV" not in [t["Symbol"] for t in res["trade_log"]]
+        assert "zero_size_adjusted_scale" not in _reasons(res)

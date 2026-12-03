@@ -71,9 +71,12 @@ def _round_units_traded(inst, units, scale=None):
 
 
 def _splits_apply(inst):
-    """Splits are an equity concept (#509): futures -- whatever their margin
-    mode -- never get a share scale or an adjusted-scale count."""
-    return inst.asset_class == _inst.EQUITY
+    """Where the as-traded scale applies (#509): a cash-funded equity. Futures
+    -- whatever their margin mode -- never split. An equity overridden onto
+    ``initial_margin`` sizes through the margin branch, which works in whole
+    adjusted units and never sees the scale, so it is left out too (neither
+    rescaled nor counted as an adjusted-scale refusal)."""
+    return inst.asset_class == _inst.EQUITY and inst.margin_mode == _inst.CASH_FULL
 
 
 def _as_traded_scale(events_entry, fill_day, raw_scale_at_signal=None, signal_day=None,
