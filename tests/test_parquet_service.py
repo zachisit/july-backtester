@@ -680,3 +680,96 @@ class TestDollarVixParquet:
         config = _config_for(tmp_path)
         result = get_price_data("$VIX", "2023-01-01", "2023-12-31", config)
         assert result is None
+
+
+# ---------------------------------------------------------------------------
+# TestIndexPrefixNeverLoadsBareEquity (#521)
+# ---------------------------------------------------------------------------
+
+class TestIndexPrefixNeverLoadsBareEquity:
+    """#521: under parquet, ``I:VIX`` with no ``I_VIX.parquet`` fell back to the
+    bare ``VIX.parquet`` -- in the Norgate corpus that is VIX the stock, while
+    the index is ``$VIX.parquet``. An index-prefixed request now tries the
+    ``$`` index spelling, and reads a bare file as the index only with the
+    explicit ``parquet_bare_index_files`` opt-in (Codex C1: no folder layout
+    proves the bare files are indices).
+    """
+
+    @staticmethod
+    def _norgate_folder(tmp_path, with_dollar_vix=True):
+        _make_ohlcv_df(10).assign(Close=150.0).to_parquet(tmp_path / "VIX.parquet")  # the stock
+        if with_dollar_vix:
+            _make_ohlcv_df(10).assign(Close=16.0).to_parquet(tmp_path / "$VIX.parquet")  # the index
+        _make_ohlcv_df(10).assign(Close=5000.0).to_parquet(tmp_path / "$SPX.parquet")
+        return _config_for(tmp_path)
+
+    @pytest.mark.parametrize("request_symbol", ["I:VIX", "$I:VIX", "^VIX", "i:vix"])
+    def test_index_request_loads_dollar_index_not_bare_stock(self, tmp_path, request_symbol):
+        cfg = self._norgate_folder(tmp_path)
+        df = get_price_data(request_symbol, "2023-01-01", "2023-12-31", cfg)
+        assert df is not None
+        assert (df["Close"] == 16.0).all()
+
+    def test_yahoo_alias_maps_to_canonical_dollar_index(self, tmp_path):
+        cfg = self._norgate_folder(tmp_path)
+        df = get_price_data("^GSPC", "2023-01-01", "2023-12-31", cfg)
+        assert df is not None and (df["Close"] == 5000.0).all()
+
+    def test_norgate_folder_without_dollar_index_refuses_bare_stock(self, tmp_path, caplog):
+        cfg = self._norgate_folder(tmp_path, with_dollar_vix=False)
+        with caplog.at_level(logging.WARNING):
+            assert get_price_data("I:VIX", "2023-01-01", "2023-12-31", cfg) is None
+        assert "$VIX" in caplog.text and "VIX.parquet" in caplog.text
+
+    def test_partial_corpus_without_dollar_files_refuses_bare_stock(self, tmp_path, caplog):
+        # Codex C1: a subset of the Norgate corpus (no $ files) still holds the
+        # VIX stock as VIX.parquet; nothing proves it is the index.
+        _make_ohlcv_df(10).assign(Close=150.0).to_parquet(tmp_path / "VIX.parquet")
+        _make_ohlcv_df(10).assign(Close=400.0).to_parquet(tmp_path / "SPY.parquet")
+        with caplog.at_level(logging.WARNING):
+            assert get_price_data("I:VIX", "2023-01-01", "2023-12-31", _config_for(tmp_path)) is None
+        assert "parquet_bare_index_files" in caplog.text
+
+    def test_opt_in_reads_bare_file_as_index(self, tmp_path):
+        # The CSV convention, declared: bare VIX.parquet is the user's index file.
+        _make_ohlcv_df(10).assign(Close=16.0).to_parquet(tmp_path / "VIX.parquet")
+        cfg = {**_config_for(tmp_path), "parquet_bare_index_files": True}
+        df = get_price_data("I:VIX", "2023-01-01", "2023-12-31", cfg)
+        assert df is not None and (df["Close"] == 16.0).all()
+
+    def test_opt_in_still_prefers_dollar_index(self, tmp_path):
+        cfg = {**self._norgate_folder(tmp_path), "parquet_bare_index_files": True}
+        df = get_price_data("I:VIX", "2023-01-01", "2023-12-31", cfg)
+        assert df is not None and (df["Close"] == 16.0).all()
+
+    def test_opt_in_key_is_known_to_the_validator(self):
+        from helpers.config_validator import KNOWN_KEYS
+        assert "parquet_bare_index_files" in KNOWN_KEYS
+
+    def test_bare_request_is_unchanged(self, tmp_path):
+        cfg = self._norgate_folder(tmp_path)
+        df = get_price_data("VIX", "2023-01-01", "2023-12-31", cfg)
+        assert df is not None and (df["Close"] == 150.0).all()
+
+    def test_literal_i_underscore_file_still_wins(self, tmp_path):
+        cfg = self._norgate_folder(tmp_path)
+        _make_ohlcv_df(10).assign(Close=17.0).to_parquet(tmp_path / "I_VIX.parquet")
+        df = get_price_data("I:VIX", "2023-01-01", "2023-12-31", cfg)
+        assert df is not None and (df["Close"] == 17.0).all()
+
+
+def test_parquet_reads_are_never_served_from_the_data_cache():
+    """#522 Codex C2: the I:VIX guard runs inside parquet_service.get_price_data,
+    so it only holds if no cache answers first. main.py's factory returns the
+    parquet reader itself, and the caching wrapper (services/services.py) has
+    no parquet branch. A cache added later must key on parquet_data_dir and
+    parquet_bare_index_files, or skip parquet."""
+    import unittest.mock as mock
+    import services as svc_mod
+    import services.services as cached_svc
+    import services.parquet_service as pq
+    with mock.patch.object(svc_mod, "CONFIG", {"data_provider": "parquet"}):
+        assert svc_mod.get_data_service() is pq.get_price_data
+    with mock.patch.object(cached_svc, "CONFIG", {"data_provider": "parquet"}):
+        with pytest.raises(ValueError):
+            cached_svc.get_data_service()
