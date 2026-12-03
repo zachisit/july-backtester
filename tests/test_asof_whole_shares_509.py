@@ -609,7 +609,8 @@ def test_partial_scale_out_after_a_split_during_the_hold(events, frac, sold_real
 
 
 @pytest.mark.parametrize("split, sold_real", [(0.1, 16), (2.0, 333)], ids=["reverse", "forward"])
-@pytest.mark.parametrize("events", [None, {}], ids=["no_source", "no_history"])
+@pytest.mark.parametrize("events", [None, {}, {"REV": {"events": [], "from": None}}],
+                         ids=["no_source", "no_history", "empty_history"])
 def test_partial_after_a_split_with_only_a_raw_print(split, sold_real, events):
     # No split history: the scale comes from the per-bar Low_raw column. The split
     # on 2024-01-03 changes the print, and the partial (signal 01-03, fill
@@ -729,3 +730,54 @@ def test_a_partial_never_reads_a_carried_forward_raw_low(events):
     assert part[0]["Shares"] == int(part[0]["Shares"])
     held = sum(t["Shares"] for t in res["trade_log"])
     assert part[0]["Shares"] == float(int(held * 0.5))
+
+
+
+def test_a_partial_with_history_bridges_the_entry_print():
+    # QA session 22: the entry's scale comes from a raw print that carries a
+    # dividend factor (adjusted 24,300 vs raw 30: 810, not the history's 900).
+    # With a history, the partial bridges THAT scale to today (no split in
+    # between: 810) and sells 166 whole real shares; re-deriving it from the
+    # history alone gave 900 and sold 166.5.
+    over = {"instruments": {"overrides": {"REV": {"integer_units": True}}}}
+    px = 30 * 900 * 0.9
+    aux = {"REV": pd.DataFrame({"raw_low": [30.0] + [float("nan")] * 5}, index=_IDX)}
+    res = _run({"REV": _flat(px)}, {"REV": [1, 0, -0.5, 0, 0, 0]},
+               split_events={"REV": {"events": _LATER, "from": None}}, signal_aux=aux,
+               position_sizing_method="fixed", **over)
+    part = [t for t in res["trade_log"] if t["ExitReason"] == "Partial Scale-Out"]
+    assert len(part) == 1
+    assert part[0]["Shares"] * 810 == pytest.approx(166.0)
+
+
+@pytest.mark.parametrize("method", ["fixed_risk", "fixed"])
+def test_a_cash_full_futures_short_is_never_counted(method, caplog):
+    # QA session 22: a future overridden to cash_full reaches the short leg's
+    # whole-unit sites (one contract is unaffordable: the cash clamp fires);
+    # it has no split scale, so no zero_size_adjusted_scale. No trade is
+    # made, so the diagnostics are read from the run's log.
+    import logging
+    df = _flat(5000.0)
+    over = {"instruments": {"overrides": {"ESM6": {"asset_class": "future", "margin_mode": "cash_full"}}},
+            "allow_short": True, "risk_per_trade": 0.5, "max_position_pct": 5.0, "short_margin_requirement": 0.0}
+    with caplog.at_level(logging.INFO):
+        res = _run({"ESM6": df}, {"ESM6": [-2, 0, 0, -1, 0, 0]}, split_events={},
+                   position_sizing_method=method, **over)
+    if method == "fixed_risk":
+        # The site was reached (the cash clamp fired), in the result or the log.
+        assert "clamped_by_cash" in _reasons(res) or "fit available cash" in caplog.text
+    assert "zero_size_adjusted_scale" not in _reasons(res)
+    assert "whole-share floor came to zero" not in caplog.text
+
+
+def test_a_partial_records_no_conflict_diagnostic():
+    # The print/history conflict is an entry diagnostic: a partial scale-out
+    # that re-reads the same print does not count it again.
+    over = {"instruments": {"overrides": {"REV": {"integer_units": True}}}}
+    df = _flat(27_000.0)
+    df["Low_raw"] = 300.0                       # 90x, the history says 900x: a conflict
+    res = _run({"REV": df}, {"REV": [1, 0, -0.5, 0, 0, 0]},
+               split_events={"REV": {"events": _LATER, "from": None}},
+               position_sizing_method="fixed", **over)
+    assert any(t["ExitReason"] == "Partial Scale-Out" for t in res["trade_log"])
+    assert _diag(res, "split_factor_conflict") == 1

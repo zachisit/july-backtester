@@ -88,6 +88,14 @@ def is_multi_session(config: dict) -> bool:
     return (tf == "D" and mult > 1) or (tf == "H" and mult > 8) or (tf == "MIN" and mult > 480)
 
 
+def _is_cash_equity(symbol, config: dict) -> bool:
+    """A cash-funded equity: the only instrument a split scale applies to
+    (``portfolio_simulations._splits_apply``)."""
+    from helpers import instruments as _inst
+    inst = _inst.resolve_instrument(symbol, config)
+    return inst.asset_class == _inst.EQUITY and inst.margin_mode == _inst.CASH_FULL
+
+
 def _integer_unit_equities(config: dict) -> set:
     """Symbols with an ``integer_units`` override on a cash-funded equity:
     the only ones a non-``fixed_risk`` run floors to whole shares (a futures
@@ -127,6 +135,10 @@ def get_split_events(symbols, config: dict) -> dict | None:
         # (QA session 18 -- one Polygon call per symbol otherwise).
         wanted = {str(s).upper() for s in _integer_unit_equities(config)}
         symbols = [s for s in symbols if str(s).upper() in wanted]
+    else:
+        # fixed_risk floors every symbol, but only a cash-funded equity has a
+        # split scale (futures never do): look up only those (QA session 22).
+        symbols = [s for s in symbols if _is_cash_equity(s, config)]
     provider = str(config.get("data_provider", "polygon")).strip().lower()
     if provider == "parquet":
         from helpers.rule_based_universe import resolve_parquet_dir
@@ -311,13 +323,16 @@ def corpus_split_events(symbols, data_dir: str) -> dict:
             # On a case-insensitive filesystem the resolver returns the name as
             # requested (brk.b.parquet); the stamp check needs it as listed.
             fname = names.get(sid, fname)
-        if known_u is None or sid in known_u:
+        if sid in since_u:
+            # Checked first: with no `known` key (every other security then
+            # counts as known) it must still be gated at coverage_start
+            # (QA session 22).
+            frm = max(filter(None, (coverage_start, verified_from.get(sid))))
+        elif known_u is None or sid in known_u:
             # verified_from (when the file has it) is where the writer's check
             # started: a split before it is unverified, so the history applies
             # to fills from there on.
             frm = verified_from.get(sid)
-        elif sid in since_u:
-            frm = max(filter(None, (coverage_start, verified_from.get(sid))))
         else:
             missing += 1
             continue

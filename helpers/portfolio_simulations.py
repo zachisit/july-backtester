@@ -987,7 +987,7 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
 
     _split_conflict_warned = set()
 
-    def _entry_scale(symbol, df, signal_date, fill_date, aux=True):
+    def _entry_scale(symbol, df, signal_date, fill_date, aux=True, print_only=False):
         """As-traded units per adjusted unit for an entry filling on ``fill_date``
         (#509), or ``None`` when no as-traded price is known. Sources: a raw
         print (which wins) and the symbol's split history (``split_events``).
@@ -999,7 +999,10 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
         column), bridged to the fill by the history's events between the two.
         ``aux=False`` reads only the price frame's per-bar columns: for a bar
         that is not the entry's signal bar, where a carried-forward
-        ``signal_aux['raw_low']`` would make a price move look like a split."""
+        ``signal_aux['raw_low']`` would make a price move look like a split.
+        ``print_only=True`` returns ``None`` when there is no raw print (never
+        a history-only scale) and records no conflict diagnostic: for an
+        exit."""
         # Splits are an equity concept: a back-adjusted futures
         # series' raw/adjusted ratio is a roll offset, not a share scale.
         if not _splits_apply(instruments[symbol]):
@@ -1034,12 +1037,12 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
             raw_day = signal_date
             raw_scale = _raw_scale_at(signal_date, aux=aux)
         entry = split_events.get(symbol) if split_events else None
-        if raw_scale is None and entry is None:
+        if raw_scale is None and (entry is None or print_only):
             return None
         scale, conflict = _as_traded_scale(
             entry, fill_date, raw_scale, raw_day if pd.notna(raw_day) else None,
             intraday=str(CONFIG.get("timeframe", "D")).upper() in ("H", "MIN"))
-        if conflict:
+        if conflict and not print_only:
             _sizing_diag.record("split_factor_conflict", symbol)
             if symbol not in _split_conflict_warned and not _shadow:
                 _split_conflict_warned.add(symbol)
@@ -1543,26 +1546,26 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                 _pinst = instruments[symbol]
                 _praw = portfolio_data[symbol].loc[date].get('Open' if execution_time == 'open' else 'Close')
                 _pexit_shares = pos['shares'] * partial_fraction
-                # Whole units on the as-traded scale TODAY (#509): the entry's
-                # scale, carried across any split during the hold through the
-                # split history (scale x factor(entry) / factor(today)).
+                # Whole units on the as-traded scale TODAY (#509), as an entry
+                # would size it: a raw print wins -- today's per-bar raw
+                # column, else the exit signal bar's, bridged by any history
+                # (Codex QA: a history, even an empty one, must not override a
+                # print that shows a split during the hold). Never the
+                # strategy's raw_low here: a signal-bar value, it may be carried
+                # forward (QA session 21). With no print, the entry's scale is
+                # carried across any split during the hold through the history
+                # (scale x factor(entry) / factor(today)), else kept.
                 _pscale = pos.get('unit_scale')
-                if _pscale is not None and split_events and symbol in split_events:
-                    _pscale, _ = _as_traded_scale(
-                        split_events[symbol], date, raw_scale_at_signal=_pscale,
-                        signal_day=pos['entry_date'],
-                        intraday=str(CONFIG.get("timeframe", "D")).upper() in ("H", "MIN"))
-                elif _pscale is not None:
-                    # No history: the entry scale came from a raw print, so take
-                    # today's from today's per-bar raw column, else the exit
-                    # signal bar's (a split during the hold changes it); keep
-                    # the entry's if neither has one. Never the strategy's
-                    # raw_low here: a signal-bar value, it may be carried
-                    # forward (QA session 21).
+                if _pscale is not None:
                     _ps_now = _entry_scale(symbol, portfolio_data[symbol], signal_date_to_check, date,
-                                           aux=False)
+                                           aux=False, print_only=True)
                     if _ps_now is not None:
                         _pscale = _ps_now
+                    elif split_events and symbol in split_events:
+                        _pscale, _ = _as_traded_scale(
+                            split_events[symbol], date, raw_scale_at_signal=_pscale,
+                            signal_day=pos['entry_date'],
+                            intraday=str(CONFIG.get("timeframe", "D")).upper() in ("H", "MIN"))
                 if _pinst.integer_units:
                     _pexit_shares = _round_units_traded(_pinst, _pexit_shares, _pscale)
                 _min_units = _unit_step(_pscale) if _pinst.integer_units else 1e-9

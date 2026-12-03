@@ -877,3 +877,23 @@ def test_a_conflict_after_the_price_basis_keeps_the_history(cache_dir, monkeypat
     for f in (cache_dir / "splits").iterdir():
         f.unlink()
     assert se.polygon_split_events(["XYZ"], {}) == {}
+
+
+
+def test_known_since_coverage_is_gated_even_without_a_known_key(tmp_path):
+    # QA session 22: with no `known` key every other security counts as
+    # known, but one in known_since_coverage still waits for coverage_start.
+    doc = {k: v for k, v in _DOC.items() if k != "known"}
+    out = se.corpus_split_events(["BBB", "CCC"], _corpus(tmp_path, doc))
+    assert out["BBB"]["from"] == "2003-09-10"
+    assert out["CCC"]["from"] is None
+
+
+def test_fixed_risk_looks_up_only_cash_equities(monkeypatch):
+    seen = []
+    monkeypatch.setattr(se, "polygon_split_events", lambda syms, c: seen.append(list(syms)) or {})
+    cfg = {"data_provider": "polygon", "price_adjustment": "total_return", "position_sizing_method": "fixed_risk",
+           "instruments": {"overrides": {"MYFUT": {"asset_class": "future"},
+                                         "MARG": {"asset_class": "equity", "margin_mode": "initial_margin"}}}}
+    se.get_split_events(["ESM6", "MYFUT", "MARG", "AAPL"], cfg)
+    assert seen == [["AAPL"]]
