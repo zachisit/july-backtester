@@ -1,0 +1,259 @@
+# tests/test_open_exit_funding_495.py
+"""Issue #495: under execution_time="open" every entry fills at the bar's Open,
+but the exit loops run first. Proceeds of exits that fill LATER in the bar
+(stops, margin calls, close-priced exits, fill-bar stops on positions opened
+at this open) must not fund that bar's opening entries, and the positions they
+close were still held at the open, so they still count toward portfolio heat.
+
+Exits whose order was known before the open and that fill AT the open (a
+strategy exit / cover, an at-open PIT exit, a next_open time stop) fund the
+same bar's entries as before. Under execution_time="close" nothing changes.
+"""
+import os
+import sys
+from unittest.mock import patch
+
+import pandas as pd
+import pytest
+
+PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+if PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, PROJECT_ROOT)
+
+from helpers.portfolio_simulations import run_portfolio_simulation
+
+_CFG = {
+    "slippage_pct": 0.0, "commission_per_share": 0.0, "execution_time": "open",
+    "risk_free_rate": 0.0, "htb_rate_annual": 0.0, "volume_impact_coeff": 0.0,
+    "max_pct_adv": 0.0, "position_sizing_method": "fixed", "max_portfolio_heat": 1.0,
+    "entry_priority": "alphabetical", "exclude_open_positions": False,
+    "include_delisted": False, "short_margin_requirement": 0.5,
+    "entry_bar_stop_check": True, "gap_below_stop_on_entry": "skip",
+}
+_IDX = pd.bdate_range("2024-01-01", periods=6, name="Datetime")
+_STOP5 = {"type": "percentage", "value": 0.05}
+
+
+def _frame(opens, highs, lows, closes):
+    return pd.DataFrame({"Open": opens, "High": highs, "Low": lows,
+                         "Close": closes, "Volume": 1e9, "ATR_14": 1.0}, index=_IDX)
+
+
+def _flat(px):
+    return _frame([px] * 6, [px] * 6, [px] * 6, [px] * 6)
+
+
+def _dips_d3(low=90.0, high=100.0):
+    """Opens/closes at 100 every bar; on d3 trades down to `low` (and up to `high`)."""
+    return _frame([100] * 6, [100, 100, 100, high, 100, 100],
+                  [100, 100, 100, low, 100, 100], [100] * 6)
+
+
+def _run(data, sigs, alloc, stop=_STOP5, **cfg):
+    signals = {s: pd.Series(v, index=_IDX, dtype=float) for s, v in sigs.items()}
+    with patch.dict("helpers.portfolio_simulations.CONFIG", {**_CFG, **cfg}, clear=False):
+        return run_portfolio_simulation(
+            portfolio_data=data, signals=signals, initial_capital=100_000.0,
+            allocation_pct=alloc, spy_df=None, vix_df=None, tnx_df=None,
+            stop_config=stop)
+
+
+def _trades(res, symbol):
+    return [t for t in res["trade_log"] if t["Symbol"] == symbol]
+
+
+# --- (1) intrabar stop on a fully invested book ------------------------------
+
+@pytest.mark.parametrize("bbb_signal", [1, -2], ids=["long_entry", "short_entry"])
+def test_intrabar_stop_proceeds_do_not_fund_same_bar_open_entry(bbb_signal):
+    # AAA: buy d1 open 100 with the whole book (1000 sh, cash 0); d3 trades to
+    # 90 and stops out at 95 intrabar. BBB: signal d2 -> order at the d3 open,
+    # when cash is 0. A long used to fill 1,900 sh from the 95,000 stop
+    # proceeds; a short used to post its collateral from them.
+    res = _run({"AAA": _dips_d3(), "BBB": _flat(50)},
+               {"AAA": [1, 0, 0, 0, 0, 0], "BBB": [0, 0, bbb_signal, 0, 0, 0]}, alloc=1.0)
+    aaa, = _trades(res, "AAA")
+    assert aaa["ExitReason"].startswith("Stop Loss") and aaa["ExitDate"][:10] == "2024-01-04"
+    assert _trades(res, "BBB") == []
+
+
+def test_open_entry_is_limited_to_start_of_bar_cash():
+    # 60% in AAA leaves 40,000 cash at the d3 open: BBB (60% of 100,000 =
+    # 1,200 sh wanted) is clamped to 40,000 / 50 = 800 sh, not to the
+    # 40,000 + 57,000 post-stop cash (1,200 sh).
+    res = _run({"AAA": _dips_d3(), "BBB": _flat(50)},
+               {"AAA": [1, 0, 0, 0, 0, 0], "BBB": [0, 0, 1, 0, 0, 0]}, alloc=0.6)
+    bbb, = _trades(res, "BBB")
+    assert bbb["EntryDate"][:10] == "2024-01-04"
+    assert bbb["Shares"] == 800.0
+
+
+def test_stop_proceeds_fund_the_next_bar():
+    # The cash is credited, only deferred: BBB's order at the d4 open sees it.
+    res = _run({"AAA": _dips_d3(), "BBB": _flat(50)},
+               {"AAA": [1, 0, 0, 0, 0, 0], "BBB": [0, 0, 0, 1, 0, 0]}, alloc=1.0)
+    bbb, = _trades(res, "BBB")
+    assert bbb["EntryDate"][:10] == "2024-01-05"
+    assert bbb["Shares"] == 1900.0
+
+
+# --- (2) exits AT the open still fund the open -------------------------------
+
+def test_strategy_exit_at_open_funds_same_bar_entry():
+    # AAA's -1 on d2 sells at the d3 open (100): its 100,000 funds BBB's order
+    # at the same open -> 2,000 sh. Unchanged by #495.
+    res = _run({"AAA": _flat(100), "BBB": _flat(50)},
+               {"AAA": [1, 0, -1, 0, 0, 0], "BBB": [0, 0, 1, 0, 0, 0]}, alloc=1.0,
+               stop={"type": "none"})
+    aaa, = _trades(res, "AAA")
+    assert aaa["ExitReason"] == "Strategy Exit"
+    bbb, = _trades(res, "BBB")
+    assert bbb["Shares"] == 2000.0
+
+
+def test_next_open_time_stop_funds_same_bar_entry():
+    # A next_open time stop is a market-on-open order known before the open.
+    res = _run({"AAA": _flat(100), "BBB": _flat(50)},
+               {"AAA": [1, 0, 0, 0, 0, 0], "BBB": [0, 1, 0, 0, 0, 0]}, alloc=1.0,
+               stop={"type": "none", "time_stop": {"sessions": 1, "exit": "next_open"}})
+    aaa = _trades(res, "AAA")[0]
+    assert aaa["ExitReason"] == "Time Stop" and aaa["ExitDate"][:10] == "2024-01-03"
+    bbb = _trades(res, "BBB")[0]
+    assert bbb["EntryDate"][:10] == "2024-01-03" and bbb["Shares"] == 2000.0
+
+
+# --- (3) execution_time="close" is unchanged ---------------------------------
+
+def test_close_execution_still_reuses_same_bar_stop_proceeds():
+    # Under "close" the entry fills at the bar's last print, after the stop.
+    res = _run({"AAA": _dips_d3(), "BBB": _flat(50)},
+               {"AAA": [1, 0, 0, 0, 0, 0], "BBB": [0, 0, 0, 1, 0, 0]}, alloc=1.0,
+               execution_time="close")
+    bbb, = _trades(res, "BBB")
+    assert bbb["EntryDate"][:10] == "2024-01-04"
+    assert bbb["Shares"] == 1900.0
+
+
+# --- (4) portfolio heat sees positions held at the open ----------------------
+
+@pytest.mark.parametrize("bbb_signal", [1, -2], ids=["long_entry", "short_entry"])
+def test_heat_counts_a_position_stopped_later_in_the_bar(bbb_signal):
+    # `fixed` sizing registers notional * target_risk_per_trade (2%) of heat:
+    # 50,000 * 2% = 1% of equity for each leg. At the d3 open AAA is still
+    # held, so BBB would take heat to 2% > 1.5% and must be refused; dropping
+    # AAA from the heat book (it stops out later in the bar) admitted it.
+    res = _run({"AAA": _dips_d3(), "BBB": _flat(50)},
+               {"AAA": [1, 0, 0, 0, 0, 0], "BBB": [0, 0, bbb_signal, 0, 0, 0]}, alloc=0.5,
+               max_portfolio_heat=0.015, target_risk_per_trade=0.02)
+    assert _trades(res, "AAA")[0]["ExitReason"].startswith("Stop Loss")
+    assert _trades(res, "BBB") == []
+
+
+def test_heat_is_released_on_the_next_bar():
+    res = _run({"AAA": _dips_d3(), "BBB": _flat(50)},
+               {"AAA": [1, 0, 0, 0, 0, 0], "BBB": [0, 0, 0, 1, 0, 0]}, alloc=0.5,
+               max_portfolio_heat=0.015, target_risk_per_trade=0.02)
+    bbb, = _trades(res, "BBB")
+    assert bbb["EntryDate"][:10] == "2024-01-05"
+
+
+# --- (5) the same rule on the other books ------------------------------------
+
+def test_equity_short_stop_collateral_does_not_fund_same_bar_long():
+    # AAA short 1000 sh at the d1 open (100); 50% collateral reserves 50,000,
+    # so long buying power at the d3 open is 50,000. d3 trades to 106 and the
+    # 5% stop covers at 105 intrabar: cash 95,000, collateral released. BBB at
+    # the d3 open is clamped to 50,000 / 50 = 1,000 sh, not 95,000 / 50 = 1,900.
+    res = _run({"AAA": _dips_d3(low=100.0, high=106.0), "BBB": _flat(50)},
+               {"AAA": [-2, 0, 0, 0, 0, 0], "BBB": [0, 0, 1, 0, 0, 0]}, alloc=1.0)
+    aaa, = _trades(res, "AAA")
+    assert aaa["ExitReason"].startswith("Stop Loss") and aaa["ExitDate"][:10] == "2024-01-04"
+    bbb, = _trades(res, "BBB")
+    assert bbb["Shares"] == 1000.0
+
+
+def test_fill_bar_stop_proceeds_do_not_fund_a_later_entry_on_that_open():
+    # AAA and BBB both order at the d3 open. AAA (first, alphabetical) takes the
+    # whole book and is stopped on its own fill bar (#426) at 95; BBB's order
+    # went in at the same open with cash 0 and must not fill from AAA's stop.
+    res = _run({"AAA": _dips_d3(), "BBB": _flat(50)},
+               {"AAA": [0, 0, 1, 0, 0, 0], "BBB": [0, 0, 1, 0, 0, 0]}, alloc=1.0)
+    aaa, = _trades(res, "AAA")
+    assert aaa["EntryDate"][:10] == aaa["ExitDate"][:10] == "2024-01-04"
+    assert _trades(res, "BBB") == []
+
+
+_FUT = {
+    "position_sizing_method": "fixed_contracts", "max_portfolio_heat": 10.0,
+    "instruments": {"default_asset_class": "equity", "overrides": {},
+                    "futures_initial_margin_pct": 0.1,
+                    "futures_commission_per_contract": 0.0,
+                    "futures_slippage_ticks": 0.0},
+}
+
+
+def _mes(opens, lows):
+    return _frame(opens, [max(o, 100) for o in opens], lows, [100] * 6)
+
+
+@pytest.mark.parametrize("contracts, d3_open, want", [
+    # 2000 MES at 100 post 100,000 margin (pv 5, 10%): no free margin at the
+    # d3 open. The 5% stop at 95 loses 50,000 and releases the margin, so
+    # post-stop free margin is 50,000 (1000 contracts) -- not available at the open.
+    (2000, 100.0, None),
+    # 1000 contracts leave 50,000 free at the open, but a gap to 80 loses
+    # 100,000: post-stop free margin is 0. A later-in-bar LOSS still binds
+    # (min of the two), so nothing fills -- it is not "restored" to the open's 50,000.
+    (1000, 80.0, None),
+])
+@pytest.mark.parametrize("mesz_signal", [1, -2], ids=["long_entry", "short_entry"])
+def test_futures_stop_margin_does_not_fund_same_bar_entry(contracts, d3_open, want, mesz_signal):
+    opens = [100, 100, 100, d3_open, 100, 100]
+    res = _run({"MESM6": _mes(opens, [100, 100, 100, min(90, d3_open), 100, 100]),
+                "MESZ6": _mes([100] * 6, [100] * 6)},
+               {"MESM6": [1, 0, 0, 0, 0, 0], "MESZ6": [0, 0, mesz_signal, 0, 0, 0]},
+               alloc=0.1, fixed_contracts_per_trade=contracts, **_FUT)
+    mesm, = _trades(res, "MESM6")
+    assert mesm["ExitReason"].startswith("Stop Loss") and mesm["ExitDate"][:10] == "2024-01-04"
+    assert _trades(res, "MESZ6") == ([] if want is None else want)
+
+
+def test_futures_free_margin_clamp_withholds_with_other_margin_held():
+    # The long pre-gate alone cannot catch this one: cash stays positive. MESH6
+    # and MESM6 hold 1000 contracts each (50,000 margin apiece, cash 100,000,
+    # free margin 0 at the d3 open). MESM6's stop at 95 loses 25,000 and frees
+    # 50,000 -> post-stop free margin 25,000 (500 contracts), none at the open.
+    hold = _mes([100] * 6, [100] * 6)
+    res = _run({"MESH6": hold,
+                "MESM6": _mes([100] * 6, [100, 100, 100, 90, 100, 100]),
+                "MESZ6": _mes([100] * 6, [100] * 6)},
+               {"MESH6": [1, 0, 0, 0, 0, 0], "MESM6": [1, 0, 0, 0, 0, 0],
+                "MESZ6": [0, 0, 1, 0, 0, 0]},
+               alloc=0.1, fixed_contracts_per_trade=1000, **_FUT)
+    assert _trades(res, "MESM6")[0]["ExitReason"].startswith("Stop Loss")
+    assert _trades(res, "MESZ6") == []
+
+
+@pytest.mark.parametrize("mesz_signal", [1, -2], ids=["long_entry", "short_entry"])
+def test_futures_heat_counts_a_position_stopped_later_in_the_bar(mesz_signal):
+    # 100 MES with a 5-point stop carry 100 * 5 * 5 = 2,500 (2.5%) of heat
+    # each. At the d3 open MESM6 is still held: 5% > 4% refuses MESZ6.
+    res = _run({"MESM6": _mes([100] * 6, [100, 100, 100, 90, 100, 100]),
+                "MESZ6": _mes([100] * 6, [100] * 6)},
+               {"MESM6": [1, 0, 0, 0, 0, 0], "MESZ6": [0, 0, mesz_signal, 0, 0, 0]},
+               alloc=0.1, fixed_contracts_per_trade=100,
+               **{**_FUT, "max_portfolio_heat": 0.04})
+    assert _trades(res, "MESM6")[0]["ExitReason"].startswith("Stop Loss")
+    assert _trades(res, "MESZ6") == []
+
+
+def test_fill_bar_short_stop_collateral_does_not_fund_a_later_entry_on_that_open():
+    # AAA shorts 1000 sh at the d3 open (50,000 collateral, 50,000 buying power
+    # left) and its fill-bar stop covers at 105. BBB's order at the same open
+    # is clamped to 50,000 / 50 = 1,000 sh, not to the 95,000 post-cover cash.
+    res = _run({"AAA": _dips_d3(low=100.0, high=106.0), "BBB": _flat(50)},
+               {"AAA": [0, 0, -2, 0, 0, 0], "BBB": [0, 0, 1, 0, 0, 0]}, alloc=1.0)
+    aaa, = _trades(res, "AAA")
+    assert aaa["EntryDate"][:10] == aaa["ExitDate"][:10] == "2024-01-04"
+    bbb, = _trades(res, "BBB")
+    assert bbb["Shares"] == 1000.0

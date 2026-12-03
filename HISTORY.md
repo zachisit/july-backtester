@@ -2,6 +2,12 @@
 
 Dates are GitHub release dates; v1.6.1 and v1.7.0, which have tags but no GitHub release, use their tag dates. A few releases were published a day after tagging.
 
+## [Unreleased]
+
+**Results change.** Re-run affected backtests before comparing with older results.
+
+- **Exits later in the bar no longer fund that bar's opening entries** (`execution_time="open"`, #495). Every entry fills at the bar's Open, but the exit loop runs first, and its stop-loss, margin-call and close-priced exits credited their proceeds to cash before the entries were sized. An opening order could therefore spend money that only arrived later in the bar: a fully invested book stopped out intrabar still bought 1,900 shares at that bar's open with $0 of cash. Now the entry clamps (equity cash, equity-short collateral, futures free margin) see the lower of the post-exit and the at-open buying power. A gain from a later-in-bar exit is withheld until the next bar; a later-in-bar loss still binds. The same applies to a position opened at this open and stopped on its own fill bar. A position closed later in the bar was still held at the open, so it now keeps counting toward `max_portfolio_heat` for that bar's entries. Exits whose order was known before the open and that fill at it (strategy exit or cover, at-open PIT exit, `next_open` time stop) fund same-bar entries as before. A stop that gaps and fills at the open does not, because whether it fills is unknown when the opening orders go in. `execution_time="close"` runs are unchanged. **Results change** for `"open"` runs whose stops, margin calls or close-priced exits share a bar with new entries. The effect is path-dependent: on five synthetic 20-symbol books (5% stop, 10–20% allocation), CAGR moved by −4.7 to +2.9 pp/yr. Golden master unchanged: none of its 26 scenarios sizes an entry on a bar with a later-in-bar exit.
+
 ## [1.17.0] — 2026-11-30
 
 Full release notes: [v1.17.0](docs/releases/v1.17.0.md). Covers everything merged since [v1.16.0](docs/releases/v1.16.0.md).

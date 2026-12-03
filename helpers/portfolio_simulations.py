@@ -727,6 +727,7 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                 exit_impact_bps = round(_impact * 10000, 1)
         _exit_inst = instruments[symbol]
         commission = _inst.commission(_exit_inst, pos['shares'])
+        _late_pre = _late_snap()   # #495
         if _exit_inst.margin_mode == _inst.INITIAL_MARGIN:
             gross_pnl = (exit_price - pos['entry_price']) * pos['shares'] * _exit_inst.point_value
             cash += gross_pnl - commission
@@ -736,6 +737,7 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
             # Credit at the entry debit's scale: margin_required applies point_value.
             cash += _inst.market_value(_exit_inst, pos['shares'], exit_price) - commission
             net_pnl = ((exit_price - pos['entry_price']) * pos['shares'] * _exit_inst.point_value) - (2 * commission)
+        _late_note(_late_pre, "long", symbol, pos, exit_reason, exit_date)
         cumulative_profit += net_pnl
         duration = _hold_duration_days(pos['entry_date'], exit_date)
         position_value = _inst.notional(_exit_inst, pos['shares'], pos['entry_price'])
@@ -778,10 +780,12 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
         commission = _inst.commission(inst_c, spos['shares'])
         _gross = (spos['shares'] * (spos['entry_price'] - cover_slip)) * inst_c.point_value
         net_pnl = _gross - (2 * commission) - spos.get('total_borrow_cost', 0.0)
+        _late_pre = _late_snap()   # #495
         cash += _gross - commission
         if inst_c.margin_mode == _inst.INITIAL_MARGIN:
             reserved_margin -= spos.get('margin', 0.0)
         reserved_short_collateral = max(reserved_short_collateral - spos.get('collateral', 0.0), 0.0)
+        _late_note(_late_pre, "short", symbol, spos, cover_reason, exit_date)
         trade_counter += 1
         short_trade_df = portfolio_data[symbol].loc[spos['entry_date']:exit_date]
         if not short_trade_df.empty:
@@ -1206,8 +1210,47 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                 _close_delisted(symbol, pos, dts, side)
                 del book[symbol]
 
+    # --- LATER-IN-BAR EXIT FUNDING (execution_time="open", #495) ---
+    # Every entry on a bar fills at its Open, but the exit loops run first and
+    # credit stops, margin calls and close-priced exits to `cash` before the
+    # entry loops read it. Proceeds that only exist later in the bar must not
+    # fund that bar's opening orders, and the positions they close were still
+    # held at the open, so they keep counting toward portfolio heat.
+    # `_late` accumulates the signed buying-power change of such exits: "F" is
+    # futures buying power (cash - reserved_margin), "E" equity buying power
+    # (cash - reserved_short_collateral). The entry clamps subtract only the
+    # positive part, so a bar's entries see min(post-exit, at-open) buying
+    # power: a later-in-bar gain is withheld, a later-in-bar loss still binds.
+    # Exits whose order was known before the open and fills at the open
+    # (strategy exit / cover, at-open PIT exit, next_open time stop) fund
+    # entries as before. A gapped stop does not: whether it fills is not
+    # known when the opening orders go in. Reset each bar; the cash itself
+    # is credited as before and funds the next bar.
+    _late_on = execution_time == "open"
+    _late = {"F": 0.0, "E": 0.0}
+    _late_heat = {}   # positions closed later in the bar, still at risk at the open
+
+    def _late_held(kind):
+        return max(_late[kind], 0.0)
+
+    def _late_snap():
+        return (cash - reserved_margin, cash - reserved_short_collateral)
+
+    def _late_note(pre, side, symbol, pos, reason, at):
+        """Record an exit executed after the snapshot `pre` (see #495 above)."""
+        if not _late_on or reason in _AT_OPEN_EXIT_REASONS:
+            return
+        if (reason == TIME_STOP_REASON and _ts_cfg is not None and _ts_cfg[1] == "next_open"
+                and pd.notna(portfolio_data[symbol].loc[at].get('Open'))):
+            return
+        _late["F"] += (cash - reserved_margin) - pre[0]
+        _late["E"] += (cash - reserved_short_collateral) - pre[1]
+        _late_heat[(side, symbol, len(_late_heat))] = pos
+
     for date in portfolio_timeline.index:
         _bar_new["n"], _bar_new["risk"], _bar_new["short_n"] = 0, 0.0, 0
+        _late["F"], _late["E"] = 0.0, 0.0
+        _late_heat.clear()
         # Freeze before delisting, ordinary exits, and fill-bar stops can append
         # outcomes unavailable to an order at this bar's open.
         kelly_completed_count = len(trade_log) if execution_time == "open" else None
@@ -1226,7 +1269,7 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
         # opening price (realised proceeds differ only by its exit slippage and
         # commission), and a stop that fills later in the bar is not anticipated
         # in THIS figure. (The cash / buying-power clamps and the heat book are
-        # still read after this bar's exits; that is pre-existing, see #495.)
+        # read after this bar's exits, but withhold later-in-bar exits: #495.)
         # Under "close" the fill is the bar's last print, so close-marked equity
         # is causally available and is kept unchanged.
         def _mark(symbol):
@@ -1483,6 +1526,7 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                     exit_price = exit_price * (1 - _impact)
                     exit_impact_bps = round(_impact * 10000, 1)
 
+            _late_pre = _late_snap()   # #495
             _exit_inst = instruments[symbol]
             commission = _inst.commission(_exit_inst, pos['shares'])
             if _exit_inst.margin_mode == _inst.INITIAL_MARGIN:
@@ -1525,6 +1569,7 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
             }
             log_entry.update(pos.get('features', {}))
             trade_log.append(log_entry)
+            _late_note(_late_pre, "long", symbol, pos, exit_reason, date)
             exited_symbols.append(symbol)
             if _guard_same_bar and not _is_at_open_exit(exit_reason):
                 _open_entry_blocked.add(symbol)
@@ -1666,10 +1711,12 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
             commission = _inst.commission(inst_c, spos['shares'])
             _gross = (spos['shares'] * (spos['entry_price'] - cover_slip)) * inst_c.point_value
             net_pnl = _gross - (2 * commission) - spos.get('total_borrow_cost', 0.0)
+            _late_pre = _late_snap()   # #495
             cash += _gross - commission
             if inst_c.margin_mode == _inst.INITIAL_MARGIN:
                 reserved_margin -= spos.get('margin', 0.0)
             reserved_short_collateral = max(reserved_short_collateral - spos.get('collateral', 0.0), 0.0)
+            _late_note(_late_pre, "short", symbol, spos, cover_reason, date)
             trade_counter += 1
             # MAE/MFE for shorts: favorable = price drops, adverse = price rises
             short_trade_df = portfolio_data[symbol].loc[spos['entry_date']:date]
@@ -1926,7 +1973,7 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                     # already computed from it (_s_stop/_s_target); this slipped price is
                     # only the realized fill used for margin/notional/P&L accounting.
                     _s_entry_fill = _inst.apply_slippage(inst_se, ep, "sell")
-                    _free = cash - reserved_margin
+                    _free = cash - reserved_margin - _late_held("F")   # #495
                     _s_sizing_method = _s_eq_sizing_method
                     # ALL SIX methods, not the two-name list this used to
                     # carry. The comment here said "same two methods the long
@@ -2029,7 +2076,7 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                             return (_s_stop - _s_entry_fill) * inst_se.point_value * n
                         return (_inst.notional(inst_se, n, _s_entry_fill)
                                 * CONFIG.get("target_risk_per_trade", 0.02))
-                    if not check_portfolio_heat({**positions, **short_positions},
+                    if not check_portfolio_heat({**positions, **short_positions, **_late_heat},
                                                 _fs_risk(shares), total_equity,
                                                 CONFIG.get("max_portfolio_heat", 1.0)):
                         _sizing_diag.record("rejected_by_heat", symbol)
@@ -2082,7 +2129,7 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                     # (#317), as the long path does.
                     _s_margin = _inst.margin_required(inst_se, shares, _s_entry_fill)
                     commission = _inst.commission(inst_se, shares)
-                    if _s_margin + commission > cash - reserved_margin:
+                    if _s_margin + commission > cash - reserved_margin - _late_held("F"):
                         _sizing_diag.record("clamped_by_cash", symbol)
                         # Shrink to the largest count whose margin + commission
                         # fit -- the same step as the long's affordability
@@ -2095,21 +2142,21 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                         _s_per = (_inst.margin_required(inst_se, 1, _s_entry_fill)
                                   + _inst.commission(inst_se, 1))
                         shares = (_inst.round_units(
-                            inst_se, (cash - reserved_margin) / _s_per)
+                            inst_se, (cash - reserved_margin - _late_held("F")) / _s_per)
                             if _s_per > 0 else 0.0)
                         _s_margin = _inst.margin_required(inst_se, shares, _s_entry_fill)
                         commission = _inst.commission(inst_se, shares)
                         # Float overshoot of floor(free/per): one fewer, as the
                         # long does, rather than skip.
-                        if _s_margin + commission > cash - reserved_margin and shares >= 1:
+                        if _s_margin + commission > cash - reserved_margin - _late_held("F") and shares >= 1:
                             shares -= 1
                             _s_margin = _inst.margin_required(inst_se, shares, _s_entry_fill)
                             commission = _inst.commission(inst_se, shares)
-                        if shares < 1 or _s_margin + commission > cash - reserved_margin:
+                        if shares < 1 or _s_margin + commission > cash - reserved_margin - _late_held("F"):
                             _cand(symbol, "short", sig_date, False, "cash")
                             continue
                     _fs_new_risk = _fs_risk(shares)
-                    if not check_portfolio_heat({**positions, **short_positions},
+                    if not check_portfolio_heat({**positions, **short_positions, **_late_heat},
                                                 _fs_new_risk, total_equity,
                                                 CONFIG.get("max_portfolio_heat", 1.0)):
                         _sizing_diag.record("rejected_by_heat", symbol)
@@ -2154,7 +2201,7 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                     # Equity buying power is cash net of existing short collateral.
                     # The configured method chooses units below; the final clamp
                     # accounts for this entry's collateral and commission.
-                    _s_bp = cash - reserved_short_collateral
+                    _s_bp = cash - reserved_short_collateral - _late_held("E")   # #495
                     if _s_bp <= 1e-9 * max(total_equity, 1.0):
                         _sizing_diag.record("clamped_by_cash", symbol)
                         _cand(symbol, "short", sig_date, False, "cash")
@@ -2234,7 +2281,7 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                     # Gate against BOTH open longs and open shorts, and register
                     # this short's own risk below so subsequent entries see it —
                     # otherwise a shorts-only book never accumulates heat (#312 QA).
-                    if not check_portfolio_heat({**positions, **short_positions},
+                    if not check_portfolio_heat({**positions, **short_positions, **_late_heat},
                                                 _s_new_risk, total_equity, _s_max_heat):
                         _sizing_diag.record("rejected_by_heat", symbol)
                         _cand(symbol, "short", sig_date, False, "heat")
@@ -2468,8 +2515,11 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
 
             # Equity buying power nets out collateral held by open shorts (#430);
             # futures buying power is governed by reserved_margin instead.
-            _bp = cash - (0.0 if instruments[symbol].margin_mode == _inst.INITIAL_MARGIN
-                          else reserved_short_collateral)
+            # Later-in-bar exit proceeds are withheld under "open" (#495).
+            _bp = (cash - (0.0 if instruments[symbol].margin_mode == _inst.INITIAL_MARGIN
+                           else reserved_short_collateral)
+                   - _late_held("F" if instruments[symbol].margin_mode == _inst.INITIAL_MARGIN
+                                else "E"))
             if entry_price > 0 and _bp <= 0:
                 _sizing_diag.record("clamped_by_cash", symbol)
                 _cand(symbol, "long", signal_date, False, "cash")
@@ -2821,7 +2871,7 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                 # breachable through the long side, with admit/reject depending
                 # on entry ORDER and DIRECTION: 2.0% of risk against a 1.5% cap
                 # was rejected entering short and admitted entering long.
-                if not check_portfolio_heat({**positions, **short_positions},
+                if not check_portfolio_heat({**positions, **short_positions, **_late_heat},
                                             new_position_risk, total_equity, max_heat):
                     _sizing_diag.record("rejected_by_heat", symbol)
                     _cand(symbol, "long", signal_date, False, "heat")
@@ -2872,7 +2922,7 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                     # Futures: reserve initial margin against free buying power; the only
                     # cash outlay at entry is commission (margin is collateral, not spent).
                     _margin = _inst.margin_required(inst, shares, entry_price)
-                    _free = cash - reserved_margin
+                    _free = cash - reserved_margin - _late_held("F")   # #495
                     if _margin + commission_cost > _free:
                         _sizing_diag.record("clamped_by_cash", symbol)
                         # Largest count whose margin AND commission fit:
@@ -2894,7 +2944,7 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                             shares -= 1
                             commission_cost = _inst.commission(inst, shares)
                             _margin = _inst.margin_required(inst, shares, entry_price)
-                    can_afford = shares >= 1 and (_margin + commission_cost) <= (cash - reserved_margin)
+                    can_afford = shares >= 1 and (_margin + commission_cost) <= _free
                 else:
                     # Equity cash_full: full notional + commission debited from cash.
                     # Every cost below is priced by _entry_cost, the same
@@ -3024,7 +3074,7 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                         _final_risk = shares * inst.point_value * (entry_price - stop_loss_level)
                         # Impact changes the fill after the first heat check.
                         # Recheck and register the final, post-clamp exposure.
-                        if not check_portfolio_heat({**positions, **short_positions},
+                        if not check_portfolio_heat({**positions, **short_positions, **_late_heat},
                                                     _final_risk, total_equity, max_heat):
                             _sizing_diag.record("rejected_by_heat", symbol)
                             _cand(symbol, "long", signal_date, False, "heat")
