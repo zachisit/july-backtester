@@ -532,3 +532,17 @@ def test_an_integer_unit_floor_refusal_is_counted(signal):
                split_events={}, position_sizing_method="fixed", **over)
     assert "REV" not in [t["Symbol"] for t in res["trade_log"]]
     assert _diag(res, "zero_size_adjusted_scale") == 1
+
+
+@pytest.mark.parametrize("signal", [1, -2], ids=["long", "short"])
+@pytest.mark.parametrize("k", [1, 2, 4, 8])
+def test_integer_unit_override_keeps_an_exact_as_traded_count(signal, k):
+    # fixed_risk + an equity integer_units override + the 900x history: the
+    # sizer's whole as-traded count k (k / 900 adjusted) must survive the
+    # integer-unit floor (it floored to k - 1 on float noise, refusing k = 1).
+    over = {"instruments": {"overrides": {"REV": {"integer_units": True}}}}
+    res = _run({"REV": _flat(27_000.0)}, {"REV": [signal, 0, 0, 0, 0, 0]},
+               split_events={"REV": {"events": _LATER, "from": None}},
+               max_position_pct=(k + 0.5) * 30 / 100_000, **over)
+    t, = res["trade_log"]
+    assert t["Shares"] * 900 == pytest.approx(float(k))

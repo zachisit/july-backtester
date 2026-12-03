@@ -62,7 +62,11 @@ def _round_units_traded(inst, units, scale=None):
     """``instruments.round_units`` (integer-unit floor, #530/#525) on the
     as-traded scale (#509). Identity for fractional-unit instruments."""
     if inst.integer_units and scale is not None and scale > 0 and scale != 1.0:
-        return _inst.round_units(inst, units * scale) / scale
+        # The same 1e-9 tolerance as _clamp_units / _fixed_risk: a count that is
+        # already whole on the as-traded scale (k / s) can come back as
+        # k - 1e-13 after * s, and a bare floor would drop a real share.
+        sign = 1.0 if units >= 0 else -1.0
+        return sign * float(np.floor(abs(units) * scale + 1e-9)) / scale
     return _inst.round_units(inst, units)
 
 
