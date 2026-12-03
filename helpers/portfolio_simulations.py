@@ -660,6 +660,18 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
     # instrument reproduces the engine's prior arithmetic byte-for-byte (see
     # helpers/instruments.py); futures branch on margin_mode / integer_units.
     instruments = {sym: _inst.resolve_instrument(sym, CONFIG) for sym in portfolio_data}
+    # cash_full LONGS price point_value on entry, exits and marks. The cash_full
+    # SHORT entry still budgets and reserves collateral as shares * price with
+    # no multiplier, so point_value != 1 shorts stay rejected (#510 W2, #525 C1).
+    _bad_pv_short = sorted(
+        s for s, i in instruments.items()
+        if i.margin_mode == _inst.CASH_FULL and i.point_value != 1.0
+        and s in signals and (signals[s] == -2).any())
+    if _bad_pv_short:
+        raise ValueError(
+            "point_value != 1 is not supported for cash_full (cash-funded) "
+            f"SHORT entries: {', '.join(_bad_pv_short)}. Longs are supported; "
+            "use an initial_margin (futures) instrument to short a multiplier.")
 
     cash = initial_capital
     reserved_margin = 0.0  # initial margin reserved by open futures positions (buying-power)
@@ -721,8 +733,9 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
             reserved_margin -= pos.get('margin', 0.0)
             net_pnl = gross_pnl - (2 * commission)
         else:
-            cash += (pos['shares'] * exit_price) - commission
-            net_pnl = ((exit_price - pos['entry_price']) * pos['shares']) - (2 * commission)
+            # Credit at the entry debit's scale: margin_required applies point_value.
+            cash += _inst.market_value(_exit_inst, pos['shares'], exit_price) - commission
+            net_pnl = ((exit_price - pos['entry_price']) * pos['shares'] * _exit_inst.point_value) - (2 * commission)
         cumulative_profit += net_pnl
         duration = _hold_duration_days(pos['entry_date'], exit_date)
         position_value = _inst.notional(_exit_inst, pos['shares'], pos['entry_price'])
@@ -1146,9 +1159,9 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                 reserved_margin -= pos.get('margin', 0.0)
                 net_pnl = gross_pnl - (2 * commission)
             else:
-                net_pnl = ((exit_price - pos['entry_price']) * pos['shares']) - (2 * commission)
+                net_pnl = ((exit_price - pos['entry_price']) * pos['shares'] * _dl_inst.point_value) - (2 * commission)
                 # Realised proceeds return to cash (delisting is a real liquidation).
-                cash += (pos['shares'] * exit_price) - commission
+                cash += _inst.market_value(_dl_inst, pos['shares'], exit_price) - commission
             _initial_sl = pos.get('initial_stop_loss_level')
             if pd.notna(_initial_sl) and _initial_sl > 0 and _initial_sl < pos['entry_price']:
                 _initial_risk_per_share = pos['entry_price'] - _initial_sl
@@ -1370,8 +1383,8 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                         pos['margin'] = pos.get('margin', 0.0) - _prel
                         _pnet = _pgross - (2 * _pcomm)
                     else:
-                        cash += (_pexit_shares * _pexit) - _pcomm
-                        _pnet = ((_pexit - pos['entry_price']) * _pexit_shares) - (2 * _pcomm)
+                        cash += _inst.market_value(_pinst, _pexit_shares, _pexit) - _pcomm
+                        _pnet = ((_pexit - pos['entry_price']) * _pexit_shares * _pinst.point_value) - (2 * _pcomm)
                     cumulative_profit += _pnet
                     trade_counter += 1
                     _ptdf = portfolio_data[symbol].loc[pos['entry_date']:date]
@@ -1479,8 +1492,9 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                 reserved_margin -= pos.get('margin', 0.0)
                 net_pnl = gross_pnl - (2 * commission)
             else:
-                cash += (pos['shares'] * exit_price) - commission
-                net_pnl = ((exit_price - pos['entry_price']) * pos['shares']) - (2 * commission)
+                # Credit at the entry debit's scale: margin_required applies point_value.
+                cash += _inst.market_value(_exit_inst, pos['shares'], exit_price) - commission
+                net_pnl = ((exit_price - pos['entry_price']) * pos['shares'] * _exit_inst.point_value) - (2 * commission)
             cumulative_profit += net_pnl
             duration = _hold_duration_days(pos['entry_date'], exit_date)
             position_value = _inst.notional(_exit_inst, pos['shares'], pos['entry_price'])
@@ -2817,7 +2831,8 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                 if inst.margin_mode != _inst.INITIAL_MARGIN:
                     capital_needed = _inst.margin_required(inst, shares, entry_price)
                     if capital_needed > _bp:
-                        shares = _bp / entry_price
+                        # Per-unit cost carries point_value (== entry_price at pv 1).
+                        shares = _bp / _inst.margin_required(inst, 1, entry_price)
                         _sizing_diag.record("clamped_by_cash", symbol)
 
                 # --- VOLUME-BASED LIQUIDITY FILTER ---
@@ -2882,23 +2897,43 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                     can_afford = shares >= 1 and (_margin + commission_cost) <= (cash - reserved_margin)
                 else:
                     # Equity cash_full: full notional + commission debited from cash.
-                    total_cost = _inst.margin_required(inst, shares, entry_price) + commission_cost
+                    # Every cost below is priced by _entry_cost, the same
+                    # instrument helpers that set the `total_cost` debited from
+                    # cash on fill, so the affordability test and the charged
+                    # cost cannot diverge (#496). The clamp used to recompute it
+                    # as `shares * price + shares * CONFIG['commission_per_share']`,
+                    # ignoring a per-symbol commission_value / point_value
+                    # override: it sized off the global commission and debited
+                    # a cost different from the commission the trade log booked.
+                    def _entry_cost(units):
+                        return (_inst.margin_required(inst, units, entry_price)
+                                + _inst.commission(inst, units))
+                    total_cost = _entry_cost(shares)
                     if total_cost > _bp:
                         _sizing_diag.record("clamped_by_cash", symbol)
-                        # Robustly calculate the absolute maximum number of shares we can possibly afford
-                        shares = _bp / (entry_price + CONFIG['commission_per_share'])
+                        # Largest size the cash covers, from the per-unit cost.
+                        _unit_cost = _entry_cost(1.0)
+                        # Re-apply the instrument's rounding rule to the clamped
+                        # size: round_units ran above on the pre-clamp size, so
+                        # an integer_units override was left fractional here
+                        # (999.50025 shares at $100 + $0.05). Identity for
+                        # fractional-unit equities.
+                        shares = (_inst.round_units(inst, _bp / _unit_cost)
+                                  if _unit_cost > 0 else 0.0)
                         if shares <= 0:  # Cannot afford even a fraction of a share
                             _cand(symbol, "long", signal_date, False, "cash")
                             continue
-                        # Recalculate final total cost with the affordable share size
-                        total_cost = (shares * entry_price) + (shares * CONFIG['commission_per_share'])
+                        total_cost = _entry_cost(shares)
                         # Division followed by separate notional/fee products can
-                        # round a fully affordable trade a few ULPs above cash.
-                        # Step down to a representable size that really fits,
-                        # rather than rejecting the entire entry or overdrawing.
+                        # round a fully affordable trade a few ULPs above cash
+                        # (#488). Step down to a representable size that really
+                        # fits, rather than rejecting the entire entry or overdrawing.
+                        # Whole-unit instruments step down one unit, as the
+                        # futures branch does, so the size stays whole.
                         while total_cost > _bp:
-                            shares = float(np.nextafter(shares, 0.0))
-                            total_cost = (shares * entry_price) + (shares * CONFIG['commission_per_share'])
+                            shares = (shares - 1.0 if inst.integer_units
+                                      else float(np.nextafter(shares, 0.0)))
+                            total_cost = _entry_cost(shares)
                     can_afford = _bp >= total_cost and shares > 0.001
 
                 # Final check: Ensure we can afford the trade and it's a meaningful size

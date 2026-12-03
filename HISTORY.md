@@ -1,30 +1,66 @@
 # Release History
 
-## [Unreleased]
+Dates are GitHub release dates; v1.6.1 and v1.7.0, which have tags but no GitHub release, use their tag dates. A few releases were published a day after tagging.
+
+## [1.17.0] — 2026-11-30
+
+Full release notes: [v1.17.0](docs/releases/v1.17.0.md). Covers everything merged since [v1.16.0](docs/releases/v1.16.0.md).
 
 **Results change.** Re-run affected backtests before comparing with older results.
 
-- **Gap-through stop fills are labelled `Stop Loss (gap)`** when a stop fills worse than its level (#499/#502; #511 below changes this to `Stop Loss (gap, <type>)`). Numbers are unchanged; only `ExitReason` differs.
-- **Label change: gap labels now keep the stop type** (#511). A gapped stop reads `Stop Loss (gap, <type>)`, e.g. `Stop Loss (gap, atr)`, instead of `Stop Loss (gap)`. A `signal_bar_low` stop raised by its ATR trail reads `Stop Loss (signal_bar_low trail)` at the level and `Stop Loss (gap, signal_bar_low trail)` gapped. Anything that matches the exact string `Stop Loss (gap)` needs updating: match the prefix `Stop Loss (gap, ` or use `is_gap_stop_reason`. No fill, P&L or trade count changes.
-- **New sizing condition `sbl_adjusted_fallback`** (#511): each `signal_bar_low` entry whose stop came from the adjusted Low (no `raw_low` in `signal_aux` and no `Low_raw` / `raw_low` column) is counted in `sizing_diagnostics` and in the run's "Position sizing" report. The once-per-symbol warning stays. Stop levels are unchanged. Only entries whose level took effect are counted: under `gap_below_stop_on_entry: "ignore"`, an entry whose level was discarded (at or above the fill, so no stop) is not counted (#513).
-- **An entry whose fill is already through its structural stop (`atr`, `signal_bar`) is skipped** by default (`gap_below_stop_on_entry: "skip"`, #499/#502). Previously a `signal_bar` entry was taken with no stop and an `atr` entry stopped out on the fill bar. Set `"ignore"` to reproduce older runs.
-- **New: `fixed_risk` sizing, a `signal_bar_low` stop (raw low minus an offset, rounded to cents, with an optional ATR trail) and a session-count `time_stop`** (#501/#503). All opt-in; existing configs are unchanged. A cash-clamped `fixed_risk` entry can still come out fractional until #507 is fixed.
-- **New: `entry_priority: "score"` and per-bar entry limits** (`max_new_positions_per_bar`, `max_new_risk_per_bar`), plus an optional entry-candidate log and shadow returns for skipped candidates (#500/#504). The default ordering is unchanged. Once cash or the caps bind, the score decides which trades are taken, not just their order.
-
-## [1.17.0] — 2026-11-27
-
-**Results change.** Re-run affected backtests before comparing with older results.
+### Results-changing defaults
 
 - **`rule:` universes no longer apply a $5 price screen by default** (`universe_min_price` 5.0 → 0.0, #474/#475). The screen ran on retrospectively adjusted closes, which is look-ahead: it dropped names that later split and kept names that later reverse-split. A positive threshold still works and logs a look-ahead warning once per threshold; an invalid threshold (negative, NaN/inf, bool, non-numeric) now raises up front, and numpy numbers are accepted. A `rule:` run made before 1.17.0 with the key unset used $5. Set `universe_min_price: 5.0` to reproduce it. `config_snapshot.json` now records the rule-universe defaults a run resolved to under `_resolved_defaults`, so a later default change stays traceable. An as-of price screen is #508.
+- **Opening entries are sized from open-marked equity** (`execution_time="open"`, #490/#494). Entries that fill at a bar's Open are now sized, and heat-checked, from equity marked at that bar's Open. Held positions use the bar's Open, or the prior Close when the bar or its Open is missing (for equities, a zero or negative Open counts as missing). Previously the held book was marked at the same bar's Close, which is not known when an opening order is placed. Share counts change only for entries made while other positions are held. Entries from an all-cash book, and `execution_time="close"` runs, are unchanged. On 10 large-cap US equities, daily 2010–2026, `"close"` runs were byte-identical. `"open"` runs moved CAGR by −0.0003 to −0.17 pp/yr and MaxDD by −0.12 to +0.46 pp. The recorded equity curve was already post-trade and close-marked (#438); it moves only through the changed share counts.
 - **Same-bar re-entry at the open after an intrabar exit is refused** under `execution_time="open"` (#483, #401 follow-up).
+- **An entry whose fill is already through its structural stop (`atr`, `signal_bar`) is skipped** by default (`gap_below_stop_on_entry: "skip"`, #499/#502). Previously a `signal_bar` entry was taken with no stop and an `atr` entry stopped out on the fill bar. Set `"ignore"` to reproduce older runs.
+
+### Label changes (fills, P&L and trade counts unchanged)
+
+- **Gap-through stop fills are labelled with their stop type** (#499/#502, #511/#512). A stop that fills worse than its level reads `Stop Loss (gap, <type>)`, e.g. `Stop Loss (gap, atr)`. A `signal_bar_low` stop raised by its ATR trail reads `Stop Loss (signal_bar_low trail)` at the level and `Stop Loss (gap, signal_bar_low trail)` gapped. In 1.16.0 a gapped fill carried the same `ExitReason` as a fill at the level, so code that groups or filters by exact reason strings needs updating: match the prefix `Stop Loss (gap, ` or use `is_gap_stop_reason`.
+
+### New (opt-in; existing configs unchanged)
+
+- **Target-weight multi-asset portfolio mode** (`portfolio_strategy`, #487/#489). A separate engine for fully funded multi-asset baskets, run through the normal `main.py` / `report.py` flow. Prior-close target weights execute at the next open with a signed-exposure band, a cash sleeve, per-symbol bps costs and no borrowing or shorting. Settlement is modelled (`settled_only`, `gfv_aware` for the Reg T cash-account rule, and `immediate`), and every run reports all three. Strategies register with `register_target_weight`; `report.py` renders a NAV-based tearsheet. Ships the `vix_evrp_sgov` plugin. Per-symbol strategies never reach this path, and their behaviour is unchanged.
+- **Rotation `entry_gate`** (#515/#517). `run_rotation(..., entry_gate=...)`, or `register_rotation(entry_gate=...)`, takes a callable with the `regime_gate` contract. When it returns `False` on a rebalance, sells run as normal and held names keep the target weights they would have had un-gated, so withheld slots stay in cash rather than being re-spread. No new names are bought and drift top-ups are blocked; over-weight trims still run. `regime_gate=False` still liquidates and takes precedence. Only a real bool is a verdict: a non-bool or raising gate logs a warning, fails open and is counted in `entry_gate_errors`. With a gate supplied the result also carries `entry_gate_closed_rebalances` and `entry_gate_blocked_entries`. `entry_gate=None` is byte-for-byte unchanged, result keys included.
+- **`fixed_risk` sizing, a `signal_bar_low` stop and a session-count `time_stop`** (#501/#503). `signal_bar_low` is the raw low minus an offset, rounded to cents, with an optional ATR trail. A cash-clamped `fixed_risk` entry can still come out fractional until #507 is fixed.
+- **`entry_priority: "score"` and per-bar entry limits** (`max_new_positions_per_bar`, `max_new_risk_per_bar`), plus an optional entry-candidate log and shadow returns for skipped candidates (#500/#504). The default ordering is unchanged. Once cash or the caps bind, the score decides which trades are taken, not just their order.
+- **New sizing condition `sbl_adjusted_fallback`** (#511/#512). Each `signal_bar_low` entry whose stop came from the adjusted Low (no `raw_low` in `signal_aux` and no `Low_raw` / `raw_low` column) is counted in `sizing_diagnostics` and in the run's "Position sizing" report. The once-per-symbol warning stays, and stop levels are unchanged. Only entries whose level took effect are counted: under `gap_below_stop_on_entry: "ignore"`, an entry whose level was discarded is not counted (#513/#514).
 
 ### Fixes
 
-- **Results change (`execution_time="open"`).** Entries that fill at a bar's Open are now sized, and heat-checked, from equity marked at that bar's Open. Held positions use the bar's Open, or the prior Close when the bar or its Open is missing (for equities, a zero or negative Open counts as missing). Previously the held book was marked at the same bar's Close, which is not known when an opening order is placed (#490). Share counts change only for entries made while other positions are held. Entries from an all-cash book, and `execution_time="close"` runs, are unchanged. On 10 large-cap US equities, daily 2010–2026, `"close"` runs were byte-identical. `"open"` runs moved CAGR by −0.0003 to −0.17 pp/yr and MaxDD by −0.12 to +0.46 pp. The recorded equity curve was already post-trade and close-marked (#438); it moves only through the changed share counts.
+- **A cash-clamped long entry is priced with the instrument's own costs** (#496/#510). The clamp and its #488 step-down used `shares * price + shares * commission_per_share`, while the fill debits `margin_required()` + `commission()`. A per-symbol `commission_value` override therefore sized the clamp off the global commission and debited a different cost from the commission the trade log booked. Every candidate size is now priced through the same helpers. Default equities are bit-identical (golden master unchanged). **Results change** only for cash-clamped entries on symbols with a commission override. An `integer_units` instrument stays whole after the clamp and steps down one unit at a time.
+- **A `cash_full` instrument with `point_value` other than 1 now raises `ValueError`** (#510). The entry debited `notional × point_value` but every `cash_full` long exit credited `shares × price`, so each round trip leaked cash. Equities (1.0) and futures (`initial_margin`) are unaffected. A config that set a multiplier on a cash-funded instrument now stops at startup; use `point_value: 1.0`, or an `initial_margin` (futures) instrument for a multiplier.
+- **`report.py` no longer silently assumes $50,000 of capital** for a trades CSV with no `config_snapshot.json` (#505/#506). A trade log from a $1M backtest used to report roughly double its true CAGR, with no warning. Capital now resolves as `--equity` > `config_snapshot.json` > `wfa_inputs.json` > the companion `<stem>_equity.csv` (only when its change reconciles with the trades' total Profit and its first point is at least $1,000) > the default, the last with a WARNING. The walk-forward checks the curve against the run's own saved capital, independently of `--equity`. Runs with a snapshot or `--equity` are unchanged.
+- **Rotation handles nullable missing quotes** (#532, merged with #517). A `pd.NA` or `None` Open or Close (nullable `Float64` / `object` columns) behaves exactly like a float NaN instead of raising `TypeError`.
 - PIT rosters: dashed share-class spellings (`BRK-B`) resolve to the corpus's dotted files (#485/#486); ATGE's 2009–2012 S&P tenure resolves to DeVry (`DV-201705`, #498).
 - The tearsheet's walk-forward reuses `main.py`'s inputs, so it matches the terminal verdict (#477/#478).
-- `report.py` writes tearsheets to `detailed_reports/<Portfolio>/<Strategy>/`, mirroring `analyzer_csvs/<Portfolio>/`, in both `--all` and single-file mode. A strategy name shared by two portfolios of one run no longer overwrites the first portfolio's PDF/Markdown (#479). Explicit `--output-dir` (single-file mode only; `--all` now warns that it ignores it) and CSVs outside `analyzer_csvs/<Portfolio>/` are unchanged; old run folders are not moved. Existing run folders are not migrated: their old flat `detailed_reports/<Strategy>/` folders stay in place, and regenerating writes the per-portfolio folders alongside them without deleting anything.
-- `report.py` single-file mode recognises a run's `analyzer_csvs/` folder case-insensitively on Windows (e.g. `Analyzer_CSVs`); POSIX stays case-sensitive. Run-folder detection is simplified to one search over the path as given and its `realpath`, finding the same run as before in every tested case, and Windows junctions are covered by tests and a Windows CI job (#481).
+- `report.py` writes tearsheets to `detailed_reports/<Portfolio>/<Strategy>/`, mirroring `analyzer_csvs/<Portfolio>/`, in both `--all` and single-file mode. A strategy name shared by two portfolios of one run no longer overwrites the first portfolio's PDF/Markdown (#479/#480). Explicit `--output-dir` (single-file mode only; `--all` now warns that it ignores it) and CSVs outside `analyzer_csvs/<Portfolio>/` are unchanged. Existing run folders are not migrated: their old flat `detailed_reports/<Strategy>/` folders stay in place, and regenerating writes the per-portfolio folders alongside them without deleting anything.
+- `report.py` single-file mode recognises a run's `analyzer_csvs/` folder case-insensitively on Windows (e.g. `Analyzer_CSVs`); POSIX stays case-sensitive. Run-folder detection is simplified to one search over the path as given and its `realpath`, and Windows junctions are covered by tests and a Windows CI job (#481/#482).
+
+### Known open issues
+
+- #507: a cash-clamped long entry is not rounded to whole units (fractional shares under `fixed_risk`).
+- #508: no as-of-date price screen for `rule:` universes yet.
+- #533: a broken `regime_gate` (NaN or non-bool return) is not yet visible in the rotation result.
+
+### Internal
+
+- Cash-clip rounding fills are pinned for all-in, short and switch entries (#488/#493, tests only).
+- The optional private-strategies submodule pin was bumped (#473).
+
+### Documentation
+
+- `HISTORY.md` backfilled with v1.4.0–v1.15.0, which had been missing (#534/#535).
+- Pre-release docs audit of README, `CLAUDE.md`, `docs/`, the `config.py` comments and `--help-config` against the code (#539/#540): 24 stale, shifted or missing items fixed. Among them: `report.py`'s capital default, the stop-check and gap-fill guidance, the WFA OOS definitions, the `htb_rate_annual` and `end_date` defaults, and new docs for the rotation `entry_gate` and the 1.17.0 sizing and stop keys.
+
+### Verification
+
+Release commit `59ce8111` on `main`:
+
+- **CI** (`Tests`, pinned `requirements.txt`, pandas 2.2.3): passed.
+- **Full suite, local** (macOS, Python 3.12): **4,210 passed, 9 skipped, 11 expected failures, 2 failed**. The 2 failures are `tests/test_open_sizing_equity.py::test_open_entry_treats_infinite_open_as_missing` and `::test_futures_keep_finite_zero_and_negative_opens_but_not_inf`. They occur only under pandas 3 (the local environment has 3.0.3) and are test-fixture issues, not engine behaviour; #529 fixes them. Under the pinned pandas 2.2.3 they pass, as CI shows.
+- **Slow tests** (`-m slow`): **9 passed**.
 
 ## [1.16.0] — 2026-10-24
 
@@ -69,6 +105,158 @@ Full release notes and merged change list: [v1.16.0](docs/releases/v1.16.0.md).
 
 - Full suite including slow tests: **3,555 passed, 6 skipped, 11 expected failures**.
 - Fresh adversarial reviews, regression/mutation checks and required CI checks passed for the reviewed merge queue. Pine received source review without compilation.
+
+## [1.15.0] — 2026-08-30
+
+Engine correctness: the 12-bug audit, ATR signal-bar anchors and data-quality checks. Release notes: [v1.15.0](https://github.com/zachisit/july-backtester/releases/tag/v1.15.0).
+
+**Results change** for runs using `execution_time="close"` with any ATR-family stop, `vol_parity` or `risk_pct_capped` sizing, short selling with costs, or the merged data provider.
+
+- **12 verified engine bugs fixed** (epic #308, #324): the documented ATR stop config crashed every worker (#309); `entry_*` ML features leaked the fill bar's close (#310); `rsi_scalping_logic` turned short-state exits into long entries (#311); equity shorts skipped slippage, the ADV cap, market impact and the heat check (#312); a symbol could be long and short at once (#313); `weekday_overnight_logic` inverted its docs (#314); cache validation defeated caching for symbols listed after `start_date` (#315); plus #316–#320.
+- **ATR stop levels and every risk-sizing branch anchor to the signal bar**, not the bar before the fill (one bar early under `"close"`). `vol_parity` no longer has same-bar look-ahead, and sizing honours `point_cap`.
+- **The heat gate sees the whole book** across all three entry paths, longs and shorts together (#344).
+- **Data quality:** tick-floor, density and history-gap checks (#357); price-jump magnitude escalates by decade above 1,000% (#368); newest-first frames and lowercase columns no longer score clean by mistake.
+- **Point-in-time liquidity screens** read the bars before the anchor date, not the end of the file, which had dropped names that later delisted (#365). The merged-corpus reader resolves sanitized filenames (#356).
+- **The slow test suite runs** (#363): it had been deadlocking and reporting as skipped.
+
+## [1.14.0] — 2026-08-29
+
+Survivorship-free data and cross-sectional rotation. Release notes: [v1.14.0](https://github.com/zachisit/july-backtester/releases/tag/v1.14.0).
+
+**Results change** for survivorship universes that include `CON`, `PRN` or `NUL`: pre-guard files for those delisted names were read as missing (#345/#351).
+
+- **Cross-sectional rotation** as a strategy kind: `register_rotation`, a rotation-aware engine path and `custom_strategies/momentum_rotation_example.py` (#296).
+- **Rule-based point-in-time universes** built from liquidity, price and listing status (#292); PIT aliases (#297).
+- **`data_provider: "merged"`**, a unified Norgate + Polygon provider (#199). Its backing corpus has known `1e-06` sentinel bars (#350); treat merged-provider output as unvalidated until that is resolved.
+- **Windows reserved-name filenames** (`CON` → `_CON.parquet`) and the silent-drop fix: `helpers/filename_utils.resolve_existing()` is the single read path, so pre-guard files still resolve (#193, #345, #351).
+- **Analysis guards:** `helpers/rolling.trailing_mean` for exclusive-baseline windows and a split-adjustment-basis validator (#302).
+- Research index (#283) and `scripts/gh_post.py`, a comment poster that reads its comment back and diffs it (#305).
+
+## [1.13.0] — 2026-08-19
+
+Release notes: [v1.13.0](https://github.com/zachisit/july-backtester/releases/tag/v1.13.0).
+
+- **`signal_bar` structural stop** (#277): `{"type": "signal_bar", "buffer": 0.0, "bars_back": 0}` stops at the signal bar's Low (long) or High (short), static, with a protective-side guard for fills that gap through the level.
+- **Strategies receive `kwargs["symbol"]`** (#279/#280), so per-symbol or event-driven rules can identify the ticker. Existing strategies ignore it.
+- **Cross-run research index**: `scripts/build_research_index.py` writes `output/research_index.csv`, one row per strategy per portfolio per run (#276).
+
+## [1.12.0] — 2026-08-04
+
+v3 PDF tearsheet. Release notes: [v1.12.0](https://github.com/zachisit/july-backtester/releases/tag/v1.12.0).
+
+**Results change** (engine) for survivorship-free runs: forced-exit enforcement was corrected (#217). PDF Sharpe/Sortino also change (#250, below).
+
+- **`report.py` defaults to a dense 2-page tearsheet** (#248/#249): KPI tiles, full metrics, trailing returns, a monthly P&L strip and six small-multiple charts. The 14-page layout remains as `--layout classic`. New `trade_analyzer/metrics_v3.py` (Omega, Gain/Pain, Ulcer, Serenity, Recovery Factor and more).
+- **Results change (PDF Sharpe/Sortino):** the daily equity series is built on business days, fixing a 365-vs-252 annualization mismatch that roughly halved reported Sharpe (#250).
+- Loud warning when a `I:VIX` / `I:TNX` dependency fails to fetch (#262); asset-class smoothness verdict profiles (#237); `mc_sampling="auto"` (#243).
+- Futures: margin-based sizing, raw-entry-price stop anchoring, `trailing_atr` margin-mode gating and sub-day `HoldDuration` (#238, #240, #241). PIT forced-exit fix (#217). Cached 1-minute Polygon FX bars (#254).
+
+## [1.11.0] — 2026-07-26
+
+Futures exit and execution (#234). Release notes: [v1.11.0](https://github.com/zachisit/july-backtester/releases/tag/v1.11.0). The equity path is unchanged (golden master); every new behaviour defaults off.
+
+- **`trailing_atr` stop type**: ATR locked at the signal bar, a capped initial stop, an arm target and a running-peak trail floored at entry; long and short.
+- **ATR stop `point_cap`**, **maintenance margin / margin calls** (`maintenance_margin_pct`, `ExitReason "Margin Call"`) and dynamic Polygon futures resolution.
+- **Bidirectional short risk**: shorts get a capped stop, arm target, trail, margin call and real `InitialRisk` / `RMultiple`, and are marked to market at the end of the backtest.
+- `continuous_contract.rolls_spanned` flags positions held across a roll. Opt-in intrabar parity with 1-minute data.
+
+## [1.10.0] — 2026-07-25
+
+Futures support. Release notes: [v1.10.0](https://github.com/zachisit/july-backtester/releases/tag/v1.10.0). The default equity path is byte-for-byte unchanged, enforced by a golden-master suite.
+
+**Results change** for `include_delisted=True` runs: survivorship force-close had been silently disabled (#231/#232, under Fixes below).
+
+- **Instrument-metadata layer** (`helpers/instruments.py`, #229/#230): per-symbol point value, tick size, margin mode, cost model, integer units, borrow and calendar.
+- **Futures execution**: initial-margin accounting, whole contracts, `$/point` P&L, `{"type": "points"}` stops, per-contract commission, tick slippage, no borrow on shorts.
+- **Futures data** on Polygon (`/futures/v1/aggs`), CSV and Parquet, plus a back-adjusted continuous-contract builder (`helpers/continuous_contract.py`).
+- **Scaled exits**: a signal `-1 < s < 0` scales out `abs(s)` of the position. **Opt-in sub-bar resolution** of stop fills (`intrabar_resolution`, #232).
+- **Fixes:** `delisting_dates` was passed into the `size_mults` slot, silently disabling survivorship force-close (#231/#232); `M2KZ6` contract parsing fell back to `point_value=1.0`.
+
+## [1.9.0] — 2026-07-15
+
+Release notes: [v1.9.0](https://github.com/zachisit/july-backtester/releases/tag/v1.9.0).
+
+**Results change** for survivorship / delisted runs (actual last close, recomputed equity curve; #147, #149, #154) and on days when signals compete for cash (deterministic same-day entry order, #160).
+
+- **Point-in-time universes**: `pit:nq100` / `pit:sp500` with per-date membership gating and delisted-ticker handling (#166, #187, #198).
+- **Position-sizing framework**: Kelly and risk-based sizing (#66, #78). **OHLCV quality-score gate** (#77). **Deterministic same-day entry order** (#160).
+- Polygon → Parquet daily updater and weekly IPO scan (#191, #192); momentum rotation moved behind a thin public runner (#188).
+- Fixes: survivorship uses the actual last close and recomputes the equity curve (#147, #149, #154); log Y-axis when equity spans more than 10× (#201/#202).
+
+## [1.8.2] — 2026-06-05
+
+Release notes: [v1.8.2](https://github.com/zachisit/july-backtester/releases/tag/v1.8.2).
+
+- A private strategy module that fails to import logs a warning and is skipped instead of crashing the engine; public strategy import errors stay fatal (#168).
+- CSV service: `$`-prefixed prices no longer become all-NaN under pandas 3 (#170).
+
+## [1.8.1] — 2026-05-23
+
+Release notes: [v1.8.1](https://github.com/zachisit/july-backtester/releases/tag/v1.8.1).
+
+**Results change** versus 1.8.0 for VIX-dependent strategies on the parquet provider.
+
+- **Fix:** 1.8.0's parquet ticker alias also turned `$VIX` into `VIX`, so `dependencies=["vix"]` silently loaded an unrelated stock series. Only the Polygon `I:` prefix is stripped now; `$VIX` and `^VIX` are preserved.
+
+## [1.8.0] — 2026-05-23
+
+LLM-verdict surfacing (#158/#159). Release notes: [v1.8.0](https://github.com/zachisit/july-backtester/releases/tag/v1.8.0).
+
+- A **strategy verdict block** prints after the summary tables (benchmark beat, MC, WFA, rolling WFA, smoothness); a **Smooth Verdict** column joins the verbose Robustness table; the PDF gains a **Strategy Verdict** page.
+- `helpers/verdict_format.py`; `llm_verdict.compute_smoothness` is public (the underscore alias remains).
+- Parquet tickers: `I:VIX` resolves to the bare file name (see 1.8.1 for the follow-up fix).
+
+## [1.7.1] — 2026-05-02
+
+Release notes: [v1.7.1](https://github.com/zachisit/july-backtester/releases/tag/v1.7.1).
+
+- **Results change (PDF only):** PDF Sharpe and Sortino used a 0% risk-free rate while the terminal used `risk_free_rate`. `report.py` now reads it from `config_snapshot.json`, and the default is 5% (#155).
+
+## [1.7.0] — 2026-04-30
+
+Tagged without a GitHub release; from the tag message.
+
+- **`llm_verdict.json`** is written for every run (#153): per-strategy benchmark comparison, Sharpe, Calmar, drawdown, win rate, MC and WFA verdicts, a monthly base-100 equity curve beside each benchmark, year-by-year returns and a 0–100 curve-smoothness score.
+
+## [1.6.2] — 2026-04-27
+
+Release notes: [v1.6.2](https://github.com/zachisit/july-backtester/releases/tag/v1.6.2).
+
+- **Results change (PDF only):** CAGR, Sharpe, Sortino and Calmar in the PDF now use the same daily equity series and span as the terminal. CAGR had excluded the warm-up period, inflating it.
+
+## [1.6.1] — 2026-04-27
+
+Tagged without a GitHub release; from the tag message.
+
+- **Results change:** Sharpe annualization is timeframe-aware in the terminal and the PDF (`get_bars_per_year`); weekly runs had been inflated ~2.2× and monthly ~4.6× (#134).
+- The PDF drawdown charts no longer crash on a length mismatch between trade-exit dates and the daily series (#135).
+
+## [1.6.0] — 2026-04-27
+
+Release notes: [v1.6.0](https://github.com/zachisit/july-backtester/releases/tag/v1.6.0).
+
+- **`exclude_open_positions`** (default `False`, #130/#131): drop positions still open on the last bar from the trade log, so headline P&L is realized-only. The equity curve and risk metrics are unchanged.
+
+## [1.5.1] — 2026-04-23
+
+Release notes: [v1.5.1](https://github.com/zachisit/july-backtester/releases/tag/v1.5.1).
+
+- **Results change (PDF only):** PDF max drawdown and Calmar now use the daily mark-to-market equity curve, written as `<strategy>_equity.csv` beside each analyzer CSV, so they match the terminal (#128).
+
+## [1.5.0] — 2026-04-22
+
+Release notes: [v1.5.0](https://github.com/zachisit/july-backtester/releases/tag/v1.5.0).
+
+- **`--version`**; `version.py` is the single source of truth (#120).
+- **Cache fix:** a cached file whose first bar lags the requested start by more than 30 days is treated as a miss, so a plan upgrade is picked up (#123/#125). Runs that had been served a truncated cache get the full history, so their results can change.
+- README strategy-authoring guide (#126/#127).
+
+## [1.4.0] — 2026-04-10
+
+Release notes: [v1.4.0](https://github.com/zachisit/july-backtester/releases/tag/v1.4.0).
+
+- **CLI config overrides** (#117/#118): 35 named flags, a `--set KEY=VALUE` escape hatch and `--help-config [category]`.
+- **PDF tearsheet redesign** (#115/#116): themed 14-page layout with KPI tiles, a year × month heatmap and a Monte Carlo fan chart. The Markdown report is unchanged.
 
 ## [1.3.0] — 2026-04-07
 

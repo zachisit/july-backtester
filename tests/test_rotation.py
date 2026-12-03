@@ -1324,3 +1324,65 @@ class TestEntryGateDailyCadence491:
         _, d, calls, _, _ = self._run(lambda t: True, regime_fn=lambda t: t != pd.Timestamp("2020-06-30"), cadence=None)
         assert calls == [pd.Timestamp("2020-03-31"), pd.Timestamp("2020-09-30")]
         assert "gate_exception_count" not in d
+
+
+# ---------------------------------------------------------------------------
+# #491 x #518 (idle cash, issue #516): schedules and daily gate cadence compose
+# with the idle-cash accrual. Interest is credited before every fill — scheduled
+# re-forms and daily-cadence liquidations / re-forms alike.
+# ---------------------------------------------------------------------------
+_DAILY_5PCT = 1.05 ** (1.0 / 252) - 1.0
+
+
+class TestIdleCashWithSchedule491:
+    def test_idle_cash_keys_are_known_rotation_subkeys(self):
+        assert rotation.validate_rotation_config(
+            {"cash_rate_annual": 0.05, "cash_sweep_symbol": None,
+             "rebalance_schedule": "quarter_end", "gate_cadence": "daily"}) == []
+
+    def test_quarter_end_cash_stretch_earns_fixed_rate_until_first_fill(self):
+        data = _business_day_universe()
+        res = rotation.run_rotation(data, lambda d, t, **k: ["A"],
+                                    _base_config(top_n=1, rebalance_schedule="quarter_end",
+                                                 cash_rate_annual=0.05))
+        tl = res["portfolio_timeline"]
+        pre = tl.loc[:"2020-03-31"]                       # flat in cash until the 04-01 fill
+        expected = 100_000.0 * (1 + _DAILY_5PCT) ** np.arange(len(pre))
+        np.testing.assert_allclose(pre.to_numpy(), expected, rtol=1e-12)
+        assert res["cash_interest_total"] > 0 and res["cash_yield_mode"] == "fixed"
+        # the fill on 04-01 is funded by the interest accrued through 03-31
+        assert sorted({t["EntryDate"] for t in res["trade_log"]})[0] == "2020-04-01T00:00:00"
+
+    def test_daily_cadence_unchanging_gate_matches_default_with_idle_cash(self):
+        data = _business_day_universe()
+        rank = lambda d, t, **k: ["A"] if t.month in (3, 9) else ["B"]  # noqa: E731
+        runs = [rotation.run_rotation(data, rank,
+                                      _base_config(top_n=1, rebalance_schedule="quarter_end",
+                                                   cash_rate_annual=0.05, gate_cadence=c),
+                                      regime_gate=lambda d, t: True)
+                for c in (None, "daily")]
+        a, b = runs
+        assert a["trade_log"] == b["trade_log"]
+        pd.testing.assert_series_equal(a["portfolio_timeline"], b["portfolio_timeline"])
+        assert a["cash_interest_total"] == b["cash_interest_total"]
+
+    def test_daily_cadence_liquidation_keeps_accruing(self):
+        data = _business_day_universe()
+        gate = lambda d, t: t < pd.Timestamp("2020-05-01")  # noqa: E731  off from Fri 05-01
+        res = rotation.run_rotation(data, lambda d, t, **k: ["A"],
+                                    _base_config(top_n=1, rebalance_schedule="quarter_end",
+                                                 cash_rate_annual=0.05, gate_cadence="daily"),
+                                    regime_gate=gate)
+        assert [t["ExitReason"] for t in res["trade_log"]] == ["Regime Off"]
+        # Interest through Friday's close is credited on the pre-liquidation balance
+        # (accrued before the 05-04 fills): up to 05-01 the curve is identical to a
+        # run whose gate never turns off.
+        on = rotation.run_rotation(data, lambda d, t, **k: ["A"],
+                                   _base_config(top_n=1, rebalance_schedule="quarter_end",
+                                                cash_rate_annual=0.05, gate_cadence="daily"),
+                                   regime_gate=lambda d, t: True)
+        pd.testing.assert_series_equal(res["portfolio_timeline"].loc[:"2020-05-01"],
+                                       on["portfolio_timeline"].loc[:"2020-05-01"])
+        tl = res["portfolio_timeline"].loc["2020-05-04":]  # all cash after Monday's Open fill
+        growth = (tl / tl.shift(1)).dropna().to_numpy()
+        np.testing.assert_allclose(growth, 1 + _DAILY_5PCT, rtol=1e-12)
