@@ -36,9 +36,11 @@ import pandas as pd  # noqa: E402
 PANEL = "data/daily_inputs.csv"
 SVXY = "implementation_2026-11-09/data/svxy.csv"
 SGOV = "implementation_2026-11-09/data/sgov.csv"
-#: panel column prefix -> staged file name (VIX/VIX3M match the plugin's
-#: default I:VIX / I:VIX3M after parquet ticker normalisation)
-PANEL_SYMBOLS = {"SPY": "SPY", "$VIX": "VIX", "$VIX3M": "VIX3M", "VIXY": "VIXY"}
+#: panel column prefix -> staged file name. The two indices keep the panel's
+#: Norgate spelling ($VIX, $VIX3M): the parquet reader resolves the plugin's
+#: default I:VIX / I:VIX3M to $VIX / $VIX3M and never to a bare VIX.parquet,
+#: which in the Norgate corpus is the VIX stock (#521, PR #522 review).
+PANEL_SYMBOLS = {"SPY": "SPY", "$VIX": "$VIX", "$VIX3M": "$VIX3M", "VIXY": "VIXY"}
 
 
 def _sha256(path: Path) -> str:

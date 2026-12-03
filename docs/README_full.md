@@ -268,7 +268,7 @@ desktop app, so it could never run in CI or on a server.
 
 ```python
 "start_date": "2004-01-01",                            # How far back to test
-"end_date": datetime.now().strftime('%Y-%m-%d'),        # Defaults to today
+"end_date": "2026-12-31",                              # Fixed date: update it, or pass --end
 ```
 
 Setting `start_date` to a date earlier than the provider's available data is fine — the tool will use whatever the earliest available bar is.
@@ -279,6 +279,8 @@ Setting `start_date` to a date earlier than the provider's available data is fin
 "initial_capital": 100000.0,   # Simulated account size in dollars
 "allocation_per_trade": 0.10,  # 10% of equity per new position (allows up to 10 concurrent)
 ```
+
+Under `execution_time: "open"`, an entry that fills at a bar's Open is sized, and heat-checked, from equity marked at that Open: held positions use the bar's Open, or the prior Close when the Open is missing (for equities a zero or negative Open counts as missing). Before 1.17.0 the held book was marked at the same bar's Close (#494). This applies to every sizing method; share counts change only for entries made while other positions are held.
 
 ### What to Test
 
@@ -330,7 +332,7 @@ A stop is a resting order, so the engine fills it the way a broker would:
 - `stop_gap_fill: "level"` restores the legacy always-at-the-stop fill (optimistic; for A/B comparisons only). An armed `trailing_atr` trail keeps its exact-level fill unless `stop_gap_fill_armed_trail: "open"`.
 - With `intrabar_resolution` on and finer bars supplied, the sub-bar fill wins; a fill worse than the stop is still labelled `Stop Loss (gap, <type>)`.
 - **Entry bar.** Under `execution_time: "open"` the fill bar's own Low (High for shorts) is checked against the initial stop (`entry_bar_stop_check`, default on). A bar that opens above the stop and trades through it stops out at the stop.
-- **Entry day gap below the stop.** A structural stop (`atr`, `signal_bar`) is fixed before the fill. If the fill price (the open) is already at or below it, the stop was gapped through before it could rest. `gap_below_stop_on_entry` decides what happens:
+- **Entry day gap below the stop.** A structural stop (`atr`, `signal_bar`, `signal_bar_low`) is fixed before the fill. If the fill price (the open) is already at or below it, the stop was gapped through before it could rest. `gap_below_stop_on_entry` decides what happens:
   - `"skip"` (default): no trade. Counted in `sizing_diagnostics` as `skipped_gap_below_stop`.
   - `"exit_at_open"`: take the entry and stop out at the same open (`Stop Loss (gap, <type>)`), paying slippage and commission both ways.
   - `"ignore"`: legacy (pre-#499). Enter anyway; a `signal_bar` level above the fill is not armed (the trade has no stop), an `atr` level above it fires on the fill bar.
@@ -361,7 +363,7 @@ The common swing-book rule: risk X% of equity to the stop, capped at Y% of equit
 - **`signal_bar_low`** (long only). The raw low comes from, in order:
   1. a `raw_low` column the strategy returns next to `Signal`;
   2. a `Low_raw` / `raw_low` column on the price frame;
-  3. the adjusted `Low`, with a one-time warning per symbol, in which case the offset is in adjusted dollars. Every entry that falls back here is also counted in `sizing_diagnostics` as `sbl_adjusted_fallback` and listed in the run's "Position sizing" report, with the fix: return `raw_low` from the strategy, or add a `Low_raw` column (#511).
+  3. the adjusted `Low`, with a one-time warning per symbol, in which case the offset is in adjusted dollars. Every entry whose fallback level took effect is also counted (under `gap_below_stop_on_entry: "ignore"`, an entry whose level was discarded is not counted, #514) in `sizing_diagnostics` as `sbl_adjusted_fallback` and listed in the run's "Position sizing" report, with the fix: return `raw_low` from the strategy, or add a `Low_raw` column (#511).
 
   The raw stop is converted with the signal bar's own factor `Low_adj / Low_raw`, so a later split does not move it. `round_cents: false` turns off the rounding.
 - **Trail** (`trail_atr` > 0): runs after each bar's stop check, including the entry bar. The candidate is `max(entry fill, highs from the entry bar through the prior bar) − trail_atr × ATR(atr_period)` at the prior bar, and the stop is only ever raised. ATR here is the simple mean true range, expanding at the series start. A level set on bar *j* is first checked on bar *j+1*. Once the trail has moved the stop, its exit reads `Stop Loss (signal_bar_low trail)` (gapped: `Stop Loss (gap, signal_bar_low trail)`).
@@ -438,7 +440,7 @@ Make sure your virtual environment is activated (`source venv/bin/activate` or t
 > ```bash
 > python main.py --init
 > ```
-> The wizard walks you through provider selection, API key setup, capital/dates, and symbol choice, then writes a ready-to-use `config_starter.py`. Rename it to `config.py` and you're ready to run.
+> The wizard walks you through provider selection, API key setup, capital/dates, and symbol choice, then, after you confirm, writes `config.py`. If `config.py` already exists, only the keys the wizard asked about (`data_provider`, `initial_capital`, `start_date`, `portfolios`) are patched in place.
 
 ### CLI Flags
 
@@ -511,6 +513,7 @@ output/
         ├── detailed_reports/            # PDFs / Markdown generated by report.py
         │   └── <Portfolio_Name>/<Strategy>/  # mirrors analyzer_csvs/<Portfolio_Name>/
         ├── config_snapshot.json         # Copy of config.py settings used for this run
+        ├── wfa_inputs.json              # WFA split date, data window and capital; report.py reuses it (#477)
         ├── overall_portfolio_summary.csv
         ├── llm_verdict.json             # Machine-readable strategy verdict (always written)
         └── ml_features.parquet          # ML-ready trade export (when export_ml_features=True)
@@ -668,7 +671,7 @@ Every strategy result includes two WFA columns alongside the Monte Carlo output:
 
 | Column | Meaning |
 | --- | --- |
-| OOS P&L (%) | Total P&L earned in the Out-of-Sample window as a percentage of initial capital |
+| OOS P&L (%) | Return on the equity held at the start of the Out-of-Sample window (`E(OOS end) / E(OOS start) − 1` from the equity curve; without a curve, OOS `Profit` divided by realised equity at the window start) |
 | WFA Verdict | Pass / Likely Overfitted / N/A |
 
 **How the split works:** The backtester uses the actual data period (as reported by SPY) — not the configured `start_date` — to compute the IS/OOS boundary. With the default `wfa_split_ratio: 0.80`, the first 80% of that period is In-Sample (IS) and the final 20% is Out-of-Sample (OOS). A strategy tested over 20 years of data would have 16 years of IS history and 4 years of OOS history.
@@ -677,9 +680,11 @@ Every strategy result includes two WFA columns alongside the Monte Carlo output:
 
 - **Pass** — OOS performance does not show signs of overfitting.
 - **Likely Overfitted** — Either the IS period is profitable but the OOS period is a net loss (sign flip), *or* the OOS annualised return has degraded by more than 75% relative to the IS annualised return.
-- **N/A** — WFA is disabled (`wfa_split_ratio` is `None` or `0`), or the OOS window contains fewer than 5 completed trades (insufficient data for a meaningful verdict).
+- **N/A** — WFA is disabled (`wfa_split_ratio` is `None` or `0`), or either the In-Sample or the Out-of-Sample window contains fewer than 5 completed trades (insufficient data for a meaningful verdict).
 
 **Disabling WFA:** Set `"wfa_split_ratio": None` (or `0`) in `config.py`. Both `OOS P&L (%)` and `WFA Verdict` will show `N/A` for all strategies.
+
+**Tearsheet parity (#477):** `main.py` saves the split date, the actual data window and `initial_capital` to `output/runs/<run_id>/wfa_inputs.json`. `report.py` reuses that file, the run's saved capital (never `--equity`) and the strategy's companion `<stem>_equity.csv`, so the PDF's walk-forward matches the terminal verdict. When any of these is missing (an older run, a CSV outside a run folder, no usable equity curve), the tearsheet still computes a WFA but labels it a **closed-trade approximation**.
 
 #### Rolling Multi-Fold WFA (opt-in)
 
@@ -687,10 +692,10 @@ For a more rigorous overfitting check, enable rolling k-fold WFA by setting `wfa
 
 ```python
 "wfa_folds": 5,           # divide the period into 5 equal OOS windows
-"wfa_min_fold_trades": 5, # skip folds with fewer than 5 OOS trades
+"wfa_min_fold_trades": 5, # skip folds with fewer than 5 IS or 5 OOS trades
 ```
 
-**How it works:** The full period is split into *k* equal-width windows. For fold *i*, the IS window is everything before that fold's start date and the OOS window is the fold itself. Each fold is scored independently using the same `Pass / Likely Overfitted` logic as the single-split WFA. A fold with fewer than `wfa_min_fold_trades` OOS trades is skipped (not counted).
+**How it works:** The full period is split into *k* equal-width windows. For fold *i*, the IS window is everything before that fold's start date and the OOS window is the fold itself. Each fold is scored independently using the same `Pass / Likely Overfitted` logic as the single-split WFA. A fold with fewer than `wfa_min_fold_trades` trades on either its IS or its OOS side is skipped (not counted); fold 0 of the default layout has no IS history, so it is never scored.
 
 **`Rolling WFA` column verdict:**
 
@@ -1065,7 +1070,7 @@ python report.py path/to/strategy.csv --equity 250000
 | `csv_path` | (required, or use `--all`) | Path to a single backtester-generated CSV |
 | `--all RUN_DIR` | — | Path to a run directory; generates reports for all CSVs under `analyzer_csvs/` |
 | `--output-dir` | Auto-detected | Root directory for report output. Auto-detected when the CSV is inside `analyzer_csvs/<Portfolio>/` (→ `detailed_reports/<Portfolio>/`). When given, the report goes to `<output-dir>/<Strategy>/`. Single-file mode only; ignored (with a warning) by `--all`. |
-| `--equity` | 100000 | Initial equity for equity curve calculations |
+| `--equity` | Resolved (see below) | Initial equity for the analysis. When omitted it resolves as `config_snapshot.json` `initial_capital` > `wfa_inputs.json` `initial_capital` > the first point of the companion `<stem>_equity.csv` (only when its change reconciles with the trades' total `Profit` and its first point is at least $1,000) > $50,000 with a console `WARNING` (#506). The walk-forward section always uses the run's own saved capital, never `--equity`. |
 | `--report-name` | CSV filename | Custom name for the generated report file and its parent folder (single-file mode only) |
 
 > `csv_path` and `--all` are mutually exclusive — use one or the other.
@@ -1166,7 +1171,7 @@ their `@register_strategy` decorator.
 | `upload_to_s3` | `False` | Enable S3 uploads of output files |
 | `s3_reports_bucket` | — | S3 bucket name. Requires `upload_to_s3: True`. |
 | `start_date` | `"2004-01-01"` | Backtest start date (YYYY-MM-DD) |
-| `end_date` | Today | Backtest end date |
+| `end_date` | `"2026-12-31"` | Backtest end date. A fixed string in `config.py`, not today's date: update it, or pass `--end YYYY-MM-DD`. |
 | `initial_capital` | `100000.0` | Starting account size in dollars |
 | `timeframe` | `"D"` | Bar frequency: `"D"` daily, `"H"` hourly, `"MIN"` minute, `"W"` weekly, `"M"` monthly. **Intraday support**: metrics (Sharpe, Sortino, HTB fees) automatically adjust for bars-per-year (252 for daily, 1,638 for 1H, 409 for 4H, 6,552 for 15m, etc.) |
 | `timeframe_multiplier` | `1` | For sub-daily bars only — e.g., `5` with `"MIN"` gives 5-minute bars, `4` with `"H"` gives 4-hour bars |
@@ -1174,7 +1179,7 @@ their `@register_strategy` decorator.
 | `benchmark_symbol` | `"SPY"` | Primary benchmark ticker |
 | `portfolios` | `{"My Symbols": ["AAPL"]}` | Named baskets of tickers to test — single ticker, list, or JSON filename |
 | `allocation_per_trade` | `0.10` | Fraction of equity per new position (0.10 = 10%) |
-| `execution_time` | `"open"` | Fill at next-day open price |
+| `execution_time` | `"open"` | Fill at next-day open price. Opening entries are sized (and heat-checked) from equity marked at that bar's Open, not the prior Close (#494). |
 | `stop_loss_configs` | `[{"type": "none"}]` | List of stop-loss configurations to test |
 | `slippage_pct` | `0.0005` | Flat slippage as fraction of price applied to every fill (0.0005 = 5 basis points) |
 | `commission_per_share` | `0.002` | Commission in dollars per share |
@@ -1194,7 +1199,7 @@ their `@register_strategy` decorator.
 | `show_qqq_losers` | `False` | If False, hides strategies that underperform QQQ |
 | `wfa_split_ratio` | `0.80` | Walk-Forward Analysis IS/OOS split. `0.80` = first 80% of data is In-Sample, last 20% is Out-of-Sample. Set to `None` or `0` to disable. |
 | `wfa_folds` | `None` | Rolling multi-fold WFA. `None` = disabled; integer >= 2 = number of equal-width OOS folds. Adds a `Rolling WFA` column to all summary tables. |
-| `wfa_min_fold_trades` | `5` | Minimum OOS trades required to score a fold in rolling WFA. Folds with fewer trades are skipped. |
+| `wfa_min_fold_trades` | `5` | Minimum In-Sample **and** Out-of-Sample trades required to score a fold in rolling WFA. Folds with fewer on either side are skipped. |
 | `export_ml_features` | `False` | When `True`, writes `ml_features.parquet` (one row per trade, all strategies) after the run. Requires `pip install pyarrow`. Falls back to `.csv` if pyarrow is absent. |
 | `roc_thresholds` | `[0.0, 0.5]` | Rate-of-change thresholds for ROC Momentum strategy |
 | `strategies` | `"all"` | `"all"` runs every plugin; a list of exact strategy names runs only those (see [Strategy Selection](#running-a-specific-subset-of-strategies-configpy)) |
@@ -1203,7 +1208,7 @@ their `@register_strategy` decorator.
 | `sensitivity_sweep_steps` | `2` | Steps each side of base value (2 steps -> 5 values per param) |
 | `sensitivity_sweep_min_val` | `2` | Floor for generated values (prevents e.g. SMA period = 0) |
 | `rolling_sharpe_window` | `126` | Rolling Sharpe window in trading days (~6 months). Set to `0` or `None` to disable. |
-| `htb_rate_annual` | `0.02` | Annual Hard-To-Borrow rate (2% = easy-to-borrow large cap; 10% = HTB small/mid cap). Debited daily while a short position is held. Set to `0.0` to disable borrow cost. |
+| `htb_rate_annual` | `0.0` | Annual Hard-To-Borrow rate, debited daily while a short position is held. `0.0` (default) = no borrow cost. Typical values: `0.02` easy-to-borrow large cap; `0.10` HTB small/mid cap. |
 
 ---
 
@@ -1227,7 +1232,7 @@ The engine supports short positions via the `-2` signal convention. All existing
 ```python
 "htb_rate_annual": 0.02,  # 2% p.a. (easy-to-borrow, e.g. large-cap S&P 500)
 "htb_rate_annual": 0.10,  # 10% p.a. (hard-to-borrow, e.g. high-short-interest small cap)
-"htb_rate_annual": 0.0,   # disabled — no borrow cost modelled
+"htb_rate_annual": 0.0,   # default: disabled — no borrow cost modelled
 ```
 
 ---
@@ -1381,7 +1386,6 @@ july-backtester/
 ├── report.py                     # CLI tool to generate PDF/Markdown reports from CSVs
 ├── requirements.txt              # Python dependencies
 ├── .env.example                  # Copy to .env and add your Polygon API key
-├── strategies.py                 # Legacy file — static strategy definitions (still supported)
 │
 ├── custom_strategies/            # Plugin directory — drop *.py files here to add strategies
 │   ├── sma_crossovers.py

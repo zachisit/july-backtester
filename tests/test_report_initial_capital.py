@@ -378,7 +378,11 @@ def _write_break_even(folder, curve):
         {"Symbol": "BBB", "Date": "2020-01-03", "Price": 100.0, "Ex. date": "2020-01-06",
          "Ex. Price": 90.0, "Profit": -10_000.0, "% Profit": -10.0, "Shares": 1_000},
     ]).to_csv(folder / "Strat.csv", index=False)
-    _dated(*curve).rename("Equity").rename_axis("Date").to_csv(folder / "Strat_equity.csv")
+    # One point per trading session of the trades, so the curve covers the
+    # last exit (#520 review: a curve ending before it is not used).
+    idx = pd.to_datetime(["2020-01-02", "2020-01-03", "2020-01-06"][:len(curve)])
+    pd.Series(curve, index=idx, name="Equity").rename_axis("Date").to_csv(
+        folder / "Strat_equity.csv")
     return folder / "Strat.csv"
 
 

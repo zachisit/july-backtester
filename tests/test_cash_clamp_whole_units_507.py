@@ -192,3 +192,20 @@ class TestCashThenAdvShort:
     def test_adv_only_cut_unchanged(self):
         res = _run({"AAA": 30}, SHORT_ADV, side=-2, volumes={"AAA": 7_500})
         assert _shares(res)["AAA"] == 7.5
+
+
+class TestCashClampWithPointValue:
+    """#507 x #525: a cash_full long with point_value != 1 is clamped on the
+    per-unit cost that carries point_value, and the clamp still floors to
+    whole units under fixed_risk."""
+
+    def test_pv_long_clamp_whole_on_pv_unit_cost(self):
+        # $40 left for CCC at $10 with point_value 2 -> $20 per unit -> 2 whole
+        # units (not 4 = 40/10, which ignores point_value, nor 2.0 + a fraction).
+        cfg = {**FIXED_RISK,
+               "instruments": {"default_asset_class": "equity",
+                               "overrides": {"CCC": {"point_value": 2.0}}}}
+        res = _run({"AAA": 30, "BBB": 30, "CCC": 10}, cfg)
+        sh = _shares(res)
+        assert sh["CCC"] == 2.0
+        assert sh["AAA"] == 16.0 and sh["BBB"] == 16.0
