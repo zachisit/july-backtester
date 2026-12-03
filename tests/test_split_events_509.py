@@ -819,7 +819,8 @@ def test_a_cached_list_with_repeats_is_deduplicated_on_read(cache_dir, monkeypat
     assert poly.get_splits("OLD") == [("2020-05-04", 0.1)]
 
 
-@pytest.mark.parametrize("tf, mult", [("W", 1), ("M", 1), ("w", 1), ("D", 2), ("D", "5"), ("H", 24), ("MIN", 1440)])
+@pytest.mark.parametrize("tf, mult", [("W", 1), ("M", 1), ("w", 1), ("D", 2), ("D", "5"), ("H", 9), ("H", 24),
+                                      ("MIN", 481), ("MIN", 1440)])
 def test_multi_session_runs_use_no_split_source(tf, mult, monkeypatch):
     monkeypatch.setattr(se, "polygon_split_events", lambda *a: pytest.fail("no lookup on a multi-session bar"))
     cfg = {"data_provider": "polygon", "price_adjustment": "total_return",
@@ -827,7 +828,7 @@ def test_multi_session_runs_use_no_split_source(tf, mult, monkeypatch):
     assert se.get_split_events(["X"], cfg) is None
 
 
-@pytest.mark.parametrize("tf, mult", [("D", 1), ("D", None), ("H", 4), ("H", 23), ("MIN", 5), ("MIN", 1439)])
+@pytest.mark.parametrize("tf, mult", [("D", 1), ("D", None), ("H", 4), ("H", 8), ("MIN", 5), ("MIN", 480)])
 def test_single_session_bars_still_use_the_history(tf, mult):
     assert se.is_multi_session({"timeframe": tf, "timeframe_multiplier": mult}) is False
 

@@ -41,9 +41,10 @@ Sources, by ``data_provider``:
 * anything else (unadjusted Polygon bars are already as-traded; yahoo / csv /
   norgate have no source here) -- none.
 
-None either when a bar spans several sessions (weekly, monthly, or daily with
-a ``timeframe_multiplier`` above 1): a split inside the bar has no single
-as-of-fill factor, so those runs keep the adjusted floor.
+None either when a bar spans several sessions (weekly, monthly, daily with a
+``timeframe_multiplier`` above 1, or intraday bars longer than 8 hours): a
+split inside the bar has no single as-of-fill factor, so those runs keep the
+adjusted floor.
 
 A symbol without events keeps the adjusted floor; a refusal that causes is
 counted as ``zero_size_adjusted_scale`` in the run's sizing diagnostics.
@@ -74,7 +75,8 @@ MULTI_SESSION_TIMEFRAMES = ("W", "M")
 def is_multi_session(config: dict) -> bool:
     """True when one bar spans several sessions: weekly or monthly bars, daily
     bars with a ``timeframe_multiplier`` above 1 (QA session 19), or intraday
-    bars of a day or more (H x 24+, MIN x 1440+)."""
+    bars longer than 8 hours (H x 9+, MIN x 481+), which can run from one
+    session's post-market into the next pre-market (QA session 21)."""
     tf = str(config.get("timeframe", "D")).strip().upper()
     if tf in MULTI_SESSION_TIMEFRAMES:
         return True
@@ -82,8 +84,8 @@ def is_multi_session(config: dict) -> bool:
         mult = int(config.get("timeframe_multiplier", 1) or 1)
     except (TypeError, ValueError):
         mult = 1
-    # Intraday bars a day or longer cross an overnight too (QA session 20).
-    return (tf == "D" and mult > 1) or (tf == "H" and mult >= 24) or (tf == "MIN" and mult >= 1440)
+    # Intraday bars longer than 8 hours can cross an overnight too.
+    return (tf == "D" and mult > 1) or (tf == "H" and mult > 8) or (tf == "MIN" and mult > 480)
 
 
 def _integer_unit_equities(config: dict) -> set:
