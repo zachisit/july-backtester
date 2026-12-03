@@ -58,6 +58,7 @@ KNOWN_KEYS: set[str] = {
     "universe_rebase",        # "annual" (default) | "quarterly" | "monthly" | "none"
     "universe_span_cache",
     "parquet_data_dir",
+    "parquet_bare_index_files",  # True = I:VIX may read a bare VIX.parquet as the index (#521)
     "merged_data_root",
     # SECTION 2: Backtest Period & Capital
     "start_date",
@@ -287,6 +288,17 @@ def validate_config(config: dict) -> list[str]:
                            f"portfolio will be DROPPED at run time with a single ERROR line")
                     warnings.append(msg)
                     logger.warning(msg)
+
+    # Rotation sub-keys (#491 review item 6). KNOWN_KEYS covers only the top-level
+    # "rotation" key, so a typo such as "rebalance_shedule" silently ran the 21-bar
+    # stride. Unknown sub-keys and a rebalance_schedule that can never be valid are
+    # reported here, at config load (also under --dry-run).
+    rot = config.get("rotation")
+    if isinstance(rot, dict):
+        from helpers.rotation import validate_rotation_config
+        for msg in validate_rotation_config(rot):
+            warnings.append(msg)
+            logger.warning(msg)
 
     # Value-level checks for the position-sizing numerics (#385). These four
     # are read via CONFIG.get(key, default) deep inside the entry loop in

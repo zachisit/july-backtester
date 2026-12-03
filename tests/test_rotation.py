@@ -678,3 +678,711 @@ class TestTerminalBarAddIsBlocked:
         for t in res_terminal["trade_log"]:
             assert not (pd.Timestamp(t["EntryDate"]) == terminal_date
                         and pd.Timestamp(t["ExitDate"]) == terminal_date)
+
+
+# ---------------------------------------------------------------------------
+# Calendar / explicit rebalance schedules (rotation.rebalance_schedule)
+# ---------------------------------------------------------------------------
+def _business_day_universe(start="2020-01-01", end="2020-12-31"):
+    idx = pd.bdate_range(start, end)
+    n = len(idx)
+    out = {}
+    for sym, slope in (("A", 1.0), ("B", 0.5)):
+        p = 100 + np.arange(n, dtype=float) * slope
+        out[sym] = pd.DataFrame({"Open": p, "High": p * 1.01, "Low": p * 0.99, "Close": p, "Volume": 1e6}, index=idx)
+    return out
+
+
+class TestRebalanceSchedule:
+    def test_quarter_end_is_last_trading_day_of_mar_jun_sep_dec(self):
+        data = _business_day_universe()
+        dates = rotation.build_rebalance_dates(data, 21, "quarter_end")
+        assert [d.strftime("%Y-%m-%d") for d in dates] == ["2020-03-31", "2020-06-30", "2020-09-30", "2020-12-31"]
+
+    def test_month_end_handles_weekend_month_ends(self):
+        data = _business_day_universe()
+        dates = rotation.build_rebalance_dates(data, 21, "month_end")
+        assert len(dates) == 12
+        # 2020-05-31 is a Sunday -> the last trading day is Friday 2020-05-29
+        assert pd.Timestamp("2020-05-29") in dates and pd.Timestamp("2020-05-31") not in dates
+
+    def test_explicit_dates_snap_back_drop_early_and_dedupe(self):
+        data = _business_day_universe()
+        dates = rotation.build_rebalance_dates(
+            data, 21, ["2019-06-28", "2020-05-30", "2020-05-31", "2020-05-29", "2020-09-30"])
+        assert dates == [pd.Timestamp("2020-05-29"), pd.Timestamp("2020-09-30")]
+
+    def test_unknown_schedule_name_raises(self):
+        with pytest.raises(ValueError, match="rebalance_schedule"):
+            rotation.build_rebalance_dates(_business_day_universe(), 21, "weekly")
+
+    def test_run_rotation_trades_only_after_quarter_ends(self):
+        data = _business_day_universe()
+        cfg = _base_config(top_n=1, rebalance_schedule="quarter_end", drift_trim_pct=0.0)
+        rank = lambda d, t, **k: ["A"] if t.month in (3, 9) else ["B"]  # noqa: E731
+        res = rotation.run_rotation(data, rank, cfg)
+        assert res is not None
+        # fills land on the bar after each quarter-end signal (next Open), never in between
+        fills = sorted({pd.Timestamp(t["EntryDate"]) for t in res["trade_log"]})
+        assert fills == [pd.Timestamp(x) for x in ("2020-04-01", "2020-07-01", "2020-10-01")]
+
+
+# ---------------------------------------------------------------------------
+# #491 review: T1-T12 (explicit dates on intraday bars, silent zero-trade schedules,
+# run_rotation-level default parity, and pins for the documented semantics)
+# ---------------------------------------------------------------------------
+def _hourly_universe(start="2020-03-25", end="2020-04-03"):
+    days = pd.bdate_range(start, end)
+    idx = pd.DatetimeIndex([d + pd.Timedelta(hours=9, minutes=30) + pd.Timedelta(hours=h) for d in days for h in range(7)])
+    p = 100 + np.arange(len(idx), dtype=float)
+    df = pd.DataFrame({"Open": p, "High": p * 1.01, "Low": p * 0.99, "Close": p, "Volume": 1e6}, index=idx)
+    return {"A": df, "B": df * 0.5}
+
+
+def _spy(ranking):
+    calls = []
+
+    def rank(data_, rebalance_date, **kwargs):
+        calls.append(pd.Timestamp(rebalance_date))
+        return ranking(rebalance_date) if callable(ranking) else ranking
+    return rank, calls
+
+
+class TestRebalanceScheduleReview491:
+    # T1 (item 1)
+    def test_t1_explicit_date_on_hourly_bars_snaps_to_that_days_last_bar(self):
+        data = _hourly_universe()
+        explicit = rotation.build_rebalance_dates(data, 21, ["2020-03-31"])
+        quarter = rotation.build_rebalance_dates(data, 21, "quarter_end")
+        assert explicit == [pd.Timestamp("2020-03-31 15:30")]
+        assert explicit[0] == quarter[0]                      # both modes agree on the same date
+        # midnight Timestamp = whole day; an explicit time still means "at/before that instant"
+        assert rotation.build_rebalance_dates(data, 21, [pd.Timestamp("2020-03-31")]) == explicit
+        assert rotation.build_rebalance_dates(data, 21, ["2020-03-31 12:00"]) == [pd.Timestamp("2020-03-31 11:30")]
+
+    def test_t1_daily_data_unchanged(self):
+        data = _business_day_universe()
+        assert rotation.build_rebalance_dates(data, 21, ["2020-03-31"]) == [pd.Timestamp("2020-03-31")]
+
+    # T2 (item 2)
+    @pytest.mark.parametrize("bad", [[], [None], [None, "2020-03-31"], [pd.NaT], ["not-a-date"]])
+    def test_t2_malformed_explicit_schedule_raises(self, bad):
+        with pytest.raises(ValueError, match="rotation.rebalance_schedule"):
+            rotation.build_rebalance_dates(_business_day_universe(), 21, bad)
+        with pytest.raises(ValueError, match="rotation.rebalance_schedule"):
+            rotation.run_rotation(_business_day_universe(), lambda d, t, **k: ["A"],
+                                  _base_config(top_n=1, rebalance_schedule=bad))
+
+    def test_t2_all_future_dates_warn_and_return_none_not_silently(self, caplog):
+        data = _business_day_universe()
+        with caplog.at_level("WARNING", logger="helpers.rotation"):
+            dates = rotation.build_rebalance_dates(data, 21, ["2030-01-01"])
+        assert dates == [pd.Timestamp("2020-12-31")]          # collapses onto the terminal bar...
+        assert "after the last bar" in caplog.text            # ...and says so
+        caplog.clear()
+        with caplog.at_level("WARNING", logger="helpers.rotation"):
+            res = rotation.run_rotation(data, lambda d, t, **k: ["A"],
+                                        _base_config(top_n=1, rebalance_schedule=["2030-01-01"]))
+        assert res is None
+        assert "no executable signal" in caplog.text
+
+    def test_t2_dates_before_first_bar_are_dropped_with_warning(self, caplog):
+        with caplog.at_level("WARNING", logger="helpers.rotation"):
+            dates = rotation.build_rebalance_dates(_business_day_universe(), 21, ["2019-06-28", "2020-03-31"])
+        assert dates == [pd.Timestamp("2020-03-31")]
+        assert "before the first bar were dropped" in caplog.text
+
+    def test_t2_config_load_flags_bad_schedule(self):
+        from helpers.config_validator import validate_config
+        for bad in ([], [None], "weekly", pd.Timestamp("2020-03-31")):
+            w = validate_config({"rotation": {"rebalance_schedule": bad}})
+            assert any("rotation.rebalance_schedule" in m for m in w), bad
+        assert not validate_config({"rotation": {"rebalance_schedule": ["2020-03-31"]}})
+        assert not validate_config({"rotation": {"rebalance_schedule": "quarter_end"}})
+
+    # T3 (item 3): run_rotation-level parity, pinned to literals computed from the
+    # pre-PR helpers/rotation.py (main @ 567d29f), so a refactor of the stride branch
+    # cannot pass silently.
+    def test_t3_default_parity_key_absent_vs_none_pinned(self):
+        data = _linear_universe()
+        rank = _momentum_rank()
+        absent = rotation.run_rotation(data, rank, _base_config(top_n=2))
+        explicit_none = rotation.run_rotation(data, rank, _base_config(top_n=2, rebalance_schedule=None))
+        assert absent["trade_log"] == explicit_none["trade_log"]
+        pd.testing.assert_series_equal(absent["portfolio_timeline"], explicit_none["portfolio_timeline"])
+        for res in (absent, explicit_none):
+            log = res["trade_log"]
+            assert [(t["Symbol"], t["EntryDate"], t["ExitDate"]) for t in log] == [
+                ("STRONG", "2020-01-23T00:00:00", "2020-02-13T00:00:00"),
+                ("STRONG", "2020-01-23T00:00:00", "2020-03-05T00:00:00"),
+                ("STRONG", "2020-01-23T00:00:00", "2020-03-26T00:00:00"),
+                ("STRONG", "2020-01-23T00:00:00", "2020-04-16T00:00:00"),
+                ("STRONG", "2020-01-23T00:00:00", "2020-04-29T00:00:00"),
+                ("MID", "2020-01-23T00:00:00", "2020-04-29T00:00:00"),
+            ]
+            assert [t["Shares"] for t in log] == pytest.approx(
+                [16.066602033021915, 10.664746693616172, 7.599715834922379, 5.691886963681473,
+                 307.19927069698025, 465.2726818323196], rel=1e-12)
+            assert sum(t["Profit"] for t in log) == pytest.approx(105728.07081685733, rel=1e-12)
+            tl = res["portfolio_timeline"]
+            assert len(tl) == 120 and tl.index[0] == pd.Timestamp("2020-01-01")
+            assert tl.iloc[0] == 100000.0
+            assert tl.iloc[-1] == pytest.approx(205728.07081685733, rel=1e-12)
+            assert float(tl.sum()) == pytest.approx(17203060.39665522, rel=1e-12)
+
+    # T4: the calendar comes from the data, not a business-day rule
+    def test_t4_holiday_quarter_end_uses_data_calendar(self):
+        data = _business_day_universe("2024-01-01", "2024-12-31")
+        data = {k: v.drop(pd.Timestamp("2024-03-29")) for k, v in data.items()}   # Good Friday
+        dates = rotation.build_rebalance_dates(data, 21, "quarter_end")
+        assert dates[0] == pd.Timestamp("2024-03-28")
+
+    # T5 (item 7): partial final period -> final element is the terminal bar, never traded on
+    def test_t5_partial_final_period_returns_terminal_bar_and_no_trade_on_it(self):
+        data = _business_day_universe("2020-01-01", "2020-12-15")
+        dates = rotation.build_rebalance_dates(data, 21, "quarter_end")
+        assert [d.strftime("%Y-%m-%d") for d in dates] == ["2020-03-31", "2020-06-30", "2020-09-30", "2020-12-15"]
+        rank, calls = _spy(["A"])
+        res = rotation.run_rotation(data, rank, _base_config(top_n=1, rebalance_schedule="quarter_end"))
+        assert pd.Timestamp("2020-12-15") not in calls
+        assert all(pd.Timestamp(t["EntryDate"]) < pd.Timestamp("2020-12-15") for t in res["trade_log"])
+
+    # T6 (item 5): rank_fn AND regime_gate run only on the schedule's signal dates
+    def test_t6_rank_and_gate_called_only_on_quarter_ends(self):
+        rank, rank_calls = _spy(["A"])
+        gate_calls = []
+
+        def gate(_data, date):
+            gate_calls.append(pd.Timestamp(date))
+            return True
+        rotation.run_rotation(_business_day_universe(), rank, _base_config(top_n=1, rebalance_schedule="quarter_end"),
+                              regime_gate=gate)
+        expected = [pd.Timestamp(x) for x in ("2020-03-31", "2020-06-30", "2020-09-30")]   # minus terminal 12-31
+        assert rank_calls == expected
+        assert gate_calls == expected
+
+    # T7 (item 4): cash before the first scheduled fill
+    def test_t7_equity_is_initial_capital_until_first_fill(self):
+        data = _business_day_universe()
+        q = rotation.run_rotation(data, lambda d, t, **k: ["A"], _base_config(top_n=1, rebalance_schedule="quarter_end"))
+        tl = q["portfolio_timeline"]
+        assert (tl.loc[:"2020-03-31"] == 100_000.0).all()
+        assert min(pd.Timestamp(t["EntryDate"]) for t in q["trade_log"]) == pd.Timestamp("2020-04-01")
+        s = rotation.run_rotation(data, lambda d, t, **k: ["A"], _base_config(top_n=1))
+        assert min(pd.Timestamp(t["EntryDate"]) for t in s["trade_log"]) == pd.Timestamp("2020-01-02")
+
+    # T8
+    def test_t8_unsorted_explicit_input_returns_sorted(self):
+        dates = rotation.build_rebalance_dates(_business_day_universe(), 21, ["2020-09-30", "2020-03-31", "2020-06-30"])
+        assert dates == [pd.Timestamp(x) for x in ("2020-03-31", "2020-06-30", "2020-09-30")]
+
+    # T9 (item 9)
+    def test_t9_tz_aware_calendar_with_naive_dates(self):
+        data = {k: v.tz_localize("UTC") for k, v in _business_day_universe().items()}
+        assert rotation.build_rebalance_dates(data, 21, ["2020-03-31"]) == [pd.Timestamp("2020-03-31", tz="UTC")]
+        assert rotation.build_rebalance_dates(data, 21, "quarter_end")[0] == pd.Timestamp("2020-03-31", tz="UTC")
+
+    def test_t9_clean_errors_for_tz_aware_on_naive_and_scalar(self):
+        data = _business_day_universe()
+        with pytest.raises(ValueError, match="tz-aware"):
+            rotation.build_rebalance_dates(data, 21, [pd.Timestamp("2020-03-31", tz="UTC")])
+        with pytest.raises(ValueError, match="list of dates"):
+            rotation.build_rebalance_dates(data, 21, pd.Timestamp("2020-03-31"))
+
+    # T10: the config-driven entry point passes rebalance_schedule through
+    def test_t10_run_rotation_from_config_honours_schedule(self):
+        name = "test-491-schedule-passthrough"
+        calls = []
+
+        @register_rotation(name=name, params={})
+        def _r(data, rebalance_date, **kwargs):
+            calls.append(pd.Timestamp(rebalance_date))
+            return ["A"]
+        cfg = _base_config(top_n=1, rebalance_schedule="quarter_end")
+        cfg["rotation"]["rank_strategy"] = name
+        assert rotation.run_rotation_from_config(_business_day_universe(), cfg) is not None
+        assert calls == [pd.Timestamp(x) for x in ("2020-03-31", "2020-06-30", "2020-09-30")]
+
+    # T11 (item 6): unknown rotation sub-key warns at config load and at run time
+    def test_t11_unknown_rotation_subkey_warns(self, caplog):
+        from helpers.config_validator import validate_config
+        w = validate_config({"rotation": {"rebalance_shedule": "quarter_end"}})
+        assert any("rebalance_shedule" in m and "did you mean 'rotation.rebalance_schedule'" in m for m in w)
+        with caplog.at_level("WARNING", logger="helpers.rotation"):
+            rotation.run_rotation(_business_day_universe(), lambda d, t, **k: ["A"],
+                                  _base_config(top_n=1, rebalance_shedule="quarter_end"))
+        assert "rebalance_shedule" in caplog.text
+
+    # T12: scale invariance (#293) under a calendar schedule
+    def test_t12_quarter_end_scale_invariant(self):
+        data = _business_day_universe()
+        rank = lambda d, t, **k: ["A"] if t.month in (3, 9) else ["B"]  # noqa: E731
+        a = rotation.run_rotation(data, rank, _base_config(100_000.0, top_n=1, rebalance_schedule="quarter_end"))
+        b = rotation.run_rotation(data, rank, _base_config(1_000_000.0, top_n=1, rebalance_schedule="quarter_end"))
+        assert a["pnl_percent"] == pytest.approx(b["pnl_percent"], rel=1e-9)
+        assert np.allclose((b["portfolio_timeline"] / a["portfolio_timeline"]).values, 10.0, rtol=1e-9)
+
+
+# ---------------------------------------------------------------------------
+# #491 re-review at e3b29bd: C1-C3
+# ---------------------------------------------------------------------------
+def _hourly_24h_ny(start, end):
+    """24h hourly bars on a tz-aware America/New_York calendar (futures-style), spanning a DST change."""
+    idx = pd.date_range(pd.Timestamp(start, tz="America/New_York"), pd.Timestamp(end, tz="America/New_York"), freq="h")
+    p = 100 + np.arange(len(idx), dtype=float)
+    return {"A": pd.DataFrame({"Open": p, "High": p * 1.01, "Low": p * 0.99, "Close": p, "Volume": 1e6}, index=idx)}
+
+
+class TestReview491Round2:
+    # C1: rebalance_days is parsed only in stride mode
+    @pytest.mark.parametrize("schedule", ["quarter_end", ["2020-03-31", "2020-06-30"]])
+    def test_c1_rebalance_days_ignored_by_calendar_and_explicit_schedules(self, schedule):
+        data = _business_day_universe()
+        res = rotation.run_rotation(data, lambda d, t, **k: ["A"],
+                                    _base_config(top_n=1, rebalance_days=None, rebalance_schedule=schedule))
+        assert res is not None
+        ref = rotation.run_rotation(data, lambda d, t, **k: ["A"],
+                                    _base_config(top_n=1, rebalance_days=21, rebalance_schedule=schedule))
+        assert res["trade_log"] == ref["trade_log"]
+        pd.testing.assert_series_equal(res["portfolio_timeline"], ref["portfolio_timeline"])
+
+    def test_c1_stride_mode_still_parses_rebalance_days(self):
+        with pytest.raises(TypeError):
+            rotation.run_rotation(_business_day_universe(), lambda d, t, **k: ["A"], _base_config(top_n=1, rebalance_days=None))
+
+    # C2: whole-day explicit dates use the next LOCAL midnight as the boundary (DST days)
+    def test_c2_spring_forward_day_snaps_to_that_days_last_bar(self):
+        data = _hourly_24h_ny("2020-03-06 00:00", "2020-03-10 23:00")
+        got = rotation.build_rebalance_dates(data, 21, ["2020-03-08"])
+        assert got == [pd.Timestamp("2020-03-08 23:00", tz="America/New_York")]      # not 03-09 00:00 (next day)
+
+    def test_c2_fall_back_day_snaps_to_that_days_last_bar(self):
+        data = _hourly_24h_ny("2020-10-30 00:00", "2020-11-03 23:00")
+        got = rotation.build_rebalance_dates(data, 21, ["2020-11-01"])
+        assert got == [pd.Timestamp("2020-11-01 23:00", tz="America/New_York")]      # not 22:00 (misses the last bar)
+
+    def test_c2_dst_day_as_final_day_is_not_beyond(self, caplog):
+        data = _hourly_24h_ny("2020-10-30 00:00", "2020-11-01 23:00")             # data ends on the fall-back day
+        with caplog.at_level("WARNING", logger="helpers.rotation"):
+            got = rotation.build_rebalance_dates(data, 21, ["2020-11-01"])
+        assert got == [pd.Timestamp("2020-11-01 23:00", tz="America/New_York")]
+        assert "after the last bar" not in caplog.text
+
+    def test_c2_utc_and_naive_calendars_unchanged(self):
+        daily = _business_day_universe()
+        assert rotation.build_rebalance_dates(daily, 21, ["2020-03-31"]) == [pd.Timestamp("2020-03-31")]
+        utc = {k: v.tz_localize("UTC") for k, v in _hourly_universe().items()}
+        assert rotation.build_rebalance_dates(utc, 21, ["2020-03-31"]) == [pd.Timestamp("2020-03-31 15:30", tz="UTC")]
+
+    # C3: a schedule whose dates all fall before the first bar is a schedule problem, said out loud
+    def test_c3_all_dates_before_first_bar_warn_no_executable_signal(self, caplog):
+        with caplog.at_level("WARNING", logger="helpers.rotation"):
+            res = rotation.run_rotation(_business_day_universe(), lambda d, t, **k: ["A"],
+                                        _base_config(top_n=1, rebalance_schedule=["2019-06-30"]))
+        assert res is None
+        assert "before the first bar were dropped" in caplog.text
+        assert "no executable signal" in caplog.text
+
+
+# ---------------------------------------------------------------------------
+# #491 item 13: public golden regression for rebalance_schedule="quarter_end".
+# Synthetic, fixed-seed data (4 symbols, 2023-01-02 .. 2024-12-31 business days,
+# Good Friday 2024-03-29 removed so Q1-2024's signal is 2024-03-28: the calendar
+# comes from the data). Literals were captured from this PR's code BEFORE the
+# gate_cadence change (identical on e3b29bd); they must not move under the default
+# gate_cadence=None. Floats are pinned at rel=1e-9, not bit-exact, so the test is
+# robust to last-ulp platform differences in numpy's exp/cumprod.
+# ---------------------------------------------------------------------------
+def _golden_universe():
+    idx = pd.bdate_range("2023-01-02", "2024-12-31").drop(pd.Timestamp("2024-03-29"))
+    rng = np.random.default_rng(491)
+    out = {}
+    for k, (sym, mu) in enumerate({"AAA": 0.0012, "BBB": 0.0006, "CCC": 0.0000, "DDD": -0.0004}.items()):
+        r = np.round(rng.normal(mu, 0.018, len(idx)), 6)
+        close = np.round(50.0 * (k + 1) * np.cumprod(1 + r), 4)
+        gap = np.round(rng.normal(0.0, 0.004, len(idx)), 6)
+        opn = np.round(np.r_[close[0], close[:-1]] * (1 + gap), 4)
+        out[sym] = pd.DataFrame({"Open": opn, "High": np.maximum(opn, close) * 1.005, "Low": np.minimum(opn, close) * 0.995,
+                                 "Close": close, "Volume": 1e6}, index=idx)
+    return out
+
+
+def _golden_rank(data, rebalance_date, **kwargs):
+    """63-bar close momentum, reading bars up to and including the signal bar only."""
+    s = {}
+    for sym, df in data.items():
+        c = df["Close"].loc[:rebalance_date]
+        if len(c) > 63:
+            s[sym] = float(c.iloc[-1] / c.iloc[-64] - 1.0)
+    return s
+
+
+def _golden_gate(data, date):
+    """Risk-on while the equal-weight index of the 4 names is at/above its 100-bar mean (data to `date` only)."""
+    idx = pd.concat([df["Close"].loc[:date] / df["Close"].iloc[0] for df in data.values()], axis=1).mean(axis=1)
+    return True if len(idx) < 100 else bool(idx.iloc[-1] >= idx.iloc[-100:].mean())
+
+
+def _golden_config(**rotation_overrides):
+    rot = dict(enabled=True, top_n=2, rebalance_schedule="quarter_end", weighting="equal",
+               sell_buffer_rank=0, drift_trim_pct=0.0)
+    rot.update(rotation_overrides)
+    return {"initial_capital": 100_000.0, "allocation_per_trade": 0.10, "max_position_pct": 1.0,
+            "commission_per_share": 0.005, "slippage_pct": 0.001, "rotation": rot,
+            "instruments": {"default_asset_class": "equity"}}
+
+
+_GOLDEN_PLAIN = dict(
+    trades=[
+        ("AAA", "2023-04-03", "2023-07-03", "Rank Drop", 801.6802358341872),
+        ("CCC", "2023-04-03", "2023-07-03", "Rebalance Trim", 47.562089514605574),
+        ("BBB", "2023-07-03", "2023-10-02", "Rebalance Trim", 2.101213136066529),
+        ("CCC", "2023-04-03", "2024-01-01", "Rank Drop", 310.0597196548185),
+        ("BBB", "2023-07-03", "2024-01-01", "Rank Drop", 616.8555941831123),
+        ("DDD", "2024-01-01", "2024-04-01", "Rank Drop", 365.34443690700516),
+        ("AAA", "2024-01-01", "2024-04-01", "Rebalance Trim", 274.5227035149889),
+        ("AAA", "2024-01-01", "2024-07-01", "Rank Drop", 1180.791450761183),
+        ("BBB", "2024-04-01", "2024-07-01", "Rank Drop", 610.6997374860553),
+        ("CCC", "2024-07-01", "2024-10-01", "Rank Drop", 193.93730396330534),
+        ("DDD", "2024-07-01", "2024-10-01", "Rebalance Trim", 18.32735254829962),
+        ("DDD", "2024-07-01", "2024-12-31", "End of Backtest", 375.712286024633),
+        ("AAA", "2024-10-01", "2024-12-31", "End of Backtest", 970.769284272463),
+    ],
+    final=102258.35272663034, length=521, total=52636604.665354386, profit=2149.3619716775206)
+
+_GOLDEN_GATED = dict(
+    trades=[
+        ("AAA", "2023-04-03", "2023-07-03", "Regime Off", 801.6802358341872),
+        ("CCC", "2023-04-03", "2023-07-03", "Regime Off", 356.565698078067),
+        ("CCC", "2024-07-01", "2024-10-01", "Rank Drop", 216.80468906777386),
+        ("DDD", "2024-07-01", "2024-10-01", "Rebalance Trim", 20.488353140257068),
+        ("DDD", "2024-07-01", "2024-12-31", "End of Backtest", 420.0129819579492),
+        ("AAA", "2024-10-01", "2024-12-31", "End of Backtest", 1085.2338798783085),
+    ],
+    final=114315.76037415997, length=521, total=53581448.333306864, profit=14193.918385765171)
+
+
+def _assert_golden(res, g):
+    log = res["trade_log"]
+    assert len(log) == len(g["trades"])
+    assert [(t["Symbol"], t["EntryDate"], t["ExitDate"], t["ExitReason"]) for t in log] == \
+        [(s, f"{e}T00:00:00", f"{x}T00:00:00", why) for s, e, x, why, _ in g["trades"]]
+    assert [t["Shares"] for t in log] == pytest.approx([sh for *_, sh in g["trades"]], rel=1e-9)
+    assert sum(t["Profit"] for t in log) == pytest.approx(g["profit"], rel=1e-9)
+    tl = res["portfolio_timeline"]
+    assert len(tl) == g["length"] and tl.index[0] == pd.Timestamp("2023-01-02") and tl.iloc[0] == 100_000.0
+    assert tl.iloc[-1] == pytest.approx(g["final"], rel=1e-9)
+    assert float(tl.sum()) == pytest.approx(g["total"], rel=1e-9)
+
+
+class TestQuarterEndGolden491:
+    def test_golden_calendar_includes_holiday_boundary(self):
+        dates = rotation.build_rebalance_dates(_golden_universe(), 21, "quarter_end")
+        assert [d.strftime("%Y-%m-%d") for d in dates] == [
+            "2023-03-31", "2023-06-30", "2023-09-29", "2023-12-29", "2024-03-28", "2024-06-28", "2024-09-30", "2024-12-31"]
+
+    def test_golden_quarter_end_no_gate(self):
+        _assert_golden(rotation.run_rotation(_golden_universe(), _golden_rank, _golden_config()), _GOLDEN_PLAIN)
+
+    def test_golden_quarter_end_with_regime_gate(self):
+        _assert_golden(rotation.run_rotation(_golden_universe(), _golden_rank, _golden_config(), regime_gate=_golden_gate),
+                       _GOLDEN_GATED)
+
+
+# ---------------------------------------------------------------------------
+# #491 re-review: rotation.gate_cadence (None = signal dates only | "daily")
+# ---------------------------------------------------------------------------
+def _gate_spy(fn):
+    calls = []
+
+    def gate(_data, date):
+        calls.append(pd.Timestamp(date))
+        return fn(pd.Timestamp(date))
+    return gate, calls
+
+
+class TestGateCadence491:
+    QE = [pd.Timestamp(x) for x in ("2020-03-31", "2020-06-30", "2020-09-30")]   # 2020 quarter ends minus terminal 12-31
+
+    # 1. call dates: every bar under "daily", signal dates only under the default
+    def test_gate_call_dates_daily_vs_default(self):
+        data = _business_day_universe()
+        bars = list(data["A"].index)
+        for cadence, expected in (("daily", bars[:-1]), (None, self.QE)):
+            gate, calls = _gate_spy(lambda t: True)
+            rotation.run_rotation(data, lambda d, t, **k: ["A"],
+                                  _base_config(top_n=1, rebalance_schedule="quarter_end", gate_cadence=cadence), regime_gate=gate)
+            assert calls == expected, cadence
+
+    # 2. gate turns off mid-quarter: liquidate at the next bar's Open, trade nothing else
+    def test_gate_off_mid_quarter_liquidates_next_open_only(self):
+        data = _business_day_universe()
+        rank, rank_calls = _spy(["A"])
+        gate, _ = _gate_spy(lambda t: t < pd.Timestamp("2020-05-01"))           # off from Fri 2020-05-01
+        res = rotation.run_rotation(data, rank, _base_config(top_n=1, rebalance_schedule="quarter_end", gate_cadence="daily"),
+                                    regime_gate=gate)
+        log = res["trade_log"]
+        assert [(t["Symbol"], t["EntryDate"], t["ExitDate"], t["ExitReason"]) for t in log] == [
+            ("A", "2020-04-01T00:00:00", "2020-05-04T00:00:00", "Regime Off")]  # Monday's Open
+        assert log[0]["ExitPrice"] == data["A"].at[pd.Timestamp("2020-05-04"), "Open"]
+        assert rank_calls == [pd.Timestamp("2020-03-31")]                       # off at 06-30 and 09-30: no ranking
+        tl = res["portfolio_timeline"]
+        assert tl.loc["2020-05-04":].nunique() == 1                             # flat in cash afterwards
+        # the default cadence would have held A until the 06-30 signal
+        d = rotation.run_rotation(data, lambda d, t, **k: ["A"],
+                                  _base_config(top_n=1, rebalance_schedule="quarter_end"), regime_gate=gate)
+        assert d["trade_log"][0]["ExitDate"] == "2020-07-01T00:00:00"
+
+    # 3. re-entry when the gate turns back on: rank on that bar, fill at the next Open
+    def test_gate_back_on_reforms_book_on_the_change(self):
+        data = _business_day_universe()
+        rank, rank_calls = _spy(["A"])
+        off = (pd.Timestamp("2020-05-01"), pd.Timestamp("2020-05-14"))
+        gate, _ = _gate_spy(lambda t: not (off[0] <= t <= off[1]))              # back on Fri 2020-05-15
+        res = rotation.run_rotation(data, rank, _base_config(top_n=1, rebalance_schedule="quarter_end", gate_cadence="daily"),
+                                    regime_gate=gate)
+        assert rank_calls == [pd.Timestamp(x) for x in ("2020-03-31", "2020-05-15", "2020-06-30", "2020-09-30")]
+        entries = sorted({t["EntryDate"] for t in res["trade_log"]})
+        assert entries == ["2020-04-01T00:00:00", "2020-05-18T00:00:00"]
+        reentry = [t for t in res["trade_log"] if t["EntryDate"] == "2020-05-18T00:00:00"]
+        assert all(t["EntryPrice"] == data["A"].at[pd.Timestamp("2020-05-18"), "Open"] for t in reentry)
+        first = [t for t in res["trade_log"] if t["EntryDate"] == "2020-04-01T00:00:00"]
+        assert [(t["ExitDate"], t["ExitReason"]) for t in first] == [("2020-05-04T00:00:00", "Regime Off")]
+
+    # 4. quarter_end + "daily" makes no extra rank calls (or trades) while the gate state doesn't change
+    def test_daily_cadence_with_unchanging_gate_matches_default(self):
+        data = _golden_universe()
+        rank_d, calls_d = _spy(lambda t: _golden_rank(data, t))
+        rank_n, calls_n = _spy(lambda t: _golden_rank(data, t))
+        always_on = lambda _d, _t: True  # noqa: E731
+        daily = rotation.run_rotation(data, rank_d, _golden_config(gate_cadence="daily"), regime_gate=always_on)
+        default = rotation.run_rotation(data, rank_n, _golden_config(), regime_gate=always_on)
+        assert calls_d == calls_n == rotation.build_rebalance_dates(data, 21, "quarter_end")[:-1]
+        assert daily["trade_log"] == default["trade_log"]
+        pd.testing.assert_series_equal(daily["portfolio_timeline"], default["portfolio_timeline"])
+
+    # 5. default parity: absent == None == the pinned goldens; "daily" without a gate is the default
+    def test_default_parity_absent_none_and_no_gate(self):
+        data = _golden_universe()
+        for kw, g in (({}, _GOLDEN_PLAIN), ({"regime_gate": _golden_gate}, _GOLDEN_GATED)):
+            absent = rotation.run_rotation(data, _golden_rank, _golden_config(), **kw)
+            none = rotation.run_rotation(data, _golden_rank, _golden_config(gate_cadence=None), **kw)
+            _assert_golden(absent, g)
+            _assert_golden(none, g)
+            assert absent["trade_log"] == none["trade_log"]
+        no_gate_daily = rotation.run_rotation(data, _golden_rank, _golden_config(gate_cadence="daily"))
+        _assert_golden(no_gate_daily, _GOLDEN_PLAIN)
+
+    # validation
+    def test_gate_cadence_validation(self, caplog):
+        from helpers.config_validator import validate_config
+        for bad in ("weekly", "Daily", 1):
+            w = validate_config({"rotation": {"gate_cadence": bad}})
+            assert any("rotation.gate_cadence" in m for m in w), bad
+            with pytest.raises(ValueError, match="rotation.gate_cadence"):
+                rotation.run_rotation(_business_day_universe(), lambda d, t, **k: ["A"],
+                                      _base_config(top_n=1, rebalance_schedule="quarter_end", gate_cadence=bad))
+        for ok in (None, "daily"):
+            assert not validate_config({"rotation": {"gate_cadence": ok, "rebalance_schedule": "quarter_end"}})
+
+    # daily cadence on the golden gated scenario: every fill is the bar after a signal date or a gate change
+    def test_daily_cadence_trades_only_after_signals_or_gate_changes(self):
+        data = _golden_universe()
+        bars = list(data["AAA"].index)
+        state = {b: _golden_gate(data, b) for b in bars[:-1]}
+        changes = {b for i, b in enumerate(bars[1:-1], start=1) if state[b] != state[bars[i - 1]]}
+        triggers = set(rotation.build_rebalance_dates(data, 21, "quarter_end")) | changes
+        nxt = {bars[i]: bars[i + 1] for i in range(len(bars) - 1)}
+        allowed = {nxt[t] for t in triggers if t in nxt} | {bars[-1]}           # + the end-of-backtest mark
+        res = rotation.run_rotation(data, _golden_rank, _golden_config(gate_cadence="daily"), regime_gate=_golden_gate)
+        fills = {pd.Timestamp(t["ExitDate"]) for t in res["trade_log"]} | {pd.Timestamp(t["EntryDate"]) for t in res["trade_log"]}
+        assert fills <= allowed
+        assert any(t["ExitReason"] == "Regime Off" for t in res["trade_log"])
+
+
+class TestGateExceptionsD1:
+    """#491 D1: under gate_cadence="daily" a raising regime_gate warns ONCE per run and the rest are counted
+    (result["gate_exception_count"] + one INFO summary line). The default cadence still warns once per signal date.
+    The defined failure behaviour is unchanged: an exception counts as risk-on, never as a risk-off signal."""
+    QE = TestGateCadence491.QE
+
+    @staticmethod
+    def _warnings(caplog):
+        return [r for r in caplog.records if r.levelname == "WARNING" and "regime_gate raised" in r.getMessage()]
+
+    def test_daily_always_raising_gate_warns_once_and_counts_every_bar(self, caplog):
+        data = _business_day_universe()
+        bars = list(data["A"].index)
+        gate, calls = _gate_spy(lambda t: (_ for _ in ()).throw(RuntimeError("feed down")))
+        with caplog.at_level("INFO", logger="helpers.rotation"):
+            res = rotation.run_rotation(data, lambda d, t, **k: ["A"],
+                                        _base_config(top_n=1, rebalance_schedule="quarter_end", gate_cadence="daily"), regime_gate=gate)
+        assert len(calls) == len(bars) - 1                                   # evaluated (and raised) on every bar with a next bar
+        assert len(self._warnings(caplog)) == 1                              # exactly one warning over the run
+        assert res["gate_exception_count"] == len(calls)                     # every raising bar is counted
+        assert any(r.levelname == "INFO" and f"raised on {len(calls)} bar(s)" in r.getMessage() for r in caplog.records)
+        no_gate = rotation.run_rotation(data, lambda d, t, **k: ["A"],
+                                        _base_config(top_n=1, rebalance_schedule="quarter_end", gate_cadence="daily"))
+        assert res["trade_log"] == no_gate["trade_log"]                      # raising = risk-on (defined behaviour), no Regime Off
+
+    def test_daily_intermittent_raises_are_counted_exactly(self, caplog):
+        data = _business_day_universe()
+        bad = {pd.Timestamp("2020-05-05"), pd.Timestamp("2020-08-11")}
+
+        def fn(t):
+            if t in bad: raise ValueError("stale bar")
+            return True
+        gate, _ = _gate_spy(fn)
+        with caplog.at_level("WARNING", logger="helpers.rotation"):
+            res = rotation.run_rotation(data, lambda d, t, **k: ["A"],
+                                        _base_config(top_n=1, rebalance_schedule="quarter_end", gate_cadence="daily"), regime_gate=gate)
+        assert len(self._warnings(caplog)) == 1 and "2020-05-05" in self._warnings(caplog)[0].getMessage()
+        assert res["gate_exception_count"] == 2
+
+    def test_default_cadence_still_warns_once_per_signal_date(self, caplog):
+        data = _business_day_universe()
+        gate, calls = _gate_spy(lambda t: (_ for _ in ()).throw(RuntimeError("feed down")))
+        with caplog.at_level("WARNING", logger="helpers.rotation"):
+            res = rotation.run_rotation(data, lambda d, t, **k: ["A"],
+                                        _base_config(top_n=1, rebalance_schedule="quarter_end"), regime_gate=gate)
+        assert calls == self.QE
+        assert len(self._warnings(caplog)) == len(self.QE)                   # unchanged: one per signal date
+        assert all(r.getMessage().startswith("[WARNING] rotation regime_gate raised: feed down") for r in self._warnings(caplog))
+        assert "gate_exception_count" not in res                             # default result dict unchanged
+
+    def test_daily_clean_gate_reports_zero(self):
+        data = _business_day_universe()
+        res = rotation.run_rotation(data, lambda d, t, **k: ["A"],
+                                    _base_config(top_n=1, rebalance_schedule="quarter_end", gate_cadence="daily"),
+                                    regime_gate=lambda _d, _t: True)
+        assert res["gate_exception_count"] == 0
+
+
+class TestEntryGateDailyCadence491:
+    """Merge of #491 with #517: entry_gate under rotation.gate_cadence="daily".
+    It is consulted once per re-formation of the book (scheduled signal dates with the regime gate on, and the
+    off -> on re-form bar), never on plain monitoring bars and never while the regime gate is off."""
+    OFF = (pd.Timestamp("2020-05-01"), pd.Timestamp("2020-05-14"))         # regime off Fri 05-01 .. Thu 05-14, back on Fri 05-15
+    REFORM = pd.Timestamp("2020-05-15")
+
+    def _run(self, entry_fn, regime_fn=None, cadence="daily", **kw):
+        data = _business_day_universe()
+        regime, regime_calls = _gate_spy(regime_fn or (lambda t: not (self.OFF[0] <= t <= self.OFF[1])))
+        entry, entry_calls = _gate_spy(entry_fn)
+        rank, rank_calls = _spy(["A"])
+        res = rotation.run_rotation(data, rank, _base_config(top_n=1, rebalance_schedule="quarter_end", gate_cadence=cadence),
+                                    regime_gate=regime, entry_gate=entry, **kw)
+        return data, res, entry_calls, rank_calls, regime_calls
+
+    def test_entry_gate_consulted_on_reform_and_signals_only(self):
+        _, res, entry_calls, rank_calls, regime_calls = self._run(lambda t: True)
+        expected = [pd.Timestamp("2020-03-31"), self.REFORM, pd.Timestamp("2020-06-30"), pd.Timestamp("2020-09-30")]
+        assert entry_calls == expected                                       # the off -> on re-form is gated
+        assert entry_calls == rank_calls                                     # exactly one consult per re-formation
+        assert len(regime_calls) > 200 and len(entry_calls) == 4            # daily monitoring does not consult it
+        assert res["entry_gate_closed_rebalances"] == 0 and res["entry_gate_errors"] == 0
+
+    def test_closed_gate_on_reform_blocks_the_reentry(self):
+        data, res, entry_calls, _, _ = self._run(lambda t: t != self.REFORM)  # closed only on the re-form bar
+        log = res["trade_log"]
+        assert not any(t["EntryDate"] == "2020-05-18T00:00:00" for t in log)  # no buy at the re-form fill (Mon 05-18)
+        assert res["entry_gate_closed_rebalances"] == 1
+        assert res["entry_gate_blocked_entries"] == 1                       # A was a real, fillable entry it withheld
+        assert sorted({t["EntryDate"] for t in log}) == ["2020-04-01T00:00:00", "2020-07-01T00:00:00"]
+        tl = res["portfolio_timeline"]
+        assert tl.loc["2020-05-04":"2020-06-30"].nunique() == 1              # stays in cash until the 06-30 signal
+        assert self.REFORM in entry_calls
+
+    def test_unchanging_regime_does_not_add_entry_gate_calls(self):
+        always = lambda t: True  # noqa: E731
+        _, daily, d_calls, _, _ = self._run(always, regime_fn=always)
+        _, default, n_calls, _, _ = self._run(always, regime_fn=always, cadence=None)
+        assert d_calls == n_calls == TestGateCadence491.QE                  # signal dates only, same as the default cadence
+        assert daily["trade_log"] == default["trade_log"]
+
+    def test_counters_and_keys_stay_separate(self):
+        def entry(t):
+            if t == self.REFORM: raise RuntimeError("entry feed down")
+            return True
+        _, res, _, _, _ = self._run(entry)
+        assert res["entry_gate_errors"] == 1 and res["gate_exception_count"] == 0
+        assert any(t["EntryDate"] == "2020-05-18T00:00:00" for t in res["trade_log"])   # an errored gate fails open (#517)
+
+        def regime(t):
+            if t == pd.Timestamp("2020-08-11"): raise ValueError("stale bar")
+            return True
+        _, res2, _, _, _ = self._run(lambda t: True, regime_fn=regime)
+        assert res2["gate_exception_count"] == 1 and res2["entry_gate_errors"] == 0
+
+    def test_defaults_unchanged(self):
+        data = _business_day_universe()
+        res = rotation.run_rotation(data, lambda d, t, **k: ["A"],
+                                    _base_config(top_n=1, rebalance_schedule="quarter_end", gate_cadence="daily"),
+                                    regime_gate=lambda _d, _t: True)
+        assert not any(k.startswith("entry_gate_") for k in res)            # no entry_gate -> no entry_gate keys
+        # default cadence: a regime-off signal date liquidates and never consults the entry gate (#517 precedence)
+        _, d, calls, _, _ = self._run(lambda t: True, regime_fn=lambda t: t != pd.Timestamp("2020-06-30"), cadence=None)
+        assert calls == [pd.Timestamp("2020-03-31"), pd.Timestamp("2020-09-30")]
+        assert "gate_exception_count" not in d
+
+
+# ---------------------------------------------------------------------------
+# #491 x #518 (idle cash, issue #516): schedules and daily gate cadence compose
+# with the idle-cash accrual. Interest is credited before every fill — scheduled
+# re-forms and daily-cadence liquidations / re-forms alike.
+# ---------------------------------------------------------------------------
+_DAILY_5PCT = 1.05 ** (1.0 / 252) - 1.0
+
+
+class TestIdleCashWithSchedule491:
+    def test_idle_cash_keys_are_known_rotation_subkeys(self):
+        assert rotation.validate_rotation_config(
+            {"cash_rate_annual": 0.05, "cash_sweep_symbol": None,
+             "rebalance_schedule": "quarter_end", "gate_cadence": "daily"}) == []
+
+    def test_quarter_end_cash_stretch_earns_fixed_rate_until_first_fill(self):
+        data = _business_day_universe()
+        res = rotation.run_rotation(data, lambda d, t, **k: ["A"],
+                                    _base_config(top_n=1, rebalance_schedule="quarter_end",
+                                                 cash_rate_annual=0.05))
+        tl = res["portfolio_timeline"]
+        pre = tl.loc[:"2020-03-31"]                       # flat in cash until the 04-01 fill
+        expected = 100_000.0 * (1 + _DAILY_5PCT) ** np.arange(len(pre))
+        np.testing.assert_allclose(pre.to_numpy(), expected, rtol=1e-12)
+        assert res["cash_interest_total"] > 0 and res["cash_yield_mode"] == "fixed"
+        # the fill on 04-01 is funded by the interest accrued through 03-31
+        assert sorted({t["EntryDate"] for t in res["trade_log"]})[0] == "2020-04-01T00:00:00"
+
+    def test_daily_cadence_unchanging_gate_matches_default_with_idle_cash(self):
+        data = _business_day_universe()
+        rank = lambda d, t, **k: ["A"] if t.month in (3, 9) else ["B"]  # noqa: E731
+        runs = [rotation.run_rotation(data, rank,
+                                      _base_config(top_n=1, rebalance_schedule="quarter_end",
+                                                   cash_rate_annual=0.05, gate_cadence=c),
+                                      regime_gate=lambda d, t: True)
+                for c in (None, "daily")]
+        a, b = runs
+        assert a["trade_log"] == b["trade_log"]
+        pd.testing.assert_series_equal(a["portfolio_timeline"], b["portfolio_timeline"])
+        assert a["cash_interest_total"] == b["cash_interest_total"]
+
+    def test_daily_cadence_liquidation_keeps_accruing(self):
+        data = _business_day_universe()
+        gate = lambda d, t: t < pd.Timestamp("2020-05-01")  # noqa: E731  off from Fri 05-01
+        res = rotation.run_rotation(data, lambda d, t, **k: ["A"],
+                                    _base_config(top_n=1, rebalance_schedule="quarter_end",
+                                                 cash_rate_annual=0.05, gate_cadence="daily"),
+                                    regime_gate=gate)
+        assert [t["ExitReason"] for t in res["trade_log"]] == ["Regime Off"]
+        # Interest through Friday's close is credited on the pre-liquidation balance
+        # (accrued before the 05-04 fills): up to 05-01 the curve is identical to a
+        # run whose gate never turns off.
+        on = rotation.run_rotation(data, lambda d, t, **k: ["A"],
+                                   _base_config(top_n=1, rebalance_schedule="quarter_end",
+                                                cash_rate_annual=0.05, gate_cadence="daily"),
+                                   regime_gate=lambda d, t: True)
+        pd.testing.assert_series_equal(res["portfolio_timeline"].loc[:"2020-05-01"],
+                                       on["portfolio_timeline"].loc[:"2020-05-01"])
+        tl = res["portfolio_timeline"].loc["2020-05-04":]  # all cash after Monday's Open fill
+        growth = (tl / tl.shift(1)).dropna().to_numpy()
+        np.testing.assert_allclose(growth, 1 + _DAILY_5PCT, rtol=1e-12)
