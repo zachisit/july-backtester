@@ -66,7 +66,14 @@ def _round_units_traded(inst, units, scale=None):
     return _inst.round_units(inst, units)
 
 
-def _as_traded_scale(events_entry, fill_day, raw_scale_at_signal=None, signal_day=None):
+def _splits_apply(inst):
+    """Splits are an equity concept (#509): futures -- whatever their margin
+    mode -- never get a share scale or an adjusted-scale count."""
+    return inst.asset_class == _inst.EQUITY
+
+
+def _as_traded_scale(events_entry, fill_day, raw_scale_at_signal=None, signal_day=None,
+                     intraday=False):
     """As-traded units per adjusted unit at ``fill_day`` (#509), or ``None``.
 
     ``events_entry`` = ``{"events": [(ex, ratio), ...], "from": day | None}``
@@ -87,17 +94,17 @@ def _as_traded_scale(events_entry, fill_day, raw_scale_at_signal=None, signal_da
     from helpers.corporate_actions import ADJUSTED_TO_TODAY, split_adjustment_factor
 
     def _day(ts):
-        # Split dates are exchange (New York) calendar days; bars are
-        # UTC-aware. A daily bar is stamped at midnight (a date label): use
-        # its date. An intraday bar is compared in New York time, so a
-        # post-market bar the evening before a split (already the next day in
-        # UTC) is still before it.
+        # Split dates are exchange (New York) calendar days. A daily bar is a
+        # date label: use its date. An INTRADAY bar (decided by the run's
+        # timeframe, not the timestamp -- a 19:00 ET bar is 00:00 UTC in
+        # winter) is compared in New York time, so a post-market bar the
+        # evening before a split is still before it.
         ts = pd.Timestamp(ts)
         if ts.tzinfo is None:
             return ts
-        if ts == ts.normalize():
-            return ts.tz_localize(None)
-        return ts.tz_convert("America/New_York").tz_localize(None)
+        if intraday:
+            return ts.tz_convert("America/New_York").tz_localize(None)
+        return ts.tz_localize(None)
     fill_day = _day(fill_day)
     if signal_day is not None:
         signal_day = _day(signal_day)
@@ -979,8 +986,7 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
         wins) and the symbol's split history (``split_events``)."""
         # Splits are a cash-funded (equity) concept: a back-adjusted futures
         # series' raw/adjusted ratio is a roll offset, not a share scale.
-        if (instruments[symbol].margin_mode != _inst.CASH_FULL
-                or instruments[symbol].asset_class != _inst.EQUITY):
+        if not _splits_apply(instruments[symbol]):
             return None
         raw_scale = None
         if pd.notna(signal_date) and signal_date in df.index:
@@ -997,7 +1003,8 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
         if raw_scale is None and entry is None:
             return None
         scale, conflict = _as_traded_scale(
-            entry, fill_date, raw_scale, signal_date if pd.notna(signal_date) else None)
+            entry, fill_date, raw_scale, signal_date if pd.notna(signal_date) else None,
+            intraday=str(CONFIG.get("timeframe", "D")).upper() in ("H", "MIN"))
         if conflict:
             _sizing_diag.record("split_factor_conflict", symbol)
             if symbol not in _split_conflict_warned and not _shadow:
@@ -2015,7 +2022,7 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                 _s_scale = (_entry_scale(symbol, df_se, sig_date, date)
                             if _whole_units(inst_se, _s_eq_sizing_method) else None)
                 _s_flag_adj = (_s_scale is None and split_events is not None
-                               and inst_se.margin_mode == _inst.CASH_FULL)
+                               and _splits_apply(inst_se))
                 if _s_eq_sizing_method == "fixed_risk":
                     _s_sizing_kwargs_base["unit_scale"] = _s_scale
                     _s_sizing_kwargs_base["flag_adjusted_scale"] = _s_flag_adj
@@ -2664,7 +2671,7 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                 # A refusal by an adjusted-scale whole-unit floor, where a split
                 # history was consulted for a cash-funded name (#509).
                 _flag_adj = (_scale is None and split_events is not None
-                             and instruments[symbol].margin_mode == _inst.CASH_FULL)
+                             and _splits_apply(instruments[symbol]))
                 if sizing_method == "fixed_risk":
                     sizing_kwargs["unit_scale"] = _scale
                     # Count a refusal on the adjusted scale only where a split

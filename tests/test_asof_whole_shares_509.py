@@ -460,10 +460,14 @@ def test_split_day_is_the_new_york_date_for_an_after_hours_fill():
     # 19:30 ET on the evening before a split is already the split's date in
     # UTC; the split has not executed yet, so the full scale still applies.
     ev = {"events": [("2024-01-10", 0.1)], "from": None}
-    after_hours = pd.Timestamp("2024-01-09 19:30", tz="America/New_York").tz_convert("UTC")
-    assert ps._as_traded_scale(ev, after_hours)[0] == pytest.approx(10.0)
+    for t in ("2024-01-09 19:00", "2024-01-09 19:30"):     # 19:00 ET = 00:00 UTC in winter
+        bar = pd.Timestamp(t, tz="America/New_York").tz_convert("UTC")
+        assert ps._as_traded_scale(ev, bar, intraday=True)[0] == pytest.approx(10.0), t
     next_open = pd.Timestamp("2024-01-10 09:30", tz="America/New_York").tz_convert("UTC")
-    assert ps._as_traded_scale(ev, next_open)[0] == pytest.approx(1.0)
+    assert ps._as_traded_scale(ev, next_open, intraday=True)[0] == pytest.approx(1.0)
+    # A daily bar stamped at midnight UTC is its own date.
+    assert ps._as_traded_scale(ev, pd.Timestamp("2024-01-10", tz="UTC"))[0] == pytest.approx(1.0)
+    assert ps._as_traded_scale(ev, pd.Timestamp("2024-01-09", tz="UTC"))[0] == pytest.approx(10.0)
 
 
 def test_the_affordability_clamp_refusal_is_counted():
@@ -479,3 +483,38 @@ def test_the_affordability_clamp_refusal_is_counted():
                **over)
     assert "REV" not in [t["Symbol"] for t in res["trade_log"]]
     assert _diag(res, "zero_size_adjusted_scale") == 1
+
+
+def test_a_cash_funded_futures_override_is_still_futures():
+    # asset_class futures with margin_mode cash_full: no share scale from
+    # Low_raw (whole contracts unchanged) and no adjusted-scale count.
+    over = {"instruments": {"overrides": {"MESM6": {"asset_class": "future", "margin_mode": "cash_full",
+                                                     "point_value": 5.0, "integer_units": True}}}}
+    base = _flat(500.0)                      # 10% of 100,000 / (500 x 5) = 4 contracts
+    with_raw = base.copy()
+    with_raw["Low_raw"] = with_raw["Low"] - 70.0
+    sizes = []
+    for df in (base, with_raw):
+        res = _run({"MESM6": df}, {"MESM6": [1, 0, 0, 0, 0, 0]}, split_events={},
+                   position_sizing_method="fixed", **over)
+        sizes.append(res["trade_log"][0]["Shares"])
+    assert sizes[0] == sizes[1] and float(sizes[1]).is_integer()
+    res = _run({"OK": _flat(50.0), "MESM6": _flat(500_000.0)},
+               {"OK": [1, 0, 0, 0, 0, 0], "MESM6": [1, 0, 0, 0, 0, 0]}, split_events={}, **over)
+    assert "zero_size_adjusted_scale" not in _reasons(res)
+
+
+def test_hourly_run_fills_the_evening_before_a_split_on_the_pre_split_scale():
+    # timeframe "H", UTC bars. The fill is the 19:00 ET bar of 2024-01-09
+    # (00:00 UTC on the 10th); the 1:10 reverse split executes on the 10th,
+    # so at the fill the adjusted $300 traded at $30: 5,000 / 30 = 166 real
+    # shares (16.6 adjusted), not floor(5,000 / 300) = 16 adjusted shares.
+    idx = pd.DatetimeIndex(["2024-01-09 22:00", "2024-01-09 23:00", "2024-01-10 00:00",
+                            "2024-01-10 01:00", "2024-01-10 15:00", "2024-01-10 16:00"],
+                           tz="UTC", name="Datetime")
+    res = _run({"REV": _flat(300.0, idx=idx)}, {"REV": [0, 1, 0, 0, 0, 0]},
+               split_events={"REV": {"events": [("2024-01-10", 0.1)], "from": None}},
+               timeframe="H", timeframe_multiplier=1)
+    t, = res["trade_log"]
+    assert t["EntryDate"].startswith("2024-01-10T00:00")
+    assert t["Shares"] * 10 == pytest.approx(166.0)
