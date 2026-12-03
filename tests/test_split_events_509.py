@@ -263,3 +263,17 @@ def test_bad_verified_from_raises(tmp_path):
         se.corpus_split_events(["AAA"], _corpus(tmp_path, {**_DOC, "verified_from": {"AAA": "2004-2-27"}}))
     with pytest.raises(ValueError):
         se.corpus_split_events(["AAA"], _corpus(tmp_path, {**_DOC, "verified_from": ["AAA"]}))
+
+
+def test_direct_stems_skip_the_parquet_resolver(tmp_path, monkeypatch):
+    # One listing per run: a symbol that is a corpus stem never calls the
+    # resolver (which lists the corpus and can warn per call); another
+    # spelling still resolves through it.
+    import services.parquet_service as pq
+    d = _corpus(tmp_path, {**_DOC, "known": ["AAA", "BRK.B"]}, stems=("AAA", "BRK.B"))
+    calls = []
+    real = pq._find_parquet
+    monkeypatch.setattr(pq, "_find_parquet", lambda s, dd: calls.append(s) or real(s, dd))
+    out = se.corpus_split_events(["AAA", "aaa", "BRK-B"], d)
+    assert calls == ["BRK-B"]
+    assert set(out) == {"AAA", "aaa", "BRK-B"}

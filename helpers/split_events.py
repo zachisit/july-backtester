@@ -124,10 +124,16 @@ def corpus_split_events(symbols, data_dir: str) -> dict:
     ev_u = {k.upper(): v for k, v in events.items()}
     known_u = None if known is None else {k.upper() for k in known}
     since_u = {k.upper() for k in since_cov}
+    # One directory listing for the run: a symbol that IS a corpus stem maps
+    # directly; only other spellings (BRK-B -> BRK.B) go through the parquet
+    # resolver, which lists the corpus and may warn on every call.
+    stems = {os.path.splitext(n)[0].upper() for n in os.listdir(data_dir) if n.endswith(".parquet")}
     out, missing = {}, 0
     for sym in symbols:
-        found = _find_parquet(sym, data_dir)
-        sid = (os.path.splitext(os.path.basename(found))[0] if found else str(sym)).upper()
+        sid = str(sym).upper()
+        if sid not in stems:
+            found = _find_parquet(sym, data_dir)
+            sid = (os.path.splitext(os.path.basename(found))[0] if found else str(sym)).upper()
         # verified_from (when the file has it) is where the writer's check
         # started: a split before it is unverified, so the history applies to
         # fills from there on.
