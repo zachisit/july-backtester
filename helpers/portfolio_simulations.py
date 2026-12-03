@@ -1003,7 +1003,8 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
             return None
         # A weekly or monthly bar spans several sessions: a split inside it
         # has no single factor "as of the fill" (QA session 18).
-        if str(CONFIG.get("timeframe", "D")).upper() in ("W", "M"):
+        from helpers.split_events import is_multi_session
+        if is_multi_session(CONFIG):
             return None
 
         def _raw_scale_at(day, aux=True):

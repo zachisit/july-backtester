@@ -292,17 +292,23 @@ def _splits_cache_path(symbol):
     return os.path.join(_splits_cache_dir(), f"{sanitize_symbol_for_filename(symbol)}.json")
 
 
-def _dedupe_splits(pairs, symbol):
+def _dedupe_splits(pairs):
     """Sorted ``(ex, ratio)`` with identical same-day events counted once
-    (Polygon repeats some splits; the data repo's writer does the same), or
-    ``None`` when one day carries two different ratios: they cannot both be
-    right, so the history is unknown."""
-    uniq = sorted({(str(ex)[:10], float(r)) for ex, r in pairs})
-    days = [ex for ex, _ in uniq]
+    (Polygon repeats some splits; the data repo's writer does the same)."""
+    return sorted({(str(ex)[:10], float(r)) for ex, r in pairs})
+
+
+def _executed(pairs, today, symbol):
+    """The splits executed by ``today``, or ``None`` when one of those days
+    carries two different ratios: they cannot both be right, so the history
+    is unknown. A conflict on an announced, not yet executed split does not
+    count (QA session 19): it is in no stored price."""
+    out = [e for e in pairs if e[0] <= today]
+    days = [ex for ex, _ in out]
     if len(days) != len(set(days)):
         logger.warning("split history for %s lists different ratios on one day; not used", symbol)
         return None
-    return uniq
+    return out
 
 
 def get_splits(symbol, config=None, fresh_since=None):
@@ -334,8 +340,8 @@ def get_splits(symbol, config=None, fresh_since=None):
         if (cached and datetime.now() - datetime.fromtimestamp(os.path.getmtime(cached)) < timedelta(hours=CACHE_TTL_HOURS)
                 and (fresh_since is None or _ny_day(os.path.getmtime(cached)) >= fresh_since)):
             with open(cached, "rb") as fh:
-                pairs = _dedupe_splits(orjson.loads(fh.read()), symbol)
-            return None if pairs is None else [e for e in pairs if e[0] <= today]
+                pairs = _dedupe_splits(orjson.loads(fh.read()))
+            return _executed(pairs, today, symbol)
     except (OSError, ValueError, TypeError):
         pass
     api_key = os.environ.get("POLYGON_API_KEY")
@@ -357,9 +363,7 @@ def get_splits(symbol, config=None, fresh_since=None):
     except (requests.exceptions.RequestException, ValueError, KeyError, TypeError) as err:
         logger.warning("split history lookup failed for %s: %s", symbol, _redact(err))
         return None
-    out = _dedupe_splits(out, symbol)
-    if out is None:
-        return None                      # not cached: re-checked on the next run
+    out = _dedupe_splits(out)
     try:
         dest = _splits_cache_path(symbol)
         os.makedirs(os.path.dirname(dest), exist_ok=True)
@@ -367,4 +371,4 @@ def get_splits(symbol, config=None, fresh_since=None):
             fh.write(orjson.dumps(out))
     except OSError:
         pass
-    return [e for e in out if e[0] <= today]
+    return _executed(out, today, symbol)

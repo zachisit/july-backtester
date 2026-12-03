@@ -66,7 +66,9 @@ REASONS = {
          "reverse-split may have been refused. Parquet: the corpus _splits.json "
          "is missing, or the security is unverified or its parquet's split stamp "
          "does not match (re-sync the corpus); Polygon: its split reference was "
-         "unavailable; or supply a raw_low / Low_raw (#509)")),
+         "unavailable or conflicting; either: the fill is before the history's "
+         "usable date (Polygon 2003-09-10, the corpus coverage_start / "
+         "verified_from); or supply a raw_low / Low_raw (#509)")),
     "split_factor_conflict": (
         COVERAGE_DRIFT,
         ("the strategy's raw_low / Low_raw and the split history disagree on the "

@@ -41,6 +41,10 @@ Sources, by ``data_provider``:
 * anything else (unadjusted Polygon bars are already as-traded; yahoo / csv /
   norgate have no source here) -- none.
 
+None either when a bar spans several sessions (weekly, monthly, or daily with
+a ``timeframe_multiplier`` above 1): a split inside the bar has no single
+as-of-fill factor, so those runs keep the adjusted floor.
+
 A symbol without events keeps the adjusted floor; a refusal that causes is
 counted as ``zero_size_adjusted_scale`` in the run's sizing diagnostics.
 
@@ -67,6 +71,19 @@ POLYGON_COVERAGE_START = "2003-09-10"
 MULTI_SESSION_TIMEFRAMES = ("W", "M")
 
 
+def is_multi_session(config: dict) -> bool:
+    """True when one bar spans several sessions: weekly or monthly bars, or
+    daily bars with a ``timeframe_multiplier`` above 1 (QA session 19)."""
+    tf = str(config.get("timeframe", "D")).strip().upper()
+    if tf in MULTI_SESSION_TIMEFRAMES:
+        return True
+    try:
+        mult = int(config.get("timeframe_multiplier", 1) or 1)
+    except (TypeError, ValueError):
+        mult = 1
+    return tf == "D" and mult > 1
+
+
 def _integer_unit_equities(config: dict) -> set:
     """Symbols with an ``integer_units`` override on a cash-funded equity:
     the only ones a non-``fixed_risk`` run floors to whole shares (a futures
@@ -84,9 +101,9 @@ def _integer_unit_equities(config: dict) -> set:
 def needs_split_events(config: dict) -> bool:
     """True when the run floors a size to whole units (#509): ``fixed_risk``,
     or any instrument override with ``integer_units`` on an equity (forced to
-    whole shares, it floors under every method). Never on a weekly or monthly
-    timeframe (:data:`MULTI_SESSION_TIMEFRAMES`)."""
-    if str(config.get("timeframe", "D")).strip().upper() in MULTI_SESSION_TIMEFRAMES:
+    whole shares, it floors under every method). Never when a bar spans several
+    sessions (:func:`is_multi_session`)."""
+    if is_multi_session(config):
         return False
     if str(config.get("position_sizing_method", "fixed")).strip().lower() == "fixed_risk":
         return True

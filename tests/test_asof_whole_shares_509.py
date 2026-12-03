@@ -701,3 +701,12 @@ def test_a_weekly_bar_uses_no_raw_print_scale():
     res = _run({"REV": df, "OK": _flat(50.0)}, {"REV": [1, 0, 0, 0, 0, 0], "OK": [1, 0, 0, 0, 0, 0]},
                timeframe="W")
     assert [t["Symbol"] for t in res["trade_log"]] == ["OK"]
+
+
+
+def test_a_multi_day_bar_uses_no_raw_print_scale():
+    df = _flat(27_000.0)
+    df["Low_raw"] = 30.0
+    res = _run({"REV": df, "OK": _flat(50.0)}, {"REV": [1, 0, 0, 0, 0, 0], "OK": [1, 0, 0, 0, 0, 0]},
+               timeframe="D", timeframe_multiplier=2)
+    assert [t["Symbol"] for t in res["trade_log"]] == ["OK"]

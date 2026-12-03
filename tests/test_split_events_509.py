@@ -806,8 +806,9 @@ def test_get_splits_with_two_ratios_on_one_day_is_unknown(cache_dir, monkeypatch
                         {"execution_date": "2020-05-04", "split_from": 1, "split_to": 2}]}
     monkeypatch.setattr(poly.SESSION, "get", lambda *a, **k: _Resp(body))
     assert poly.get_splits("CONF") is None
-    assert not os.path.exists(poly._splits_cache_path("CONF"))       # re-checked next run
     assert "different ratios on one day" in caplog.text
+    monkeypatch.setattr(poly.SESSION, "get", lambda *a, **k: pytest.fail("cache hit expected"))
+    assert poly.get_splits("CONF") is None                            # the cached list is checked too
 
 
 def test_a_cached_list_with_repeats_is_deduplicated_on_read(cache_dir, monkeypatch):
@@ -818,12 +819,17 @@ def test_a_cached_list_with_repeats_is_deduplicated_on_read(cache_dir, monkeypat
     assert poly.get_splits("OLD") == [("2020-05-04", 0.1)]
 
 
-@pytest.mark.parametrize("tf", ["W", "M", "w"])
-def test_weekly_and_monthly_runs_use_no_split_source(tf, monkeypatch):
+@pytest.mark.parametrize("tf, mult", [("W", 1), ("M", 1), ("w", 1), ("D", 2), ("D", "5")])
+def test_multi_session_runs_use_no_split_source(tf, mult, monkeypatch):
     monkeypatch.setattr(se, "polygon_split_events", lambda *a: pytest.fail("no lookup on a multi-session bar"))
     cfg = {"data_provider": "polygon", "price_adjustment": "total_return",
-           "position_sizing_method": "fixed_risk", "timeframe": tf}
+           "position_sizing_method": "fixed_risk", "timeframe": tf, "timeframe_multiplier": mult}
     assert se.get_split_events(["X"], cfg) is None
+
+
+@pytest.mark.parametrize("tf, mult", [("D", 1), ("D", None), ("H", 4), ("MIN", 5)])
+def test_single_session_bars_still_use_the_history(tf, mult):
+    assert se.is_multi_session({"timeframe": tf, "timeframe_multiplier": mult}) is False
 
 
 def test_an_integer_unit_override_looks_up_only_its_symbols(monkeypatch):
@@ -836,3 +842,16 @@ def test_an_integer_unit_override_looks_up_only_its_symbols(monkeypatch):
     seen.clear()
     se.get_split_events(["AAA", "REV"], {**cfg, "position_sizing_method": "fixed_risk"})
     assert seen == [["AAA", "REV"]]                                   # fixed_risk floors every symbol
+
+
+
+def test_a_conflict_on_an_announced_split_keeps_the_executed_history(cache_dir, monkeypatch):
+    # QA session 19: an announcement listed at two ratios is in no stored
+    # price; the executed history stays usable.
+    body = {"results": [{"execution_date": "2014-06-09", "split_from": 1, "split_to": 7},
+                        {"execution_date": "2999-01-05", "split_from": 10, "split_to": 1},
+                        {"execution_date": "2999-01-05", "split_from": 20, "split_to": 1}]}
+    monkeypatch.setattr(poly.SESSION, "get", lambda *a, **k: _Resp(body))
+    assert poly.get_splits("ANN") == [("2014-06-09", 7.0)]
+    monkeypatch.setattr(poly.SESSION, "get", lambda *a, **k: pytest.fail("cache hit expected"))
+    assert poly.get_splits("ANN") == [("2014-06-09", 7.0)]           # and from the cache
