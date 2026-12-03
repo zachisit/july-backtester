@@ -596,3 +596,15 @@ def test_exit_at_the_open_leaves_the_heat_book(aaa_signals, stop, bbb_signal):
     assert _trades(res, "AAA")[0]["ExitDate"][:10] == "2024-01-04"
     bbb = _trades(res, "BBB")
     assert bbb and bbb[0]["EntryDate"][:10] == "2024-01-04" and bbb[0]["Shares"] == 1000.0
+
+
+def test_equity_short_cover_collateral_does_not_fund_a_same_bar_short():
+    # AAA shorts 2,000 sh at 100 (alloc 2.0): 100,000 of collateral, so equity
+    # buying power at the d3 open is 0. Its 5% stop covers at 105 later on d3
+    # and releases that collateral. BBB's short at the same open is refused
+    # (the short clamp reads the equity bucket; it shorted 3,600 sh from it).
+    res = _run({"AAA": _dips_d3(low=100.0, high=106.0), "BBB": _flat(50)},
+               {"AAA": [-2, 0, 0, 0, 0, 0], "BBB": [0, 0, -2, 0, 0, 0]}, alloc=2.0)
+    aaa, = _trades(res, "AAA")
+    assert aaa["Shares"] == 2000.0 and aaa["ExitDate"][:10] == "2024-01-04"
+    assert _trades(res, "BBB") == []
