@@ -587,3 +587,22 @@ def test_partial_scale_out_on_an_integer_unit_equity_sells_whole_real_shares(eve
     rest = [t for t in res["trade_log"] if t["ExitReason"] != "Partial Scale-Out"]
     assert sum(t["Shares"] for t in res["trade_log"]) * scale == pytest.approx(float(entry_real))
     assert rest and rest[0]["Shares"] * scale == pytest.approx(float(entry_real - sold_real))
+
+
+@pytest.mark.parametrize("events, frac, sold_real", [
+    ([("2024-01-03", 2.0)], 0.5, 333),        # 2:1 forward during the hold: 666 held
+    ([("2024-01-03", 2.0)], 0.002, 1),        # ...a tiny fraction still sells one
+    ([("2024-01-03", 0.1)], 0.5, 16),         # 1:10 reverse during the hold: 33.3 held
+], ids=["forward_half", "forward_tiny", "reverse_half"])
+def test_partial_scale_out_after_a_split_during_the_hold(events, frac, sold_real):
+    # Entry fills 2024-01-02 (before the split), the split executes 2024-01-03,
+    # the partial fills 2024-01-04: it rounds on TODAY's as-traded scale.
+    over = {"instruments": {"overrides": {"REV": {"integer_units": True}}}}
+    ratio = events[0][1]
+    res = _run({"REV": _flat(30.0 / ratio)}, {"REV": [1, 0, -frac, 0, 0, 0]},
+               split_events={"REV": {"events": events, "from": None}},
+               position_sizing_method="fixed", **over)
+    part = [t for t in res["trade_log"] if t["ExitReason"] == "Partial Scale-Out"]
+    assert len(part) == 1
+    # After the split, adjusted shares ARE real shares.
+    assert part[0]["Shares"] == pytest.approx(float(sold_real))

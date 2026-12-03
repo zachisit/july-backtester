@@ -1516,9 +1516,15 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                 _pinst = instruments[symbol]
                 _praw = portfolio_data[symbol].loc[date].get('Open' if execution_time == 'open' else 'Close')
                 _pexit_shares = pos['shares'] * partial_fraction
-                # Whole units on the scale the position was opened at (#509):
-                # a reverse-split name holds 166 real shares in 0.18 adjusted.
+                # Whole units on the as-traded scale TODAY (#509): the entry's
+                # scale, carried across any split during the hold through the
+                # split history (scale x factor(entry) / factor(today)).
                 _pscale = pos.get('unit_scale')
+                if _pscale is not None and split_events and symbol in split_events:
+                    _pscale, _ = _as_traded_scale(
+                        split_events[symbol], date, raw_scale_at_signal=_pscale,
+                        signal_day=pos['entry_date'],
+                        intraday=str(CONFIG.get("timeframe", "D")).upper() in ("H", "MIN"))
                 if _pinst.integer_units:
                     _pexit_shares = _round_units_traded(_pinst, _pexit_shares, _pscale)
                 _min_units = _unit_step(_pscale) if _pinst.integer_units else 1e-9
