@@ -546,9 +546,10 @@ def run_rotation(
         default cadence each counted error logs one warning; under ``"daily"``
         the first unusable return and the first exception each log one warning
         (one in all when they are the same evaluation, e.g. a Series whose
-        ``bool()`` raises) and the rest are only counted (``gate_exception_count`` still counts
-        exceptions alone). With ``regime_gate=None`` (default) the key is absent
-        and the result is unchanged.
+        ``bool()`` raises) and the rest are only counted
+        (``gate_exception_count`` still counts exceptions alone). With
+        ``regime_gate=None`` (default) the key is absent and the result is
+        unchanged.
     params : dict, optional
         Static kwargs forwarded to ``rank_fn``.
     entry_gate : Callable, optional
@@ -742,7 +743,7 @@ def run_rotation(
     gate_closed_rebalances = 0
     gate_blocked_entries = 0
     regime_gate_errors = 0   # regime_gate errors (#533), counted in _gate_on
-    entry_gate_errors_n = 0   # entry_gate errors (#517); regime_gate's are counted in gate_errors below
+    entry_gate_errors_n = 0   # entry_gate errors (#517); regime_gate's are counted in regime_gate_errors
 
     # Idle-cash accrual state (issue #516). ``cash_path[i]`` is the cash balance
     # at the close of master date i, including that day's interest; it replaces
@@ -1081,8 +1082,9 @@ def run_rotation(
 
         Default cadence: every counted error is logged once (once per signal date).
         ``"daily"``: only the first exception and the first unusable return are
-        logged as warnings (one warning when they are the same evaluation); every exception is also counted in ``gate_exception_count``
-        and reported at the end of the run."""
+        logged as warnings (one warning when they are the same evaluation); every
+        exception is also counted in ``gate_exception_count`` and reported at the
+        end of the run."""
         nonlocal regime_gate_errors, bad_return_warned
         if regime_gate is None:
             return True
