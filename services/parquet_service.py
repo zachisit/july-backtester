@@ -307,7 +307,10 @@ CHANGED_WHILE_LOADED = "changed while loaded"
 def _stamp_key(path: str) -> tuple[str, str]:
     """The directory plus the UPPER-cased file name: on a case-insensitive
     filesystem the loader may open ``aaa.parquet`` while the reader lists the
-    file as ``AAA.parquet`` (corpus stems are compared case-insensitively)."""
+    file as ``AAA.parquet`` (corpus stems are compared case-insensitively).
+    Two files differing only by case (case-sensitive filesystem; none in the
+    corpus) share a key; the reader then matches the stamp's security to the
+    listed stem exactly, so a mixed-up stamp falls back."""
     full = os.path.abspath(path)
     return os.path.normcase(os.path.dirname(full)), os.path.basename(full).upper()
 

@@ -17,9 +17,10 @@ Sources, by ``data_provider``:
   for fills on/after ``coverage_start`` (its earlier splits may be missing);
   either only from its ``verified_from`` day when the file gives one (the
   writer's check starts there). Any other security gets none.
-  A security's events are used only when its parquet's split stamp (the
-  latest split its bars are adjusted for, in the file's metadata; data repo
-  ``scripts/split_stamp.py``) matches its latest event: a ``_splits.json`` and
+  A security's events are used only when its parquet's split stamp (in the
+  file's metadata; data repo ``scripts/split_stamp.py``) matches its whole
+  event list -- the latest ex-date and ratio, the count, the product of all
+  ratios and a signature of every (ex-date, ratio): a ``_splits.json`` and
   parquets from different builds (a partial sync, a weekend build and the
   next morning's) are a full split ratio apart for a security that split in
   between, and the stamp, written with the bars, shows exactly which files
@@ -123,11 +124,11 @@ def _coverage_fields(path: str):
 
 
 #: Parquet key-value metadata key of a corpus file's split stamp (data repo
-#: ``scripts/split_stamp.py``): ``{"security", "ex", "ratio", "n", "cum"}`` for
-#: the split events its stored bars are adjusted for (the latest ex-date and
-#: its ratio, the number of events, the product of all their ratios);
-#: ``"ex": null, "ratio": 1, "n": 0, "cum": 1`` when none is recorded. No key =
-#: unknown.
+#: ``scripts/split_stamp.py``): ``{"security", "ex", "ratio", "n", "cum", "sig"}``
+#: for the split events its stored bars are adjusted for (the latest ex-date
+#: and its ratio, the number of events, the product of all their ratios, and
+#: :func:`event_signature` of the whole list); ``"ex": null, "ratio": 1,
+#: "n": 0, "cum": 1`` when none is recorded. No key = unknown.
 STAMP_KEY = b"july.split_basis"
 
 
@@ -156,9 +157,23 @@ def latest_split(events) -> tuple[str, float] | None:
     return ex, ratio
 
 
-def stamp_mismatch(sid: str, events, stamp) -> str | None:
+def event_signature(events) -> str:
+    """SHA-256 (hex, first 32) of the sorted ``(ex, ratio)`` pairs, the ratio
+    to 12 significant digits -- the data repo's ``split_stamp.event_signature``.
+    Identifies the whole event list: an earlier split listed later, revised,
+    or moved to another day changes it."""
+    import hashlib
+
+    text = "|".join(f"{ex}:{ratio:.12g}" for ex, ratio in sorted((str(e)[:10], float(r)) for e, r in events))
+    return hashlib.sha256(text.encode()).hexdigest()[:32]
+
+
+def stamp_mismatch(sid: str, events, stamp, stem: str | None = None) -> str | None:
     """Why the parquet's stamp does not describe the bars ``events`` assume,
-    or ``None`` when it does. No stamp is unknown: never a match."""
+    or ``None`` when it does. No stamp is unknown: never a match. ``stem`` is
+    the file's name as listed: the writer stamps it verbatim, so it must
+    match exactly (two files differing only by case are two securities on a
+    case-sensitive filesystem)."""
     from services.parquet_service import CHANGED_WHILE_LOADED
 
     want = latest_split(events)
@@ -170,9 +185,11 @@ def stamp_mismatch(sid: str, events, stamp) -> str | None:
 
     def _num(v):
         return isinstance(v, (int, float)) and not isinstance(v, bool)
-    if str(stamp.get("security", "")).upper() != sid or not (ex is None or isinstance(ex, str)) \
+    sec_ok = (stamp.get("security") == stem) if stem is not None else \
+        (str(stamp.get("security", "")).upper() == sid)
+    if not sec_ok or not (ex is None or isinstance(ex, str)) or not isinstance(stamp.get("sig"), str) \
             or not (_num(ratio) and _num(cum) and isinstance(n, int) and not isinstance(n, bool)) \
-            or (ex is None and (ratio != 1 or n != 0 or cum != 1)):
+            or (ex is None and (ratio != 1 or n != 0 or cum != 1 or stamp["sig"] != event_signature([]))):
         return f"its split stamp is not this security's ({stamp!r})"
     if ex is None:
         return None if want is None else \
@@ -187,6 +204,11 @@ def stamp_mismatch(sid: str, events, stamp) -> str | None:
         # An earlier split listed (or revised) after the bars were stamped.
         return (f"stamp different: its bars reflect {n} split(s) (product {cum:.6g}), "
                 f"_splits.json lists {len(events)} (product {want_cum:.6g})")
+    if stamp["sig"] != event_signature(events):
+        # Anything else in the list changed: an earlier split moved to
+        # another day (same ratio, count and product) after the bars were stamped.
+        return ("stamp different: its bars reflect a different split list than "
+                "_splits.json's (an earlier split listed, revised or moved since)")
     return None
 
 
@@ -194,7 +216,7 @@ def corpus_split_events(symbols, data_dir: str) -> dict:
     """Events from the corpus ``_splits.json``, keyed by the run's symbols.
 
     A verified security's events are used only when its parquet's split stamp
-    matches its latest event (:func:`stamp_mismatch`): the stamp is written
+    matches its whole event list (:func:`stamp_mismatch`): the stamp is written
     into the file with the bars it describes, so it says exactly which splits
     THOSE bars are adjusted for, whichever sync they came from. The stamp is
     the one recorded when the run loaded the bars
@@ -265,7 +287,7 @@ def corpus_split_events(symbols, data_dir: str) -> dict:
             loaded, stamp = loaded_split_stamp(fpath)
             if not loaded:
                 stamp = read_split_stamp(fpath)
-        why = stamp_mismatch(sid, evs, stamp)
+        why = stamp_mismatch(sid, evs, stamp, stem=os.path.splitext(fname)[0] if fname else None)
         if why is not None:
             stale.append(f"{sym} ({why})")
             continue
