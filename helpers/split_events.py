@@ -48,18 +48,21 @@ def needs_split_events(config: dict) -> bool:
     return str(config.get("position_sizing_method", "fixed")).strip().lower() == "fixed_risk"
 
 
-def get_split_events(symbols, config: dict) -> dict:
+def get_split_events(symbols, config: dict) -> dict | None:
     """``{symbol: {"events": [(ex, ratio), ...], "from": day | None}}`` for the
-    symbols with a usable split history (see the module docstring)."""
+    symbols with a usable split history (see the module docstring), or ``None``
+    when no split source applies to this run (then nothing is counted as
+    ``zero_size_adjusted_scale``: the prices are already as-traded, or the
+    method does not floor)."""
     if not needs_split_events(config):
-        return {}
+        return None
     provider = str(config.get("data_provider", "polygon")).strip().lower()
     if provider == "parquet":
         from helpers.rule_based_universe import resolve_parquet_dir
         return corpus_split_events(symbols, resolve_parquet_dir(config))
     if provider == "polygon" and config.get("price_adjustment", "total_return") == "total_return":
         return polygon_split_events(symbols, config)
-    return {}
+    return None
 
 
 def _coverage_fields(path: str):

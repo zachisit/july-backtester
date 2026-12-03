@@ -384,7 +384,7 @@ def run_single_simulation(args):
     This version now uses globally initialized dataframes AND portfolio_data.
     """
     # Access ALL globally initialized data
-    global comparison_dfs_global, benchmark_returns_global, dependency_map_global, portfolio_data_global, delisting_dates_global, pit_member_masks_global, intrabar_data_global, split_events_global
+    global comparison_dfs_global, benchmark_returns_global, dependency_map_global, portfolio_data_global, delisting_dates_global, pit_member_masks_global, intrabar_data_global
 
     # 1. Unpack the arguments. `portfolio_data` has been REMOVED from the tuple.
     portfolio_name, name, logic_func, dependencies, stop_config, \
@@ -478,7 +478,7 @@ def run_single_simulation(args):
             intrabar_data=intrabar_data_global,
             start_date=CONFIG["start_date"],
             signal_aux=signal_aux or None,
-            split_events=split_events_global or None,
+            split_events=split_events_global,
         )
         
         # Zero trades: run_portfolio_simulation returns None. Return a stub so the
@@ -1338,16 +1338,19 @@ def main():
                 logger.info(f"  -> No delisted symbols found (or provider doesn't support delisting data).")
 
         # --- SPLIT HISTORY (whole-share sizing on as-traded prices, #509) ---
-        split_events = {}
+        # None = no source applies; a dict (possibly empty) = a source was consulted.
+        split_events = None
         from helpers.split_events import get_split_events, needs_split_events
         if needs_split_events(CONFIG):
             try:
                 split_events = get_split_events(list(portfolio_data), CONFIG)
             except (OSError, ValueError) as _sp_err:
+                split_events = {}
                 logger.warning(f"  -> Split history unavailable ({_sp_err}); fixed_risk floors whole "
                                f"shares on split-adjusted prices (#509)")
-            logger.info(f"  -> Split history for {len(split_events)} of {len(portfolio_data)} symbols "
-                        f"(fixed_risk whole shares on as-traded prices, #509)")
+            if split_events is not None:
+                logger.info(f"  -> Split history for {len(split_events)} of {len(portfolio_data)} symbols "
+                            f"(fixed_risk whole shares on as-traded prices, #509)")
 
         # --- MEMBERSHIP MASKS (precomputed once per portfolio) ---
         # Build a boolean Series per symbol marking which trading dates the

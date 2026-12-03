@@ -79,10 +79,20 @@ def _as_traded_scale(events_entry, fill_day, raw_scale_at_signal=None, signal_da
     exact share ratio, dividend adjustment included, which the events (splits
     only) cannot give. When present it is used, bridged to the fill by any
     events between the two bars; the events only cross-check it. ``conflict``
-    flags a disagreement no dividend factor explains (outside [1/1.5, 1.03]).
+    flags a disagreement no dividend factor explains (outside [1/4, 1.03]: a
+    total-return series can sit well below its as-traded price after decades of
+    dividends, never above it).
     Returns ``(scale, conflict)``.
     """
     from helpers.corporate_actions import ADJUSTED_TO_TODAY, split_adjustment_factor
+
+    def _day(ts):
+        # Bars are UTC-aware, split dates naive calendar days: compare dates.
+        ts = pd.Timestamp(ts)
+        return ts.tz_localize(None) if ts.tzinfo is not None else ts
+    fill_day = _day(fill_day)
+    if signal_day is not None:
+        signal_day = _day(signal_day)
 
     def _f(day):
         return split_adjustment_factor(events_entry["events"], day,
@@ -98,9 +108,10 @@ def _as_traded_scale(events_entry, fill_day, raw_scale_at_signal=None, signal_da
             scale = scale * _f(signal_day) / _f(fill_day)
             if usable:
                 # raw / events = 1 / dividend factor on a total-return corpus:
-                # (1/1.5, 1]. A split-sized gap is a conflict; the print wins.
+                # (0, 1], ~1/3 after decades of a high yield. Above 1, or a
+                # split-sized gap below, is a conflict; the print wins.
                 r = raw_scale_at_signal * _f(signal_day)
-                conflict = not (1 / 1.5 <= r <= 1.03)
+                conflict = not (1 / 4 <= r <= 1.03)
         return scale, conflict
     if usable:
         f = _f(fill_day)
@@ -492,7 +503,9 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
         from :mod:`helpers.split_events` (#509): the symbol's split history, usable
         for fills on/after ``from``. Whole-unit sizing (``fixed_risk``, integer-
         unit instruments) floors on AS-TRADED units at the fill with it, instead
-        of on the split-adjusted count. ``None`` keeps the adjusted floor.
+        of on the split-adjusted count. ``None``: no split source applies to this
+        run (no ``zero_size_adjusted_scale`` counting); ``{}`` or a missing
+        symbol: a source was consulted but has no history for it.
     """
     from helpers.timeframe_utils import get_bars_per_year, get_bars_per_day_exact
 
@@ -1989,6 +2002,9 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                             if _whole_units(inst_se, _s_eq_sizing_method) else None)
                 if _s_eq_sizing_method == "fixed_risk":
                     _s_sizing_kwargs_base["unit_scale"] = _s_scale
+                    _s_sizing_kwargs_base["flag_adjusted_scale"] = (
+                        _s_scale is None and split_events is not None
+                        and inst_se.margin_mode == _inst.CASH_FULL)
                 # kelly's inputs, from the same builder the long path uses. The
                 # method was DISPATCHED on both short legs but never SUPPLIED,
                 # so it degraded to fixed allocation on every short past ten
@@ -2631,6 +2647,13 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                           if _whole_units(instruments[symbol], sizing_method) else None)
                 if sizing_method == "fixed_risk":
                     sizing_kwargs["unit_scale"] = _scale
+                    # Count a refusal on the adjusted scale only where a split
+                    # history was consulted and could have applied: a cash-
+                    # funded instrument on a run with a source (not futures,
+                    # not already-as-traded data).
+                    sizing_kwargs["flag_adjusted_scale"] = (
+                        _scale is None and split_events is not None
+                        and instruments[symbol].margin_mode == _inst.CASH_FULL)
 
                 # For risk_parity: derive stop_distance_pct from the configured stop so
                 # sizing uses the actual stop rather than always falling back to 3x ATR.
@@ -3480,7 +3503,7 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
     if _cand_log_on and CONFIG.get("shadow_skipped_candidates", False):
         _attach_shadow_returns(entry_candidates, portfolio_data, signals, initial_capital,
                                allocation_pct, spy_df, vix_df, tnx_df, stop_config,
-                               signal_aux, intrabar_data)
+                               signal_aux, intrabar_data, split_events=split_events)
     _extra = {"entry_candidates": entry_candidates} if _cand_log_on else {}
 
     return {**metrics, "pnl_percent": final_pnl_percent, "Trades": len(pnl_list),
@@ -3497,7 +3520,7 @@ _SHADOW_REASONS = frozenset({"cash", "heat", "bar_risk", "bar_count", "adv"})
 
 def _attach_shadow_returns(candidates, portfolio_data, signals, initial_capital,
                            allocation_pct, spy_df, vix_df, tnx_df, stop_config,
-                           signal_aux, intrabar_data):
+                           signal_aux, intrabar_data, split_events=None):
     """Hypothetical outcome of every budget-skipped candidate (#500).
 
     Each one is re-run through ``run_portfolio_simulation`` itself -- the same
@@ -3541,7 +3564,9 @@ def _attach_shadow_returns(candidates, portfolio_data, signals, initial_capital,
         res = run_portfolio_simulation(
             {sym: sub}, {sym: sig}, initial_capital, allocation_pct, spy_df, vix_df,
             tnx_df, stop_config, intrabar_data=ib, start_date=fill, signal_aux=aux,
-            _shadow=True)
+            _shadow=True,
+            split_events=({sym: split_events[sym]} if split_events and sym in split_events
+                          else ({} if split_events is not None else None)))
         if not res:
             continue
         t = next((t for t in res["trade_log"]

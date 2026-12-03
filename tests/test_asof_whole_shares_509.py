@@ -7,7 +7,6 @@ selection. With the symbol's split history the floor is on whole AS-TRADED
 shares at the fill; without it the adjusted floor stays and the refusal is
 counted as ``zero_size_adjusted_scale``.
 """
-import json
 import os
 import sys
 from unittest.mock import patch
@@ -80,12 +79,20 @@ def test_split_history_floors_whole_as_traded_shares():
 
 
 def test_zero_size_adjusted_scale_is_recorded_on_the_refusal():
-    # Two names: the reverse splitter is refused (no history) and counted; a
-    # second normal name trades so the run returns a result.
+    # A split source was consulted ({}) but has no history for REV: it is
+    # refused on the adjusted floor and counted; OK trades so there is a result.
     res = _run({"OK": _flat(50.0), "REV": _flat(27_000.0)},
-               {"OK": [1, 0, 0, 0, 0, 0], "REV": [1, 0, 0, 0, 0, 0]})
+               {"OK": [1, 0, 0, 0, 0, 0], "REV": [1, 0, 0, 0, 0, 0]}, split_events={})
     assert [t["Symbol"] for t in res["trade_log"]] == ["OK"]
     assert _diag(res, "zero_size_adjusted_scale") == 1
+
+
+def test_no_split_source_no_count():
+    # split_events=None: no source applies (already as-traded data, or a
+    # provider without one) -- a genuinely too-expensive name is not flagged.
+    res = _run({"OK": _flat(50.0), "REV": _flat(27_000.0)},
+               {"OK": [1, 0, 0, 0, 0, 0], "REV": [1, 0, 0, 0, 0, 0]})
+    assert "zero_size_adjusted_scale" not in _reasons(res)
 
 
 def test_a_name_with_no_later_splits_is_unchanged():
@@ -113,7 +120,7 @@ def test_a_split_between_the_signal_and_the_fill_uses_the_fill_factor():
 
 def test_history_usable_only_from_its_start_date():
     # known_since_coverage-style history: usable for fills on/after "from".
-    late = {"REV": {"events": _LATER, "from": "2030-01-01"}}
+    late = {"REV": {"events": _LATER, "from": "2030-01-01"}, "OK": {"events": [], "from": None}}
     res = _run({"OK": _flat(50.0), "REV": _flat(27_000.0)},
                {"OK": [1, 0, 0, 0, 0, 0], "REV": [1, 0, 0, 0, 0, 0]}, split_events=late)
     assert [t["Symbol"] for t in res["trade_log"]] == ["OK"]
@@ -193,7 +200,7 @@ def test_short_leg_floors_whole_as_traded_shares():
 
 def test_short_leg_without_history_is_refused_and_counted():
     res = _run({"OK": _flat(50.0), "REV": _flat(27_000.0)},
-               {"OK": [1, 0, 0, 0, 0, 0], "REV": [-2, 0, 0, 0, 0, 0]})
+               {"OK": [1, 0, 0, 0, 0, 0], "REV": [-2, 0, 0, 0, 0, 0]}, split_events={})
     assert [t["Symbol"] for t in res["trade_log"]] == ["OK"]
     assert _diag(res, "zero_size_adjusted_scale") == 1
 
@@ -237,3 +244,130 @@ def test_minimum_size_is_measured_in_as_traded_shares(signal):
                split_events={"X": {"events": big, "from": None}})
     t, = res["trade_log"]
     assert t["Shares"] * 10_000 == pytest.approx(5.0)
+
+
+# --- QA session 1 on #556 -----------------------------------------------------
+
+_UTC = pd.bdate_range("2024-01-01", periods=6, name="Datetime", tz="UTC")
+
+
+@pytest.mark.parametrize("frm", [None, "2003-09-10", "2024-01-02"], ids=["any", "coverage", "fill_day"])
+def test_utc_bars_and_a_from_date(frm):
+    # Every provider hands the engine UTC-aware bars; "from" is a naive day.
+    # (A naive/aware comparison raised TypeError and errored the strategy.)
+    # "2024-01-02" is the fill bar itself: usable on/after "from".
+    res = _run({"REV": _flat(27_000.0, idx=_UTC)}, {"REV": [1, 0, 0, 0, 0, 0]},
+               split_events={"REV": {"events": _LATER, "from": frm}})
+    assert res["trade_log"][0]["Shares"] * 900 == pytest.approx(166.0)
+
+
+def test_futures_are_not_flagged_as_adjusted_scale():
+    # A contract too big for the cap is a genuine 0, not a split artefact.
+    fut = {"instruments": {"default_asset_class": "equity", "overrides": {},
+                           "futures_initial_margin_pct": 0.1,
+                           "futures_commission_per_contract": 0.0,
+                           "futures_slippage_ticks": 0.0}}
+    res = _run({"OK": _flat(50.0), "MESM6": _flat(500_000.0)},
+               {"OK": [1, 0, 0, 0, 0, 0], "MESM6": [1, 0, 0, 0, 0, 0]}, split_events={}, **fut)
+    assert "zero_size_adjusted_scale" not in _reasons(res)
+
+
+def test_conflict_band_tolerates_a_deep_dividend_factor_but_not_a_raw_above():
+    # Never split, decades of dividends: raw 2.2x the adjusted Low (factor 0.45)
+    # is not a conflict. A raw print BELOW the split-implied level (raw scale
+    # above the events') is.
+    none = {"A": {"events": [], "from": None}}
+    res = _run({"A": _flat(30.0)}, {"A": [1, 0, 0, 0, 0, 0]}, split_events=none,
+               signal_aux=_aux("A", 66.0))
+    assert "split_factor_conflict" not in _reasons(res)
+    res = _run({"REV": _flat(27_000.0)}, {"REV": [1, 0, 0, 0, 0, 0]},
+               split_events={"REV": {"events": _LATER, "from": None}},
+               signal_aux=_aux("REV", 29.0))      # 931x vs the history's 900x
+    assert _diag(res, "split_factor_conflict") == 1
+
+
+def test_integer_unit_equity_floors_whole_as_traded_units():
+    # An integer_units override on an equity floors whole units (#530/#525),
+    # on the as-traded scale: 10% of 100,000 at $30 -> 333, not floor(0.37)=0.
+    over = {"instruments": {"overrides": {"REV": {"integer_units": True}}}}
+    for side in (1, -2):
+        res = _run({"REV": _flat(27_000.0)}, {"REV": [side, 0, 0, 0, 0, 0]},
+                   split_events={"REV": {"events": _LATER, "from": None}},
+                   position_sizing_method="fixed", **over)
+        assert res["trade_log"][0]["Shares"] * 900 == pytest.approx(333.0), side
+
+
+@pytest.mark.parametrize("signal", [1, -2], ids=["long", "short"])
+def test_adv_cut_after_a_cash_clamp_floors_as_traded(signal):
+    # Cash binds first (1,666 real shares), then the ADV cap (31 adjusted
+    # shares/day x 5% = 1.55 adjusted = 1,395 real) cuts it: a whole-unit cut
+    # on the as-traded scale, not floor(1.55) = 1 adjusted (900 real).
+    half = {"AAA": pd.Series(0.5, index=_IDX)}
+    rev = _flat(27_000.0)
+    rev["Volume"] = 31.0
+    res = _run({"AAA": _flat(50.0), "REV": rev},
+               {"AAA": [signal, 0, 0, 0, 0, 0], "REV": [signal, 0, 0, 0, 0, 0]},
+               split_events={"REV": {"events": _LATER, "from": None}}, size_mults=half,
+               max_position_pct=1.0, risk_per_trade=1.0, short_margin_requirement=1.0,
+               max_pct_adv=0.05)
+    t = next(t for t in res["trade_log"] if t["Symbol"] == "REV")
+    assert t["Shares"] * 900 == pytest.approx(1395.0)
+
+
+@pytest.mark.parametrize("signal", [1, -2], ids=["long", "short"])
+def test_cash_step_down_is_one_as_traded_share(signal, monkeypatch):
+    # REV's commission grows faster than its size, so the clamped count
+    # overshoots its 50,000 budget and the step-down runs: one REAL share at a
+    # time lands on the largest whole-real-share count that fits; a whole
+    # adjusted share (900 real) per step lands hundreds of shares lower.
+    from helpers import instruments as _instruments
+    real = _instruments.commission
+    monkeypatch.setattr(_instruments, "commission", lambda inst, units: real(inst, units) + (
+        1000.0 * float(units) ** 2 if inst.symbol == "REV" else 0.0))
+    half = {"AAA": pd.Series(0.5, index=_IDX)}
+    res = _run({"AAA": _flat(50.0), "REV": _flat(27_000.0)},
+               {"AAA": [signal, 0, 0, 0, 0, 0], "REV": [signal, 0, 0, 0, 0, 0]},
+               split_events={"REV": {"events": _LATER, "from": None}}, size_mults=half,
+               max_position_pct=1.0, risk_per_trade=1.0, short_margin_requirement=1.0)
+    t = next(t for t in res["trade_log"] if t["Symbol"] == "REV")
+
+    def cost(n):
+        x = n / 900
+        return 27_000 * x + 1000 * x * x
+    best = max(n for n in range(1, 2000) if cost(n) <= 50_000.0)
+    assert t["Shares"] * 900 == pytest.approx(best, abs=1e-6)
+
+
+def test_shadow_rerun_uses_the_split_history():
+    # #500 shadow returns: a cash-skipped reverse-splitter is re-run alone; it
+    # must be sized on the same as-traded scale (it was refused at 0 shares).
+    from unittest.mock import patch as _p
+    # REV is skipped by the one-new-position-per-bar limit (AAA goes first). Its
+    # shadow re-run at the 5% cap is 166 real shares on the as-traded scale --
+    # and floor(0.185) = 0 adjusted shares without the history.
+    cfg = {**_CFG, "log_entry_candidates": True, "shadow_skipped_candidates": True,
+           "max_new_positions_per_bar": 1}
+    idx = pd.bdate_range("2024-01-01", periods=8, name="Datetime")
+    a = _flat(50.0, idx=idx)
+    r = pd.DataFrame({"Open": 27_000.0, "High": 30_000.0, "Low": 27_000.0,
+                      "Close": [27_000.0] * 4 + [30_000.0] * 4, "Volume": 1e9}, index=idx)
+    sigs = {"AAA": pd.Series([1] + [0] * 7, index=idx, dtype=float),
+            "REV": pd.Series([1] + [0] * 7, index=idx, dtype=float)}
+    with _p.dict("helpers.portfolio_simulations.CONFIG", cfg, clear=False):
+        res = run_portfolio_simulation(
+            {"AAA": a, "REV": r}, sigs, 100_000.0, 0.1, None, None, None, _STOP,
+            split_events={"REV": {"events": _LATER, "from": None}, "AAA": {"events": [], "from": None}})
+    c = next(c for c in res["entry_candidates"] if c["Symbol"] == "REV")
+    assert c["Taken"] is False and c["skipped_reason"] == "bar_count"
+    assert c.get("ShadowReturnPct") is not None
+
+
+def test_main_forwards_split_events_to_the_engine():
+    # Source pin: run_single_simulation passes the worker global through.
+    import ast
+    with open(os.path.join(PROJECT_ROOT, "main.py"), encoding="utf-8") as fh:
+        src = fh.read()
+    calls = [n for n in ast.walk(ast.parse(src)) if isinstance(n, ast.Call)
+             and getattr(n.func, "id", None) == "run_portfolio_simulation"]
+    kws = {k.arg: ast.unparse(k.value) for c in calls for k in c.keywords}
+    assert kws.get("split_events") == "split_events_global"

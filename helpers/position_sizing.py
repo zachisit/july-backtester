@@ -139,7 +139,8 @@ def _fixed_risk(equity: float, price: float, config: dict, **kwargs) -> float:
     adjusted share at the fill (``1 / unsplit factor``); the floor is taken on
     ``units * unit_scale`` and mapped back. ``None`` means no as-traded price
     is known: the adjusted floor stays, and a refusal it causes is recorded as
-    ``zero_size_adjusted_scale``.
+    ``zero_size_adjusted_scale`` when the engine sets ``flag_adjusted_scale``
+    (a split source was consulted for a cash-funded instrument).
     """
     stop_distance_points = kwargs.get("stop_distance_points")
     point_value = float(kwargs.get("point_value", 1.0) or 1.0)
@@ -158,7 +159,7 @@ def _fixed_risk(equity: float, price: float, config: dict, **kwargs) -> float:
     if scale is not None and scale > 0 and scale != 1.0:
         return float(max(0.0, np.floor(units * scale + 1e-9))) / scale
     floored = float(max(0.0, np.floor(units + 1e-9)))
-    if floored == 0.0 and units > 0 and scale is None:
+    if floored == 0.0 and units > 0 and scale is None and kwargs.get("flag_adjusted_scale"):
         _record_sizing_diagnostic(kwargs, "zero_size_adjusted_scale")
     return floored
 

@@ -269,7 +269,6 @@ def get_splits(symbol, config=None):
     (``helpers.caching.CACHE_TTL_HOURS``); a failed lookup is not cached.
     """
     from helpers.caching import CACHE_TTL_HOURS
-
     from helpers.filename_utils import resolve_existing
 
     # READ through resolve_existing, the one read-path entry point (every
@@ -300,7 +299,10 @@ def get_splits(symbol, config=None):
     except (requests.exceptions.RequestException, ValueError, KeyError, TypeError) as err:
         logger.warning("split history lookup failed for %s: %s", symbol, _redact(err))
         return None
-    out.sort()
+    # The reference also lists ANNOUNCED splits; one not yet executed is in no
+    # stored price, so un-adjusting for it would be wrong.
+    today = datetime.utcnow().strftime("%Y-%m-%d")
+    out = sorted(e for e in out if e[0] <= today)
     try:
         dest = _splits_cache_path(symbol)
         os.makedirs(os.path.dirname(dest), exist_ok=True)

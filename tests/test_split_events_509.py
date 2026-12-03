@@ -77,13 +77,13 @@ def test_only_fixed_risk_runs_fetch(tmp_path, monkeypatch):
     monkeypatch.setattr(se, "corpus_split_events", lambda *a: calls.append(a) or {"X": 1})
     monkeypatch.setattr(se, "polygon_split_events", lambda *a: calls.append(a) or {"Y": 1})
     base = {"data_provider": "parquet", "parquet_data_dir": str(tmp_path)}
-    assert se.get_split_events(["X"], {**base, "position_sizing_method": "fixed"}) == {}
+    assert se.get_split_events(["X"], {**base, "position_sizing_method": "fixed"}) is None
     assert se.get_split_events(["X"], {**base, "position_sizing_method": "fixed_risk"}) == {"X": 1}
     pol = {"data_provider": "polygon", "position_sizing_method": "fixed_risk"}
     assert se.get_split_events(["Y"], {**pol, "price_adjustment": "total_return"}) == {"Y": 1}
     # Unadjusted Polygon bars are already as-traded; other providers have no source.
-    assert se.get_split_events(["Y"], {**pol, "price_adjustment": "none"}) == {}
-    assert se.get_split_events(["Y"], {"data_provider": "yahoo", "position_sizing_method": "fixed_risk"}) == {}
+    assert se.get_split_events(["Y"], {**pol, "price_adjustment": "none"}) is None
+    assert se.get_split_events(["Y"], {"data_provider": "yahoo", "position_sizing_method": "fixed_risk"}) is None
     assert len(calls) == 2
 
 
@@ -110,7 +110,7 @@ class _Resp:
 
 @pytest.fixture
 def cache_dir(tmp_path, monkeypatch):
-    import helpers.caching as caching
+    from helpers import caching
     monkeypatch.setattr(caching, "CACHE_DIR", str(tmp_path))
     monkeypatch.setenv("POLYGON_API_KEY", "SECRET123")
     return tmp_path
@@ -182,3 +182,10 @@ def test_get_splits_reads_a_legacy_unguarded_cache_name(cache_dir, monkeypatch):
     (d / "CON.json").write_text('[["2020-01-02", 0.5]]')
     monkeypatch.setattr(poly.SESSION, "get", lambda *a, **k: pytest.fail("cache hit expected"))
     assert poly.get_splits("CON") == [("2020-01-02", 0.5)]
+
+
+def test_get_splits_drops_announced_future_splits(cache_dir, monkeypatch):
+    body = {"results": [{"execution_date": "2020-08-31", "split_from": 1, "split_to": 4},
+                        {"execution_date": "2999-01-02", "split_from": 10, "split_to": 1}]}
+    monkeypatch.setattr(poly.SESSION, "get", lambda *a, **k: _Resp(body))
+    assert poly.get_splits("FUT") == [("2020-08-31", 4.0)]
