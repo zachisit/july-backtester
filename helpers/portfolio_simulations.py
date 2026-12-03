@@ -88,8 +88,9 @@ def _as_traded_scale(events_entry, fill_day, raw_scale_at_signal=None, signal_da
     adjusted price of a bar times the product of the split ratios executed
     AFTER it is the as-traded price, so the share scale is its inverse -- taken
     at the FILL bar, so a split between the signal and the fill is included.
-    ``raw_scale_at_signal`` (adjusted / raw Low at the signal bar, from the
-    strategy's ``raw_low`` or a ``Low_raw`` column) is an observed print: the
+    ``raw_scale_at_signal`` (adjusted / raw Low of an observed bar, given as
+    ``signal_day``: the fill bar's ``Low_raw`` column when it has one, else the
+    signal bar's ``raw_low`` / ``Low_raw``) is an observed print: the
     exact share ratio, dividend adjustment included, which the events (splits
     only) cannot give. When present it is used, bridged to the fill by any
     events between the two bars; the events only cross-check it. ``conflict``
@@ -518,9 +519,9 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
     signal_aux : dict[str, pd.DataFrame], optional
         Per-symbol extra columns the strategy returned next to ``Signal``,
         indexed like the signal series. Read: ``raw_low`` (the signal bar's
-        UNADJUSTED low, for the ``signal_bar_low`` stop, #501) and
-        ``entry_score`` (score-based entry priority, #500). Only values at the
-        signal bar are read.
+        UNADJUSTED low, for the ``signal_bar_low`` stop, #501, and the
+        as-traded share scale, #509) and ``entry_score`` (score-based entry
+        priority, #500). Only values at the signal bar are read.
     split_events : dict[str, dict], optional
         ``{symbol: {"events": [(ex, ratio), ...], "from": "YYYY-MM-DD" | None}}``
         from :mod:`helpers.split_events` (#509): the symbol's split history, usable
@@ -989,21 +990,25 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
     def _entry_scale(symbol, df, signal_date, fill_date):
         """As-traded units per adjusted unit for an entry filling on ``fill_date``
         (#509), or ``None`` when no as-traded price is known. Sources: a raw
-        print (``raw_low`` / ``Low_raw``, which wins) and the symbol's split
-        history (``split_events``). The print is taken from the FILL bar when it
-        has one -- its adjusted/raw ratio is the split factor in force at that
-        open, so a split between the signal and the fill is in it even with no
-        history (Codex QA) -- else from the signal bar, bridged to the fill by
-        the history's events between the two."""
+        print (which wins) and the symbol's split history (``split_events``).
+        The print is the price frame's per-bar ``Low_raw`` / ``raw_low`` column
+        at the FILL bar when it has one -- its adjusted/raw ratio is the split
+        factor in force at that open, so a split between the signal and the
+        fill is in it even with no history (Codex QA) -- else the signal bar's
+        (the strategy's ``signal_aux['raw_low']``, a signal-bar value, or the
+        column), bridged to the fill by the history's events between the two."""
         # Splits are an equity concept: a back-adjusted futures
         # series' raw/adjusted ratio is a roll offset, not a share scale.
         if not _splits_apply(instruments[symbol]):
             return None
 
-        def _raw_scale_at(day):
+        def _raw_scale_at(day, aux=True):
             if pd.isna(day) or day not in df.index:
                 return None
-            _rl = _aux_value(symbol, day, 'raw_low')
+            # signal_aux['raw_low'] is a SIGNAL-bar value by contract (a
+            # strategy may carry it forward on later rows), so it is read only
+            # there; a price-frame column is per-bar and can be read anywhere.
+            _rl = _aux_value(symbol, day, 'raw_low') if aux else np.nan
             if pd.isna(_rl):
                 for _c in ('Low_raw', 'raw_low'):
                     if _c in df.columns:
@@ -1015,7 +1020,7 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
             return None
 
         raw_day = fill_date
-        raw_scale = _raw_scale_at(fill_date)
+        raw_scale = _raw_scale_at(fill_date, aux=False)
         if raw_scale is None:
             raw_day = signal_date
             raw_scale = _raw_scale_at(signal_date)

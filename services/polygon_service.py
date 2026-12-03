@@ -7,6 +7,7 @@ import pandas as pd
 import orjson
 import logging
 import re
+import time as _time
 from requests.adapters import HTTPAdapter
 from urllib3.util import Retry
 from datetime import datetime, timedelta
@@ -123,11 +124,16 @@ def get_price_data(symbol, start_date, end_date, config):
         raise ValueError(f"Invalid timeframe '{timeframe_code}' in config. Must be one of {list(timespan_map.keys())}")
     # --- END: New Dynamic Timeframe Logic ---
 
+    is_index = polygon_symbol.upper().startswith("I:")
+    _adjusted = (not is_index) and config.get("price_adjustment") == "total_return"
+
     cached_df = get_cached_data(polygon_symbol, start_date, end_date, timespan, multiplier)
     if cached_df is not None:
+        if _adjusted:
+            _note_price_basis(polygon_symbol, cached_df.attrs.get("cache_mtime"))
         return cached_df
+    _fetch_epoch = _time.time()
 
-    is_index = polygon_symbol.upper().startswith("I:")
     is_adjusted = "false" if is_index else ("true" if config.get("price_adjustment") == "total_return" else "false")
 
     # The URL is now built dynamically using the timespan and multiplier.
@@ -190,6 +196,8 @@ def get_price_data(symbol, start_date, end_date, config):
     if config.get("timeframe", "D").upper() == "D":
         df.index = df.index.normalize()
 
+    if _adjusted:
+        _note_price_basis(polygon_symbol, _fetch_epoch)
     if not complete:
         logger.warning(f"Incomplete Polygon data for '{symbol}' (pagination aborted); returning {len(df)} bars without caching.")
     elif not df.empty:
@@ -247,6 +255,29 @@ def get_last_n_bars(symbol, n_bars, config):
 # --- Split history (#509) ----------------------------------------------------
 SPLITS_CACHE_SUBDIR = "splits"
 
+# The split basis of the adjusted prices loaded in this process, per Polygon
+# symbol: the exchange (New York) date they were fetched -- the cache file's
+# mtime on a cache hit. Polygon rebases its adjusted bars for every split
+# executed by then and no later one, so a split history used with these
+# prices must stop at the same day (a 24h-old cache does not have today's split).
+_PRICE_BASIS_DAY: dict = {}
+
+
+def _ny_day(epoch):
+    from zoneinfo import ZoneInfo
+    return datetime.fromtimestamp(epoch, ZoneInfo("America/New_York")).strftime("%Y-%m-%d")
+
+
+def _note_price_basis(polygon_symbol, epoch):
+    _PRICE_BASIS_DAY[polygon_symbol] = None if epoch is None else _ny_day(epoch)
+
+
+def price_basis_day(symbol):
+    """``YYYY-MM-DD``: the New York date whose split basis the adjusted prices
+    loaded for ``symbol`` (by :func:`get_price_data`, in this process) are on,
+    or ``None`` when none were loaded or the date is unknown."""
+    return _PRICE_BASIS_DAY.get(normalize_ticker(symbol, "polygon"))
+
 
 def _splits_cache_dir():
     from helpers.caching import CACHE_DIR
@@ -259,7 +290,7 @@ def _splits_cache_path(symbol):
     return os.path.join(_splits_cache_dir(), f"{sanitize_symbol_for_filename(symbol)}.json")
 
 
-def get_splits(symbol, config=None):
+def get_splits(symbol, config=None, fresh_since=None):
     """``[(ex_date, ratio), ...]`` for ``symbol`` from Polygon's
     ``/v3/reference/splits`` (``ratio = split_to / split_from``, the shape
     ``helpers.corporate_actions.split_adjustment_factor`` takes), or ``None``
@@ -267,6 +298,9 @@ def get_splits(symbol, config=None):
 
     Cached as JSON under ``data_cache/splits/`` with the price cache's TTL
     (``helpers.caching.CACHE_TTL_HOURS``); a failed lookup is not cached.
+    ``fresh_since`` (``YYYY-MM-DD``, New York): a cached list written on an
+    earlier day is re-fetched, so it is never older than the prices it is
+    used with (a split announced and executed after it was cached).
     """
     from zoneinfo import ZoneInfo
 
@@ -282,7 +316,8 @@ def get_splits(symbol, config=None):
     # spelling, CON / PRN included).
     cached = resolve_existing(_splits_cache_dir(), symbol, template="{name}.json")
     try:
-        if cached and datetime.now() - datetime.fromtimestamp(os.path.getmtime(cached)) < timedelta(hours=CACHE_TTL_HOURS):
+        if (cached and datetime.now() - datetime.fromtimestamp(os.path.getmtime(cached)) < timedelta(hours=CACHE_TTL_HOURS)
+                and (fresh_since is None or _ny_day(os.path.getmtime(cached)) >= fresh_since)):
             with open(cached, "rb") as fh:
                 return [(ex, float(r)) for ex, r in orjson.loads(fh.read()) if ex <= today]
     except (OSError, ValueError, TypeError):

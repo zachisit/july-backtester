@@ -94,7 +94,7 @@ def test_only_fixed_risk_runs_fetch(tmp_path, monkeypatch):
 
 
 def test_polygon_events_start_at_coverage_and_skip_failures(monkeypatch):
-    monkeypatch.setattr(poly, "get_splits", lambda s, c=None: None if s == "BAD" else [("2020-08-31", 4.0)])
+    monkeypatch.setattr(poly, "get_splits", lambda s, c=None, **kw: None if s == "BAD" else [("2020-08-31", 4.0)])
     out = se.polygon_split_events(["AAPL", "BAD"], {})
     assert out == {"AAPL": {"events": [("2020-08-31", 4.0)], "from": se.POLYGON_COVERAGE_START}}
 
@@ -358,3 +358,144 @@ def test_538_reader_accepts_the_new_envelope(tmp_path):
     events, known = load_corpus_splits(_corpus(tmp_path, _DOC))
     assert events["AAA"] == [("2025-01-02", 0.1)]
     assert known == frozenset({"AAA", "WB-200812"})
+
+
+# --- Polygon: the split history stops at the loaded prices' basis (Codex QA r2) ---
+
+class _PriceResp:
+    def __init__(self, body):
+        self.content, self.status_code = __import__("orjson").dumps(body), 200
+
+    def raise_for_status(self):
+        pass
+
+
+_BAR = {"t": 1704153600000, "o": 10.0, "h": 10.0, "l": 10.0, "c": 10.0, "v": 1.0}   # 2024-01-02
+
+
+@pytest.fixture
+def basis(monkeypatch):
+    monkeypatch.setattr(poly, "_PRICE_BASIS_DAY", {})
+    return poly._PRICE_BASIS_DAY
+
+
+def test_polygon_events_stop_at_the_price_basis(monkeypatch, basis):
+    # Prices fetched yesterday evening (basis 2026-12-02) are not rebased for
+    # today's 1:10 reverse split; the split list fetched today has it. It is
+    # left out, so the share scale matches the prices actually loaded.
+    seen = []
+
+    def fake(s, c=None, fresh_since=None):
+        seen.append(fresh_since)
+        return [("2020-08-31", 4.0), ("2026-12-03", 0.1)]
+    monkeypatch.setattr(poly, "get_splits", fake)
+    basis["R"] = "2026-12-02"
+    out = se.polygon_split_events(["R"], {})
+    assert out["R"]["events"] == [("2020-08-31", 4.0)]
+    assert seen == ["2026-12-02"]
+    # Prices fetched today (after the split executed): the split applies.
+    basis["R"] = "2026-12-03"
+    assert se.polygon_split_events(["R"], {})["R"]["events"] == [("2020-08-31", 4.0), ("2026-12-03", 0.1)]
+    # No prices loaded through get_price_data: the history's own cutoff only.
+    basis.clear()
+    assert se.polygon_split_events(["R"], {})["R"]["events"] == [("2020-08-31", 4.0), ("2026-12-03", 0.1)]
+    assert seen[-1] is None
+
+
+def test_get_splits_refetches_a_list_older_than_the_prices(cache_dir, monkeypatch):
+    calls = []
+    monkeypatch.setattr(poly.SESSION, "get", lambda *a, **k: calls.append(1) or _Resp({"results": []}))
+    poly.get_splits("OLD")
+    assert calls == [1]
+    poly.get_splits("OLD", fresh_since="2000-01-01")          # cached today: a hit
+    assert calls == [1]
+    poly.get_splits("OLD", fresh_since="2999-01-01")          # prices newer than the list
+    assert calls == [1, 1]
+
+
+def _price_cfg(adj="total_return"):
+    return {"timeframe": "D", "timeframe_multiplier": 1, "price_adjustment": adj}
+
+
+def test_get_price_data_records_the_basis_of_a_cache_hit(cache_dir, monkeypatch, basis):
+    # A cache written 20h ago: the basis is the New York date of that write.
+    from helpers import caching
+    df = pd.DataFrame({"Open": [1.0], "High": [1.0], "Low": [1.0], "Close": [1.0], "Volume": [1.0]},
+                      index=pd.DatetimeIndex(["2024-01-02"], tz="UTC", name="Datetime"))
+    caching.set_cached_data(df, "AAA", "2024-01-01", "2024-01-10", "day", 1)
+    path = os.path.join(str(cache_dir), "AAA_2024-01-01_2024-01-10_day_1.parquet")
+    old = time.time() - 20 * 3600
+    os.utime(path, (old, old))
+    monkeypatch.setattr(poly.SESSION, "get", lambda *a, **k: pytest.fail("cache hit expected"))
+    poly.get_price_data("AAA", "2024-01-01", "2024-01-10", _price_cfg())
+    assert poly.price_basis_day("AAA") == poly._ny_day(old)
+    # Unadjusted bars are as-traded: nothing to match.
+    basis.clear()
+    poly.get_price_data("AAA", "2024-01-01", "2024-01-10", _price_cfg("none"))
+    assert poly.price_basis_day("AAA") is None
+
+
+def test_get_price_data_records_the_basis_of_a_fetch(cache_dir, monkeypatch, basis):
+    monkeypatch.setattr(poly.SESSION, "get",
+                        lambda *a, **k: _PriceResp({"status": "OK", "results": [_BAR]}))
+    before = poly._ny_day(time.time())
+    poly.get_price_data("BBB", "2024-01-01", "2024-01-10", _price_cfg())
+    assert poly.price_basis_day("BBB") in (before, poly._ny_day(time.time()))
+
+
+
+# --- the local session: index shapes, malformed files, a file replaced mid-read ---
+
+def test_session_from_a_tz_naive_spy_index(tmp_path):
+    d = _corpus(tmp_path, _DOC, spy_days=None)
+    pd.DataFrame({"Close": [1.0, 1.0]},
+                 index=pd.DatetimeIndex(["2024-01-01", "2024-01-02"])).to_parquet(tmp_path / "SPY.parquet")
+    assert se.corpus_split_events(["AAA"], d)["AAA"]["events"] == [("2025-01-02", 0.1)]
+
+
+@pytest.mark.parametrize("last, session, used", [
+    ("2024-01-01 20:00", "2024-01-02", True),    # 20:00 ET = 01:00 UTC next day: the writer's UTC date
+    ("2024-01-01 20:00", "2024-01-01", False),
+    ("2024-01-02 10:00", "2024-01-02", True),
+])
+def test_session_from_a_new_york_spy_index_is_its_utc_date(tmp_path, last, session, used):
+    d = _corpus(tmp_path, {**_DOC, "corpus_last_session": session}, spy_days=None)
+    pd.DataFrame({"Close": [1.0]}, index=pd.DatetimeIndex([last]).tz_localize("America/New_York")
+                 ).to_parquet(tmp_path / "SPY.parquet")
+    assert ("AAA" in se.corpus_split_events(["AAA"], d)) is used
+
+
+def test_an_empty_spy_is_refused(tmp_path, caplog):
+    d = _corpus(tmp_path, _DOC, spy_days=None)
+    pd.DataFrame({"Close": []}, index=pd.DatetimeIndex([], tz="UTC")).to_parquet(tmp_path / "SPY.parquet")
+    assert se.corpus_split_events(["AAA"], d) == {}
+    assert "no bars" in caplog.text
+
+
+@pytest.mark.parametrize("body", ["5", "null", "[]", '"x"'])
+def test_a_non_object_file_is_a_value_error(tmp_path, body):
+    d = _corpus(tmp_path)
+    (tmp_path / "_splits.json").write_text(body)
+    with pytest.raises(ValueError):
+        se.corpus_split_events(["AAA"], d)
+
+
+def test_a_file_replaced_while_it_is_read_is_refused(tmp_path, monkeypatch, caplog):
+    from helpers import rule_based_universe as rbu
+    d = _corpus(tmp_path, _DOC)
+    real = rbu.load_corpus_splits
+
+    def replaced_after_the_check(data_dir):
+        out = real(data_dir)
+        (tmp_path / "_splits.json").write_text(json.dumps({**_DOC, "through": "2026-12-04"}) + " ")
+        return out
+    monkeypatch.setattr(rbu, "load_corpus_splits", replaced_after_the_check)
+    assert se.corpus_split_events(["AAA"], d) == {}
+    assert "changed while it was being read" in caplog.text
+
+
+def test_the_price_basis_day_is_the_new_york_date():
+    # 03:00 UTC on 2024-01-02 is still 2024-01-01 at the exchange.
+    epoch = pd.Timestamp("2024-01-02 03:00", tz="UTC").timestamp()
+    assert poly._ny_day(epoch) == "2024-01-01"
+    assert poly._ny_day(pd.Timestamp("2024-01-02 15:00", tz="UTC").timestamp()) == "2024-01-02"

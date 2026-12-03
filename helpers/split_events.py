@@ -17,17 +17,23 @@ Sources, by ``data_provider``:
   for fills on/after ``coverage_start`` (its earlier splits may be missing);
   either only from its ``verified_from`` day when the file gives one (the
   writer's check starts there). Any other security gets none.
-  The whole file is refused (every symbol keeps the adjusted floor, with a
-  warning) unless its ``corpus_last_session`` equals the last bar of the
-  local ``SPY.parquet``: a file and parquets from different syncs are off by
+  The whole file is refused (every symbol keeps the adjusted floor unless a
+  raw print gives its scale, with a warning) unless its
+  ``corpus_last_session`` equals the last bar of the local ``SPY.parquet``: a file and parquets from different syncs are off by
   a full split ratio for every security that split on the run day, and the
   reader cannot tell which bars were re-based. A file without the field
-  (written before it existed) is refused the same way.
+  (written before it existed) is refused the same way. SPY's last bar is a
+  proxy for the build: two builds with no session between them (a weekend
+  or holiday run and the next morning's) share it, and a partial sync can
+  update SPY but not a split security's file -- neither is caught.
 * ``polygon`` with ``price_adjustment="total_return"`` (Polygon's
   ``adjusted=true`` bars) -- Polygon's ``/v3/reference/splits`` per symbol,
   cached with the price cache's TTL (:func:`services.polygon_service.get_splits`).
   Usable for fills on/after :data:`POLYGON_COVERAGE_START`, where Polygon's
-  split record becomes complete.
+  split record becomes complete. Cut at the day the symbol's adjusted prices
+  were fetched (:func:`services.polygon_service.price_basis_day`): a price
+  cache from before a split's execution is not rebased for it, so that split
+  is left out too.
 * anything else (unadjusted Polygon bars are already as-traded; yahoo / csv /
   norgate have no source here) -- none.
 
@@ -147,6 +153,9 @@ def corpus_session_mismatch(path: str, data_dir: str) -> str | None:
 
     with open(path, encoding="utf-8") as fh:
         raw = json.load(fh)
+    if not isinstance(raw, dict):
+        # ValueError, the malformed-file contract main._load_split_events handles.
+        raise ValueError(f"{path}: split history must be a JSON object")  # noqa: TRY004
     if "corpus_last_session" not in raw:
         return ("it has no corpus_last_session (written before the field existed), "
                 "so it cannot be matched to the local parquets")
@@ -154,7 +163,8 @@ def corpus_session_mismatch(path: str, data_dir: str) -> str | None:
                               "corpus_last_session").strftime("%Y-%m-%d")
     local = _local_last_session(data_dir)
     if local is None:
-        return f"there is no local {SESSION_FILE} to match its corpus_last_session {built} against"
+        return (f"there is no local {SESSION_FILE} (or it has no bars) to match its "
+                f"corpus_last_session {built} against")
     if local != built:
         return (f"it was built on the corpus session {built} but the local {SESSION_FILE} "
                 f"ends {local} (the file and the parquets are from different syncs)")
@@ -172,17 +182,32 @@ def corpus_split_events(symbols, data_dir: str) -> dict:
                        "split-adjusted prices (names that later reverse-split can be refused; "
                        "counted as zero_size_adjusted_scale, #509)", SPLITS_FILE, data_dir)
         return {}
-    why = corpus_session_mismatch(path, data_dir)
-    if why is not None:
+    def _refuse(why):
         # {} (a source consulted, no history): every symbol keeps the adjusted
-        # floor and each refusal it causes is counted as zero_size_adjusted_scale.
+        # floor (unless a raw print gives its scale) and each refusal it
+        # causes is counted as zero_size_adjusted_scale.
         logger.warning("whole-share sizing: not using %s in %s: %s. Shares are floored on "
-                       "split-adjusted prices (names that later reverse-split can be refused; "
+                       "split-adjusted prices unless a raw_low / Low_raw print gives the "
+                       "as-traded scale (names that later reverse-split can be refused; "
                        "counted as zero_size_adjusted_scale, #509). Re-sync the corpus so the "
                        "file and the parquets match.", SPLITS_FILE, data_dir, why)
         return {}
+
+    def _stamp():
+        st = os.stat(path)
+        return st.st_mtime_ns, st.st_size
+
+    stamp = _stamp()
+    why = corpus_session_mismatch(path, data_dir)
+    if why is not None:
+        return _refuse(why)
     events, known = load_corpus_splits(data_dir)
     coverage_start, since_cov, verified_from = _coverage_fields(path)
+    # The file is read three times (the session check, the events, the
+    # coverage fields); a sync replacing it in between would pair a checked
+    # session with unchecked events.
+    if _stamp() != stamp:
+        return _refuse("it changed while it was being read")
     # Security IDs compared case-insensitively: the parquet lookup is, and on a
     # case-insensitive filesystem it hands back the spelling it was asked for.
     ev_u = {k.upper(): v for k, v in events.items()}
@@ -216,14 +241,18 @@ def corpus_split_events(symbols, data_dir: str) -> dict:
 
 def polygon_split_events(symbols, config: dict) -> dict:
     """Events from Polygon's split reference (cached per symbol)."""
-    from services.polygon_service import get_splits
+    from services.polygon_service import get_splits, price_basis_day
 
     out, failed = {}, []
     for sym in symbols:
-        events = get_splits(sym, config)
+        basis = price_basis_day(sym)
+        events = get_splits(sym, config, fresh_since=basis)
         if events is None:
             failed.append(sym)
             continue
+        if basis is not None:
+            # Only the splits the loaded prices are rebased for.
+            events = [e for e in events if e[0] <= basis]
         out[sym] = {"events": events, "from": POLYGON_COVERAGE_START}
     if failed:
         logger.warning("split history unavailable for %d symbol(s) (%s%s); they keep the "

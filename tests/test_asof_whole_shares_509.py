@@ -627,17 +627,21 @@ def test_partial_after_a_split_with_only_a_raw_print(split, sold_real, events):
 
 # --- a split on the fill day, with only a raw print (Codex QA) ------------------
 
-@pytest.mark.parametrize("source", ["Low_raw", "raw_low"])
-@pytest.mark.parametrize("events", [
-    None, {}, {"R": {"events": [(str(_IDX[2].date()), 0.1)], "from": None}},
-], ids=["no_source", "no_history", "history"])
+_FILL_SPLIT = {"R": {"events": [(str(_IDX[2].date()), 0.1)], "from": None}}
+
+
+@pytest.mark.parametrize("source, events", [
+    ("Low_raw", None), ("Low_raw", {}), ("Low_raw", _FILL_SPLIT), ("raw_low", _FILL_SPLIT),
+], ids=["column-no_source", "column-no_history", "column-history", "aux-history"])
 def test_raw_print_split_on_the_fill_day_uses_the_fill_bars_print(source, events):
     # Signal 01-02 (raw $30, adjusted $300: a 1:10 reverse split is still
     # ahead), fill 01-03 open, the split's ex-date: the fill trades at $300,
     # so 5,000 / 300 = 16 whole shares. The signal bar's 10x ratio carried to
     # the fill would size 166 as-traded shares on a $30 basis = 16.6 adjusted.
     # With the history too, the fill bar's print is already post-split: it is
-    # not bridged by the 01-03 split again (that would size 1.6).
+    # not bridged by the 01-03 split again (that would size 1.6). The
+    # strategy's raw_low is a signal-bar value: read at the signal bar, bridged
+    # by the history.
     raw = [30.0, 30.0, 300.0, 300.0, 300.0, 300.0]
     df = _flat(300.0)
     aux = None
@@ -665,11 +669,25 @@ def test_partial_with_only_a_raw_print_and_a_split_on_its_fill_day():
     # held at $300. It rounds on the FILL day's print: floor(16.65) = 16.
     over = {"instruments": {"overrides": {"REV": {"integer_units": True}}}}
     adj = 300.0
-    raw = [30.0, 30.0, 30.0, adj, adj, adj]
-    aux = {"REV": pd.DataFrame({"raw_low": raw}, index=_IDX)}
-    res = _run({"REV": _flat(adj)}, {"REV": [1, 0, -0.5, 0, 0, 0]}, signal_aux=aux,
+    df = _flat(adj)
+    df["Low_raw"] = [30.0, 30.0, 30.0, adj, adj, adj]
+    res = _run({"REV": df}, {"REV": [1, 0, -0.5, 0, 0, 0]},
                position_sizing_method="fixed", **over)
     part = [t for t in res["trade_log"] if t["ExitReason"] == "Partial Scale-Out"]
     assert len(part) == 1
     assert part[0]["ExitDate"][:10] == str(_IDX[3].date())
     assert part[0]["Shares"] == pytest.approx(16.0)
+
+
+def test_a_carried_forward_raw_low_is_not_read_at_the_fill_bar():
+    # signal_aux['raw_low'] is a signal-bar value: a strategy may carry it
+    # forward. Fill bar Low 33 with a carried-forward 30 is not a 1.1 split
+    # factor; no splits, so cap 5,000 / 34 = 147 whole shares (QA session 13).
+    df = _flat(34.0)
+    df.loc[_IDX[1], "Low"] = 30.0
+    df.loc[_IDX[2], "Low"] = 33.0
+    aux = {"R": pd.DataFrame({"raw_low": [float("nan")] + [30.0] * 5}, index=_IDX)}
+    for events in (None, {}):
+        res = _run({"R": df}, {"R": [0, 1, 0, 0, 0, 0]}, split_events=events, signal_aux=aux)
+        t, = res["trade_log"]
+        assert t["Shares"] == 147.0

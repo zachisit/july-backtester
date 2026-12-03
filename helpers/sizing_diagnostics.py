@@ -68,7 +68,8 @@ REASONS = {
     "split_factor_conflict": (
         COVERAGE_DRIFT,
         ("the strategy's raw_low / Low_raw and the split history disagree on the "
-         "as-traded scale at the signal bar; the raw price was used (#509)")),
+         "as-traded scale at the raw print's bar (the fill bar's Low_raw, else the "
+         "signal bar's); the raw price was used (#509)")),
     "clamped_by_notional_ceiling": (
         UNREACHABLE,
         "the configured notional ceiling prevents reaching the risk budget, "
