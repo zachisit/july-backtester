@@ -579,3 +579,20 @@ def test_heat_counts_a_short_stopped_on_its_fill_bar(bbb_signal):
     aaa, = _trades(res, "AAA")
     assert aaa["EntryDate"][:10] == aaa["ExitDate"][:10] == "2024-01-04"
     assert _trades(res, "BBB") == []
+
+
+@pytest.mark.parametrize("aaa_signals, stop, bbb_signal", [
+    ([1, 0, -1, 0, 0, 0], {"type": "none"}, 1),        # Strategy Exit
+    ([-2, 0, -1, 0, 0, 0], {"type": "none"}, 1),       # Short Cover
+    ([1, 0, -1, 0, 0, 0], {"type": "none"}, -2),       # Strategy Exit, short entry
+    ([1, 0, 0, 0, 0, 0], {"type": "none", "time_stop": {"sessions": 2, "exit": "next_open"}}, 1),
+], ids=["strategy_exit", "short_cover", "exit_then_short", "next_open_time_stop"])
+def test_exit_at_the_open_leaves_the_heat_book(aaa_signals, stop, bbb_signal):
+    # AAA closes AT the d3 open, so it is not held when BBB's order goes in:
+    # BBB alone (1%) fits the 1.5% cap.
+    res = _run({"AAA": _flat(100), "BBB": _flat(50)},
+               {"AAA": aaa_signals, "BBB": [0, 0, bbb_signal, 0, 0, 0]}, alloc=0.5,
+               stop=stop, max_portfolio_heat=0.015, target_risk_per_trade=0.02)
+    assert _trades(res, "AAA")[0]["ExitDate"][:10] == "2024-01-04"
+    bbb = _trades(res, "BBB")
+    assert bbb and bbb[0]["EntryDate"][:10] == "2024-01-04" and bbb[0]["Shares"] == 1000.0
