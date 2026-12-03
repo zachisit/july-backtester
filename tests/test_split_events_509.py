@@ -774,3 +774,17 @@ def test_a_non_string_signature_is_malformed(tmp_path, caplog):
     d = _corpus(tmp_path, _DOC, stamps={"AAA": {**_st("AAA", "2025-01-02", 0.1), "sig": 123}})
     assert "AAA" not in se.corpus_split_events(["AAA"], d)
     assert "not this security's" in caplog.text
+
+
+
+def test_a_lowercase_resolved_symbol_is_checked_against_the_listed_stem(tmp_path):
+    # QA session 17: on a case-insensitive filesystem the resolver hands back
+    # brk.b.parquet for "brk-b"; the stamp says "BRK.B" (the listed stem).
+    (tmp_path / "probe").write_text("")
+    if not os.path.exists(str(tmp_path / "PROBE")):
+        pytest.skip("case-sensitive filesystem: brk-b does not resolve to BRK.B")
+    (tmp_path / "probe").unlink()
+    doc = {**_DOC, "known": ["BRK.B"], "known_since_coverage": [],
+           "files": {"BRK.B": {"events": [{"ex": "2010-01-21", "split_from": 1, "split_to": 50}]}}}
+    d = _corpus(tmp_path, doc, stems=("BRK.B",))
+    assert se.corpus_split_events(["brk-b"], d)["brk-b"]["events"] == [("2010-01-21", 50.0)]

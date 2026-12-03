@@ -128,7 +128,8 @@ def _coverage_fields(path: str):
 #: for the split events its stored bars are adjusted for (the latest ex-date
 #: and its ratio, the number of events, the product of all their ratios, and
 #: :func:`event_signature` of the whole list); ``"ex": null, "ratio": 1,
-#: "n": 0, "cum": 1`` when none is recorded. No key = unknown.
+#: "n": 0, "cum": 1, "sig": event_signature([])`` when none is recorded. No
+#: key = unknown.
 STAMP_KEY = b"july.split_basis"
 
 
@@ -268,6 +269,9 @@ def corpus_split_events(symbols, data_dir: str) -> dict:
             found = _find_parquet(sym, data_dir)
             fname = os.path.basename(found) if found else None
             sid = (os.path.splitext(fname)[0] if fname else str(sym)).upper()
+            # On a case-insensitive filesystem the resolver returns the name as
+            # requested (brk.b.parquet); the stamp check needs it as listed.
+            fname = names.get(sid, fname)
         if known_u is None or sid in known_u:
             # verified_from (when the file has it) is where the writer's check
             # started: a split before it is unverified, so the history applies
