@@ -533,3 +533,37 @@ def test_open_cap_includes_tick_slippage(side):
                    alloc=0.1, fixed_contracts_per_trade=500, stop_gap_fill=gap_fill, **fut)
         got[gap_fill] = _trades(res, "MESZ6")[0]["Shares"]
     assert got == {"open": 349.0, "level": 349.0}
+
+
+def test_gap_stop_without_a_pending_exit_does_not_fund_the_open():
+    # AAA holds the whole book and opens at 80, below its 95 stop, with no
+    # strategy exit pending: whether a resting stop fills is unknown when the
+    # opening orders go in, so its 80,000 does not fund BBB at that open.
+    rows = [100, 100, 100, 80, 80, 80]
+    res = _run({"AAA": _frame(rows, rows, rows, rows), "BBB": _flat(50)},
+               {"AAA": [1, 0, 0, 0, 0, 0], "BBB": [0, 0, 1, 0, 0, 0]}, alloc=1.0,
+               stop_gap_fill="open")
+    assert _trades(res, "AAA")[0]["ExitReason"].startswith("Stop Loss (gap")
+    assert _trades(res, "BBB") == []
+
+
+@pytest.mark.parametrize("bbb_signal", [1, -2], ids=["long_entry", "short_entry"])
+def test_heat_counts_a_short_covered_later_in_the_bar(bbb_signal):
+    # AAA short (1% heat) is stopped at 105 later on d3; at the open it is
+    # still held, so BBB (another 1%) breaches the 1.5% cap.
+    res = _run({"AAA": _dips_d3(low=100.0, high=106.0), "BBB": _flat(50)},
+               {"AAA": [-2, 0, 0, 0, 0, 0], "BBB": [0, 0, bbb_signal, 0, 0, 0]}, alloc=0.5,
+               max_portfolio_heat=0.015, target_risk_per_trade=0.02)
+    assert _trades(res, "AAA")[0]["ExitReason"].startswith("Stop Loss")
+    assert _trades(res, "BBB") == []
+
+
+def test_futures_margin_withholding_is_released_on_the_next_bar():
+    # MESM6's d3 stop frees 50,000 of margin later in the bar; MESZ6's order
+    # at the d4 open sees it: 1,000 contracts.
+    res = _run({"MESM6": _mes([100] * 6, [100, 100, 100, 90, 100, 100]),
+                "MESZ6": _mes([100] * 6, [100] * 6)},
+               {"MESM6": [1, 0, 0, 0, 0, 0], "MESZ6": [0, 0, 0, 1, 0, 0]},
+               alloc=0.1, fixed_contracts_per_trade=2000, **_FUT)
+    mesz, = _trades(res, "MESZ6")
+    assert mesz["EntryDate"][:10] == "2024-01-05" and mesz["Shares"] == 1000.0

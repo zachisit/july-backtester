@@ -766,7 +766,10 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
 
     def _close_short_now(symbol, spos, exit_date, raw_cover_price, cover_reason):
         """Cover a short position immediately — mirror of ``_close_long_now``
-        for the opt-in entry-bar intrabar-parity check on the short side."""
+        for the same-bar short closes (entry-day gap exit, entry-bar intrabar
+        check, fill-bar stop, 1-session close time stop). Under
+        execution_time="open" its proceeds do not fund later entries on the
+        same open (#495)."""
         nonlocal cash, reserved_margin, reserved_short_collateral, trade_counter
         inst_c = instruments[symbol]
         cover_slip = _inst.apply_slippage(inst_c, raw_cover_price, "buy")
