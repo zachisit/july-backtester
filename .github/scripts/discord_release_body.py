@@ -114,17 +114,16 @@ def _is_row(line: str) -> bool:
     return _is_table_line(line) or len(split_row(line)) > 1
 
 
-def _starts_pipeless_table(line: str, nxt: str | None) -> bool:
-    """A GFM table whose header has no leading pipe: ``A | B`` then ``--- | ---``.
+def _is_indented_code(line: str) -> bool:
+    return line.expandtabs(4).startswith("    ")
 
-    As in GFM, the separator must match the header's cell count. That also
-    rules out a bare ``---`` (a thematic break or setext underline), which
-    splits into a single cell.
-    """
-    if nxt is None:
+
+def _starts_table(line: str, nxt: str | None) -> bool:
+    """Require a header and a separator with matching column counts."""
+    if nxt is None or _is_indented_code(nxt) or not _is_row(line):
         return False
     header, sep = split_row(line), split_row(nxt)
-    return len(header) > 1 and len(sep) == len(header) and _is_separator(sep)
+    return _is_row(nxt) and len(sep) == len(header) and _is_separator(sep)
 
 
 def _is_separator(cells: list[str]) -> bool:
@@ -133,10 +132,7 @@ def _is_separator(cells: list[str]) -> bool:
 
 def _table_to_bullets(rows: list[str]) -> list[str]:
     parsed = [split_row(r) for r in rows]
-    if len(parsed) >= 2 and _is_separator(parsed[1]):
-        header, body = parsed[0], parsed[2:]
-    else:  # no separator: not a well-formed table, treat every row as data
-        header, body = [], parsed
+    header, body = parsed[0], parsed[2:]
     out = []
     for cells in body:
         if not any(cells):
@@ -155,9 +151,8 @@ def _table_to_bullets(rows: list[str]) -> list[str]:
 def convert_tables(body: str) -> str:
     """Rewrite every Markdown table in ``body`` as bullet lines.
 
-    A table starts at a line with a leading ``|``, or at a pipeless header
-    followed by its separator row, and runs until a blank line or a line with
-    no column-separating ``|``.
+    A table starts at a header with a matching separator row and ends at
+    a blank line, non-table line, or code block.
     """
     lines = body.splitlines()
     out, block = [], []
@@ -180,12 +175,13 @@ def convert_tables(body: str) -> str:
             out.append(line)
             continue
         nxt = lines[i + 1] if i + 1 < len(lines) else None
-        if line.strip() and (
-                _is_table_line(line)
-                or (block and _is_row(line))
-                or _starts_pipeless_table(line, nxt)):
-            block.append(line)
-            continue
+        if line.strip() and not _is_indented_code(line):
+            if block and _is_row(line):
+                block.append(line)
+                continue
+            if _starts_table(line, nxt):
+                block.append(line)
+                continue
         if block:
             out.extend(_table_to_bullets(block))
             block = []
