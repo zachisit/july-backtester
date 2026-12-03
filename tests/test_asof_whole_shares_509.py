@@ -606,3 +606,20 @@ def test_partial_scale_out_after_a_split_during_the_hold(events, frac, sold_real
     assert len(part) == 1
     # After the split, adjusted shares ARE real shares.
     assert part[0]["Shares"] == pytest.approx(float(sold_real))
+
+
+@pytest.mark.parametrize("split, sold_real", [(0.1, 16), (2.0, 333)], ids=["reverse", "forward"])
+@pytest.mark.parametrize("events", [None, {}], ids=["no_source", "no_history"])
+def test_partial_after_a_split_with_only_a_raw_print(split, sold_real, events):
+    # No split history: the scale comes from the strategy's raw_low. The split
+    # on 2024-01-03 changes the print, and the partial (signal 01-03, fill
+    # 01-04) rounds on that day's raw scale, not the entry's.
+    over = {"instruments": {"overrides": {"REV": {"integer_units": True}}}}
+    adj = 30.0 / split                                 # adjusted basis = today's
+    raw = [30.0, 30.0, adj, adj, adj, adj]             # as-traded: before / after the split
+    aux = {"REV": pd.DataFrame({"raw_low": raw}, index=_IDX)}
+    res = _run({"REV": _flat(adj)}, {"REV": [1, 0, -0.5, 0, 0, 0]}, split_events=events,
+               signal_aux=aux, position_sizing_method="fixed", **over)
+    part = [t for t in res["trade_log"] if t["ExitReason"] == "Partial Scale-Out"]
+    assert len(part) == 1
+    assert part[0]["Shares"] == pytest.approx(float(sold_real))

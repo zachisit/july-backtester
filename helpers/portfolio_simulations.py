@@ -1525,6 +1525,13 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                         split_events[symbol], date, raw_scale_at_signal=_pscale,
                         signal_day=pos['entry_date'],
                         intraday=str(CONFIG.get("timeframe", "D")).upper() in ("H", "MIN"))
+                elif _pscale is not None:
+                    # No history: the entry scale came from a raw print, so take
+                    # today's from the exit signal bar's raw print (a split
+                    # during the hold changes it); keep the entry's if none.
+                    _ps_now = _entry_scale(symbol, portfolio_data[symbol], signal_date_to_check, date)
+                    if _ps_now is not None:
+                        _pscale = _ps_now
                 if _pinst.integer_units:
                     _pexit_shares = _round_units_traded(_pinst, _pexit_shares, _pscale)
                 _min_units = _unit_step(_pscale) if _pinst.integer_units else 1e-9
