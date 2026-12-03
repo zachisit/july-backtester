@@ -299,7 +299,8 @@ def _dedupe_splits(pairs):
 
 
 def _executed(pairs, today, symbol):
-    """The splits executed by ``today``, or ``None`` when one of those days
+    """The splits executed by ``today`` (the earlier of the exchange date and
+    the loaded prices' basis day), or ``None`` when one of those days
     carries two different ratios: they cannot both be right, so the history
     is unknown. A conflict on an announced, not yet executed split does not
     count (QA session 19): it is in no stored price."""
@@ -332,6 +333,9 @@ def get_splits(symbol, config=None, fresh_since=None):
     # exchange date is in no stored price. Filtered on every read, so a list
     # cached before a split day still returns it once it executes.
     today = datetime.now(ZoneInfo("America/New_York")).strftime("%Y-%m-%d")
+    # The splits in the prices: up to the price basis day when known (a split
+    # after it is in no stored price, so a conflict there does not count).
+    upto = min(today, fresh_since) if fresh_since else today
 
     # READ through resolve_existing, the one read-path entry point (every
     # spelling, CON / PRN included).
@@ -341,7 +345,7 @@ def get_splits(symbol, config=None, fresh_since=None):
                 and (fresh_since is None or _ny_day(os.path.getmtime(cached)) >= fresh_since)):
             with open(cached, "rb") as fh:
                 pairs = _dedupe_splits(orjson.loads(fh.read()))
-            return _executed(pairs, today, symbol)
+            return _executed(pairs, upto, symbol)
     except (OSError, ValueError, TypeError):
         pass
     api_key = os.environ.get("POLYGON_API_KEY")
@@ -371,4 +375,4 @@ def get_splits(symbol, config=None, fresh_since=None):
             fh.write(orjson.dumps(out))
     except OSError:
         pass
-    return _executed(out, today, symbol)
+    return _executed(out, upto, symbol)

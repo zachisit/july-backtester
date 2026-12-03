@@ -819,7 +819,7 @@ def test_a_cached_list_with_repeats_is_deduplicated_on_read(cache_dir, monkeypat
     assert poly.get_splits("OLD") == [("2020-05-04", 0.1)]
 
 
-@pytest.mark.parametrize("tf, mult", [("W", 1), ("M", 1), ("w", 1), ("D", 2), ("D", "5")])
+@pytest.mark.parametrize("tf, mult", [("W", 1), ("M", 1), ("w", 1), ("D", 2), ("D", "5"), ("H", 24), ("MIN", 1440)])
 def test_multi_session_runs_use_no_split_source(tf, mult, monkeypatch):
     monkeypatch.setattr(se, "polygon_split_events", lambda *a: pytest.fail("no lookup on a multi-session bar"))
     cfg = {"data_provider": "polygon", "price_adjustment": "total_return",
@@ -827,7 +827,7 @@ def test_multi_session_runs_use_no_split_source(tf, mult, monkeypatch):
     assert se.get_split_events(["X"], cfg) is None
 
 
-@pytest.mark.parametrize("tf, mult", [("D", 1), ("D", None), ("H", 4), ("MIN", 5)])
+@pytest.mark.parametrize("tf, mult", [("D", 1), ("D", None), ("H", 4), ("H", 23), ("MIN", 5), ("MIN", 1439)])
 def test_single_session_bars_still_use_the_history(tf, mult):
     assert se.is_multi_session({"timeframe": tf, "timeframe_multiplier": mult}) is False
 
@@ -855,3 +855,24 @@ def test_a_conflict_on_an_announced_split_keeps_the_executed_history(cache_dir, 
     assert poly.get_splits("ANN") == [("2014-06-09", 7.0)]
     monkeypatch.setattr(poly.SESSION, "get", lambda *a, **k: pytest.fail("cache hit expected"))
     assert poly.get_splits("ANN") == [("2014-06-09", 7.0)]           # and from the cache
+
+
+
+def test_a_conflict_after_the_price_basis_keeps_the_history(cache_dir, monkeypatch, basis):
+    # QA session 20: prices fetched yesterday; today's split, listed at two
+    # ratios, is in no stored price, so the 2014 history stays usable.
+    import datetime as _dt
+    from zoneinfo import ZoneInfo
+    today = _dt.datetime.now(ZoneInfo("America/New_York")).strftime("%Y-%m-%d")
+    body = {"results": [{"execution_date": "2014-06-09", "split_from": 1, "split_to": 7},
+                        {"execution_date": today, "split_from": 10, "split_to": 1},
+                        {"execution_date": today, "split_from": 20, "split_to": 1}]}
+    monkeypatch.setattr(poly.SESSION, "get", lambda *a, **k: _Resp(body))
+    basis["XYZ"] = "2000-01-03" if today <= "2014-06-09" else (pd.Timestamp(today) - pd.Timedelta(days=1)).strftime("%Y-%m-%d")
+    assert se.polygon_split_events(["XYZ"], {})["XYZ"]["events"] == [("2014-06-09", 7.0)]
+    # With prices fetched today, the conflict is in them: unknown.
+    basis.clear()
+    (cache_dir / "splits").mkdir(exist_ok=True)
+    for f in (cache_dir / "splits").iterdir():
+        f.unlink()
+    assert se.polygon_split_events(["XYZ"], {}) == {}

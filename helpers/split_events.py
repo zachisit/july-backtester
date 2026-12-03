@@ -72,8 +72,9 @@ MULTI_SESSION_TIMEFRAMES = ("W", "M")
 
 
 def is_multi_session(config: dict) -> bool:
-    """True when one bar spans several sessions: weekly or monthly bars, or
-    daily bars with a ``timeframe_multiplier`` above 1 (QA session 19)."""
+    """True when one bar spans several sessions: weekly or monthly bars, daily
+    bars with a ``timeframe_multiplier`` above 1 (QA session 19), or intraday
+    bars of a day or more (H x 24+, MIN x 1440+)."""
     tf = str(config.get("timeframe", "D")).strip().upper()
     if tf in MULTI_SESSION_TIMEFRAMES:
         return True
@@ -81,7 +82,8 @@ def is_multi_session(config: dict) -> bool:
         mult = int(config.get("timeframe_multiplier", 1) or 1)
     except (TypeError, ValueError):
         mult = 1
-    return tf == "D" and mult > 1
+    # Intraday bars a day or longer cross an overnight too (QA session 20).
+    return (tf == "D" and mult > 1) or (tf == "H" and mult >= 24) or (tf == "MIN" and mult >= 1440)
 
 
 def _integer_unit_equities(config: dict) -> set:
