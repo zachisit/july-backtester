@@ -47,6 +47,7 @@ KNOWN_KEYS: set[str] = {
     "csv_data_dir",
     # --- Rule-based point-in-time universe (zachisit/july-backtester-private-strategies#70) ---
     "universe_min_price",
+    "universe_price_basis",   # "adjusted" (default) | "split_unadjusted" (#508)
     "universe_min_dollar_volume",
     "universe_min_bars",
     "universe_top_n",
@@ -57,6 +58,7 @@ KNOWN_KEYS: set[str] = {
     "universe_rebase",        # "annual" (default) | "quarterly" | "monthly" | "none"
     "universe_span_cache",
     "parquet_data_dir",
+    "parquet_bare_index_files",  # True = I:VIX may read a bare VIX.parquet as the index (#521)
     "merged_data_root",
     # SECTION 2: Backtest Period & Capital
     "start_date",
@@ -255,6 +257,46 @@ def validate_config(config: dict) -> list[str]:
             msg = (f"WARNING: universe_rebase '{ur}' is not a known frequency "
                    f"(expected one of '{options}') -- any rule: portfolio will "
                    f"be DROPPED at run time with a single ERROR line")
+            warnings.append(msg)
+            logger.warning(msg)
+
+    # Value-level check for universe_price_basis (#508). resolve_universe
+    # raises ValueError on a bad value, which main.py turns into one ERROR line
+    # and a DROPPED rule: portfolio -- the same trap as universe_rebase above.
+    # The split-unadjusted basis also needs the corpus's _splits.json once the
+    # screen is on; a missing file raises at resolve time, so say so up front.
+    upb = config.get("universe_price_basis")
+    if upb is not None:
+        import os
+        from helpers.rule_based_universe import (
+            PRICE_BASES, PRICE_BASIS_SPLIT_UNADJUSTED, SPLITS_FILE, resolve_parquet_dir)
+        if upb not in PRICE_BASES:
+            options = "', '".join(PRICE_BASES)
+            msg = (f"WARNING: universe_price_basis {upb!r} is not a known basis "
+                   f"(expected one of '{options}') -- any rule: portfolio will "
+                   f"be DROPPED at run time with a single ERROR line")
+            warnings.append(msg)
+            logger.warning(msg)
+        elif upb == PRICE_BASIS_SPLIT_UNADJUSTED:
+            mp = config.get("universe_min_price")
+            if isinstance(mp, (int, float)) and not isinstance(mp, bool) and mp > 0:
+                split_path = os.path.join(resolve_parquet_dir(config), SPLITS_FILE)
+                if not os.path.exists(split_path):
+                    msg = (f"WARNING: universe_price_basis='split_unadjusted' with "
+                           f"universe_min_price={mp} needs split history at "
+                           f"'{split_path}', which does not exist -- any rule: "
+                           f"portfolio will be DROPPED at run time with a single ERROR line")
+                    warnings.append(msg)
+                    logger.warning(msg)
+
+    # Rotation sub-keys (#491 review item 6). KNOWN_KEYS covers only the top-level
+    # "rotation" key, so a typo such as "rebalance_shedule" silently ran the 21-bar
+    # stride. Unknown sub-keys and a rebalance_schedule that can never be valid are
+    # reported here, at config load (also under --dry-run).
+    rot = config.get("rotation")
+    if isinstance(rot, dict):
+        from helpers.rotation import validate_rotation_config
+        for msg in validate_rotation_config(rot):
             warnings.append(msg)
             logger.warning(msg)
 

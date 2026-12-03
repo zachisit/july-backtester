@@ -14,6 +14,10 @@ Dates are GitHub release dates; v1.6.1 and v1.7.0, which have tags but no GitHub
   - **Volume market impact is not budgeted.** The size is decided before `volume_impact_coeff` moves the fill, so with impact enabled the realised risk can exceed the budget by the impact amount. This is documented in `config.py`.
   - Golden master: three scenarios re-blessed after review: `risk_pct_capped_equity_uncapped` (Shares 19.80198 → 19.792084), `equity_short_non_fixed_method` and `futures_short_non_fixed_method` (`InitialRisk` / `RMultiple` only). The other 23 of the 26 scenarios are unchanged.
 
+### Fixes
+
+- **A broken rotation `regime_gate` is visible in the result** (#533). With a `regime_gate` supplied, the result carries `regime_gate_errors`: gate evaluations on which the gate raised or returned a missing scalar (NaN, `pd.NA`, `None`, `NaT`) or a non-scalar (a Series, an array, a list). Each logs one warning. Under `rotation.gate_cadence="daily"` (#491) every evaluated bar is counted, and only the first unusable return and the first exception are logged. Verdicts are unchanged: the gate still decides by `bool()` and fails open on an exception, and ints and other scalars are verdicts, not errors (`0` still closes). Trades and equity curves are byte-identical to before. A gated run with no trades still returns `None`, but now logs its gate counters (`regime_gate_errors` and/or the `entry_gate_*` keys) once at WARNING, attached to the record as `rotation_gate_counters`. With idle cash earning a return (`rotation.cash_rate_annual` / `cash_sweep_symbol`, #516) a no-trade run returns its cash-only result instead, and the counters are in that result.
+
 ## [1.17.0] — 2026-11-30
 
 Full release notes: [v1.17.0](docs/releases/v1.17.0.md). Covers everything merged since [v1.16.0](docs/releases/v1.16.0.md).
