@@ -691,3 +691,13 @@ def test_a_carried_forward_raw_low_is_not_read_at_the_fill_bar():
         res = _run({"R": df}, {"R": [0, 1, 0, 0, 0, 0]}, split_events=events, signal_aux=aux)
         t, = res["trade_log"]
         assert t["Shares"] == 147.0
+
+
+def test_a_weekly_bar_uses_no_raw_print_scale():
+    # A weekly bar spans several sessions: no single as-of-fill factor, so the
+    # adjusted floor stays (QA session 18) -- 27,000 adjusted is refused.
+    df = _flat(27_000.0)
+    df["Low_raw"] = 30.0
+    res = _run({"REV": df, "OK": _flat(50.0)}, {"REV": [1, 0, 0, 0, 0, 0], "OK": [1, 0, 0, 0, 0, 0]},
+               timeframe="W")
+    assert [t["Symbol"] for t in res["trade_log"]] == ["OK"]

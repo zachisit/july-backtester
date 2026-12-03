@@ -788,3 +788,51 @@ def test_a_lowercase_resolved_symbol_is_checked_against_the_listed_stem(tmp_path
            "files": {"BRK.B": {"events": [{"ex": "2010-01-21", "split_from": 1, "split_to": 50}]}}}
     d = _corpus(tmp_path, doc, stems=("BRK.B",))
     assert se.corpus_split_events(["brk-b"], d)["brk-b"]["events"] == [("2010-01-21", 50.0)]
+
+
+# --- QA session 18 -------------------------------------------------------------
+
+def test_get_splits_counts_a_repeated_split_once(cache_dir, monkeypatch):
+    # Polygon repeats some splits; applied twice, a 1:10 became 1:100.
+    body = {"results": [{"execution_date": "2020-05-04", "split_from": 10, "split_to": 1},
+                        {"execution_date": "2020-05-04", "split_from": 10, "split_to": 1},
+                        {"execution_date": "2014-06-09", "split_from": 1, "split_to": 7}]}
+    monkeypatch.setattr(poly.SESSION, "get", lambda *a, **k: _Resp(body))
+    assert poly.get_splits("DUP") == [("2014-06-09", 7.0), ("2020-05-04", 0.1)]
+
+
+def test_get_splits_with_two_ratios_on_one_day_is_unknown(cache_dir, monkeypatch, caplog):
+    body = {"results": [{"execution_date": "2020-05-04", "split_from": 10, "split_to": 1},
+                        {"execution_date": "2020-05-04", "split_from": 1, "split_to": 2}]}
+    monkeypatch.setattr(poly.SESSION, "get", lambda *a, **k: _Resp(body))
+    assert poly.get_splits("CONF") is None
+    assert not os.path.exists(poly._splits_cache_path("CONF"))       # re-checked next run
+    assert "different ratios on one day" in caplog.text
+
+
+def test_a_cached_list_with_repeats_is_deduplicated_on_read(cache_dir, monkeypatch):
+    d = cache_dir / "splits"
+    d.mkdir()
+    (d / "OLD.json").write_text('[["2020-05-04", 0.1], ["2020-05-04", 0.1]]')
+    monkeypatch.setattr(poly.SESSION, "get", lambda *a, **k: pytest.fail("cache hit expected"))
+    assert poly.get_splits("OLD") == [("2020-05-04", 0.1)]
+
+
+@pytest.mark.parametrize("tf", ["W", "M", "w"])
+def test_weekly_and_monthly_runs_use_no_split_source(tf, monkeypatch):
+    monkeypatch.setattr(se, "polygon_split_events", lambda *a: pytest.fail("no lookup on a multi-session bar"))
+    cfg = {"data_provider": "polygon", "price_adjustment": "total_return",
+           "position_sizing_method": "fixed_risk", "timeframe": tf}
+    assert se.get_split_events(["X"], cfg) is None
+
+
+def test_an_integer_unit_override_looks_up_only_its_symbols(monkeypatch):
+    seen = []
+    monkeypatch.setattr(se, "polygon_split_events", lambda syms, c: seen.append(list(syms)) or {})
+    cfg = {"data_provider": "polygon", "price_adjustment": "total_return", "position_sizing_method": "fixed",
+           "instruments": {"overrides": {"REV": {"integer_units": True}}}}
+    se.get_split_events(["AAA", "REV", "ZZZ"], cfg)
+    assert seen == [["REV"]]
+    seen.clear()
+    se.get_split_events(["AAA", "REV"], {**cfg, "position_sizing_method": "fixed_risk"})
+    assert seen == [["AAA", "REV"]]                                   # fixed_risk floors every symbol

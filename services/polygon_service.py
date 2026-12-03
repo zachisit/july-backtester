@@ -292,6 +292,19 @@ def _splits_cache_path(symbol):
     return os.path.join(_splits_cache_dir(), f"{sanitize_symbol_for_filename(symbol)}.json")
 
 
+def _dedupe_splits(pairs, symbol):
+    """Sorted ``(ex, ratio)`` with identical same-day events counted once
+    (Polygon repeats some splits; the data repo's writer does the same), or
+    ``None`` when one day carries two different ratios: they cannot both be
+    right, so the history is unknown."""
+    uniq = sorted({(str(ex)[:10], float(r)) for ex, r in pairs})
+    days = [ex for ex, _ in uniq]
+    if len(days) != len(set(days)):
+        logger.warning("split history for %s lists different ratios on one day; not used", symbol)
+        return None
+    return uniq
+
+
 def get_splits(symbol, config=None, fresh_since=None):
     """``[(ex_date, ratio), ...]`` for ``symbol`` from Polygon's
     ``/v3/reference/splits`` (``ratio = split_to / split_from``, the shape
@@ -321,7 +334,8 @@ def get_splits(symbol, config=None, fresh_since=None):
         if (cached and datetime.now() - datetime.fromtimestamp(os.path.getmtime(cached)) < timedelta(hours=CACHE_TTL_HOURS)
                 and (fresh_since is None or _ny_day(os.path.getmtime(cached)) >= fresh_since)):
             with open(cached, "rb") as fh:
-                return [(ex, float(r)) for ex, r in orjson.loads(fh.read()) if ex <= today]
+                pairs = _dedupe_splits(orjson.loads(fh.read()), symbol)
+            return None if pairs is None else [e for e in pairs if e[0] <= today]
     except (OSError, ValueError, TypeError):
         pass
     api_key = os.environ.get("POLYGON_API_KEY")
@@ -343,7 +357,9 @@ def get_splits(symbol, config=None, fresh_since=None):
     except (requests.exceptions.RequestException, ValueError, KeyError, TypeError) as err:
         logger.warning("split history lookup failed for %s: %s", symbol, _redact(err))
         return None
-    out.sort()
+    out = _dedupe_splits(out, symbol)
+    if out is None:
+        return None                      # not cached: re-checked on the next run
     try:
         dest = _splits_cache_path(symbol)
         os.makedirs(os.path.dirname(dest), exist_ok=True)

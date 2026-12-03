@@ -1001,6 +1001,10 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
         # series' raw/adjusted ratio is a roll offset, not a share scale.
         if not _splits_apply(instruments[symbol]):
             return None
+        # A weekly or monthly bar spans several sessions: a split inside it
+        # has no single factor "as of the fill" (QA session 18).
+        if str(CONFIG.get("timeframe", "D")).upper() in ("W", "M"):
+            return None
 
         def _raw_scale_at(day, aux=True):
             if pd.isna(day) or day not in df.index:

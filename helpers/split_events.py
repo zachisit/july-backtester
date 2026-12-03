@@ -62,22 +62,35 @@ logger = logging.getLogger(__name__)
 POLYGON_COVERAGE_START = "2003-09-10"
 
 
-def needs_split_events(config: dict) -> bool:
-    """True when the run floors a size to whole units (#509): ``fixed_risk``,
-    or any instrument override with ``integer_units`` (an equity forced to
-    whole shares floors under every method)."""
-    if str(config.get("position_sizing_method", "fixed")).strip().lower() == "fixed_risk":
-        return True
+#: Timeframes whose bar spans several sessions: a split inside the bar has
+#: no single "as of the fill" factor, so whole as-traded sizing is not used.
+MULTI_SESSION_TIMEFRAMES = ("W", "M")
+
+
+def _integer_unit_equities(config: dict) -> set:
+    """Symbols with an ``integer_units`` override on a cash-funded equity:
+    the only ones a non-``fixed_risk`` run floors to whole shares (a futures
+    override would only cost API calls for a scale the engine never uses)."""
     overrides = ((config.get("instruments") or {}).get("overrides") or {})
     if not any(isinstance(o, dict) and o.get("integer_units") for o in overrides.values()):
-        return False
-    # Only an equity integer-unit override can split; a futures
-    # override would only cost API calls for a scale the engine never uses.
+        return set()
     from helpers import instruments as _inst
-    return any(isinstance(o, dict) and o.get("integer_units")
-               and _inst.resolve_instrument(sym, config).asset_class == _inst.EQUITY
-               and _inst.resolve_instrument(sym, config).margin_mode == _inst.CASH_FULL
-               for sym, o in overrides.items())
+    return {sym for sym, o in overrides.items()
+            if isinstance(o, dict) and o.get("integer_units")
+            and _inst.resolve_instrument(sym, config).asset_class == _inst.EQUITY
+            and _inst.resolve_instrument(sym, config).margin_mode == _inst.CASH_FULL}
+
+
+def needs_split_events(config: dict) -> bool:
+    """True when the run floors a size to whole units (#509): ``fixed_risk``,
+    or any instrument override with ``integer_units`` on an equity (forced to
+    whole shares, it floors under every method). Never on a weekly or monthly
+    timeframe (:data:`MULTI_SESSION_TIMEFRAMES`)."""
+    if str(config.get("timeframe", "D")).strip().upper() in MULTI_SESSION_TIMEFRAMES:
+        return False
+    if str(config.get("position_sizing_method", "fixed")).strip().lower() == "fixed_risk":
+        return True
+    return bool(_integer_unit_equities(config))
 
 
 def get_split_events(symbols, config: dict) -> dict | None:
@@ -88,6 +101,11 @@ def get_split_events(symbols, config: dict) -> dict | None:
     method does not floor)."""
     if not needs_split_events(config):
         return None
+    if str(config.get("position_sizing_method", "fixed")).strip().lower() != "fixed_risk":
+        # Only the integer-unit equity overrides floor: look up only those
+        # (QA session 18 -- one Polygon call per symbol otherwise).
+        wanted = {str(s).upper() for s in _integer_unit_equities(config)}
+        symbols = [s for s in symbols if str(s).upper() in wanted]
     provider = str(config.get("data_provider", "polygon")).strip().lower()
     if provider == "parquet":
         from helpers.rule_based_universe import resolve_parquet_dir
