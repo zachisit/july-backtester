@@ -257,3 +257,57 @@ def test_fill_bar_short_stop_collateral_does_not_fund_a_later_entry_on_that_open
     assert aaa["EntryDate"][:10] == aaa["ExitDate"][:10] == "2024-01-04"
     bbb, = _trades(res, "BBB")
     assert bbb["Shares"] == 1000.0
+
+
+@pytest.mark.parametrize("aaa_signals, d3, want_bbb", [
+    # Long: AAA's -1 on d2 is a market-on-open sell at the d3 open. d3 also
+    # trades to 90, and the 5% stop is what the engine logs (it is checked
+    # first, a pre-existing ordering) -- but the sell order was already in at
+    # the open, so its proceeds (95,000 as booked) fund BBB: 1,900 sh.
+    ([1, 0, -1, 0, 0, 0], dict(low=90.0), 1900.0),
+    # Short mirror: AAA's -1 cover order is in at the d3 open; d3 trades to
+    # 106 and the stop at 105 is logged. Its released collateral funds BBB.
+    ([-2, 0, -1, 0, 0, 0], dict(low=100.0, high=106.0), 1900.0),
+], ids=["long", "short"])
+def test_pending_strategy_exit_logged_as_stop_still_funds_the_open(aaa_signals, d3, want_bbb):
+    res = _run({"AAA": _dips_d3(**d3), "BBB": _flat(50)},
+               {"AAA": aaa_signals, "BBB": [0, 0, 1, 0, 0, 0]}, alloc=1.0)
+    aaa, = _trades(res, "AAA")
+    assert aaa["ExitReason"].startswith("Stop Loss") and aaa["ExitDate"][:10] == "2024-01-04"
+    bbb, = _trades(res, "BBB")
+    assert bbb["EntryDate"][:10] == "2024-01-04"
+    assert bbb["Shares"] == want_bbb
+
+
+def test_futures_short_commission_recheck_uses_at_open_free_margin():
+    # $1/contract commission, 1000 contracts per trade. MESH6 at 80 (40,000
+    # margin) + MESM6 at 100 (50,000) + 2,000 commission leave 8,000 free at
+    # the d3 open. MESM6's stop frees 24,000 more later in the bar. MESZ6's
+    # short is clamped to 8,000 / 50 = 160, then the commission recheck
+    # shrinks it to floor(8,000 / 51) = 156. Rechecking against the post-stop
+    # free margin (32,000) kept 160.
+    fut = {**_FUT, "instruments": {**_FUT["instruments"], "futures_commission_per_contract": 1.0}}
+    res = _run({"MESH6": _frame([80] * 6, [80] * 6, [80] * 6, [80] * 6),
+                "MESM6": _mes([100] * 6, [100, 100, 100, 90, 100, 100]),
+                "MESZ6": _mes([100] * 6, [100] * 6)},
+               {"MESH6": [1, 0, 0, 0, 0, 0], "MESM6": [1, 0, 0, 0, 0, 0],
+                "MESZ6": [0, 0, -2, 0, 0, 0]},
+               alloc=0.1, fixed_contracts_per_trade=1000, **fut)
+    assert _trades(res, "MESH6")[0]["Shares"] == 1000.0
+    assert _trades(res, "MESM6")[0]["ExitReason"].startswith("Stop Loss")
+    mesz, = _trades(res, "MESZ6")
+    assert mesz["Shares"] == 156.0
+
+
+def test_at_open_pit_exit_funds_same_bar_entry():
+    # AAA leaves the index before d3: the PIT exit sells at the d3 open (no
+    # strategy signal involved), so its 100,000 funds BBB at that open even
+    # though d3 also trades through AAA's stop.
+    aaa = _dips_d3()
+    aaa["_pit_member"] = [True, True, True, False, False, False]
+    res = _run({"AAA": aaa, "BBB": _flat(50)},
+               {"AAA": [1, 0, 0, 0, 0, 0], "BBB": [0, 0, 1, 0, 0, 0]}, alloc=1.0)
+    aaa_t, = _trades(res, "AAA")
+    assert aaa_t["ExitReason"] == "PIT Membership Exit"
+    bbb, = _trades(res, "BBB")
+    assert bbb["Shares"] == 2000.0

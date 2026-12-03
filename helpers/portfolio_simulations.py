@@ -1243,6 +1243,17 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
         if (reason == TIME_STOP_REASON and _ts_cfg is not None and _ts_cfg[1] == "next_open"
                 and pd.notna(portfolio_data[symbol].loc[at].get('Open'))):
             return
+        # A strategy exit / cover signalled on the prior bar is a market-on-open
+        # order that was already in when the opening entries went in, even when
+        # the stop (checked first) is what gets logged for this bar. Its
+        # proceeds existed at the open; don't withhold them (#495 QA). The
+        # stop-before-strategy fill ordering itself is pre-existing.
+        _sd = prev_trading_dates[symbol].get(at)
+        if pd.notna(_sd) and _sd in signals[symbol].index and pd.notna(
+                portfolio_data[symbol].loc[at].get('Open')):
+            _sv = signals[symbol].loc[_sd]
+            if (_sv <= -1) if side == "long" else (_sv < 0 and _sv != -2):
+                return
         _late["F"] += (cash - reserved_margin) - pre[0]
         _late["E"] += (cash - reserved_short_collateral) - pre[1]
         _late_heat[(side, symbol, len(_late_heat))] = pos
