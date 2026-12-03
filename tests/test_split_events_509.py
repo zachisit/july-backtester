@@ -198,6 +198,11 @@ def test_integer_unit_override_also_fetches():
     fut = {"position_sizing_method": "fixed",
            "instruments": {"overrides": {"MESM6": {"asset_class": "futures", "integer_units": True}}}}
     assert se.needs_split_events(fut) is False
+    # A margined equity override is outside the fix: nothing to fetch for it.
+    marg = {"position_sizing_method": "fixed",
+            "instruments": {"overrides": {"X": {"asset_class": "equity", "margin_mode": "initial_margin",
+                                                "integer_units": True}}}}
+    assert se.needs_split_events(marg) is False
     assert se.needs_split_events({"position_sizing_method": "fixed"}) is False
 
 

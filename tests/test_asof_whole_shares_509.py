@@ -561,3 +561,29 @@ def test_a_margined_equity_is_outside_the_fix_and_not_counted(signal):
                    split_events=events, **over)
         assert "REV" not in [t["Symbol"] for t in res["trade_log"]]
         assert "zero_size_adjusted_scale" not in _reasons(res)
+
+
+@pytest.mark.parametrize("events, entry_real, sold_real", [
+    (_LATER, 333, 166),                       # 900x later reverse splits
+    ([("2025-01-02", 2.0)], 333, 166),        # a later 2:1 forward split
+], ids=["reverse_900x", "forward_2x"])
+def test_partial_scale_out_on_an_integer_unit_equity_sells_whole_real_shares(events, entry_real, sold_real):
+    # An equity integer_units override, "fixed" sizing (10% of 100,000 at a $30
+    # print = 333 real shares), then a -0.5 scale-out: floor(166.5) = 166
+    # WHOLE real shares. It was skipped on the reverse-split name and sold
+    # 166.5 real shares on the forward-split one.
+    over = {"instruments": {"overrides": {"REV": {"integer_units": True}}}}
+    ratio = 1.0
+    for _, r in events:
+        ratio *= r
+    px = 30.0 / ratio                          # adjusted price of a $30 print
+    res = _run({"REV": _flat(px)}, {"REV": [1, 0, -0.5, 0, 0, 0]},
+               split_events={"REV": {"events": events, "from": None}},
+               position_sizing_method="fixed", max_pct_adv=0.0, **over)
+    scale = 1.0 / ratio
+    part = [t for t in res["trade_log"] if t["ExitReason"] == "Partial Scale-Out"]
+    assert len(part) == 1
+    assert part[0]["Shares"] * scale == pytest.approx(float(sold_real))
+    rest = [t for t in res["trade_log"] if t["ExitReason"] != "Partial Scale-Out"]
+    assert sum(t["Shares"] for t in res["trade_log"]) * scale == pytest.approx(float(entry_real))
+    assert rest and rest[0]["Shares"] * scale == pytest.approx(float(entry_real - sold_real))

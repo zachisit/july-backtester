@@ -59,6 +59,7 @@ def needs_split_events(config: dict) -> bool:
     from helpers import instruments as _inst
     return any(isinstance(o, dict) and o.get("integer_units")
                and _inst.resolve_instrument(sym, config).asset_class == _inst.EQUITY
+               and _inst.resolve_instrument(sym, config).margin_mode == _inst.CASH_FULL
                for sym, o in overrides.items())
 
 

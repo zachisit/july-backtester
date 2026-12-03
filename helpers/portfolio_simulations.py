@@ -1516,9 +1516,12 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                 _pinst = instruments[symbol]
                 _praw = portfolio_data[symbol].loc[date].get('Open' if execution_time == 'open' else 'Close')
                 _pexit_shares = pos['shares'] * partial_fraction
+                # Whole units on the scale the position was opened at (#509):
+                # a reverse-split name holds 166 real shares in 0.18 adjusted.
+                _pscale = pos.get('unit_scale')
                 if _pinst.integer_units:
-                    _pexit_shares = _inst.round_units(_pinst, _pexit_shares)
-                _min_units = 1.0 if _pinst.integer_units else 1e-9
+                    _pexit_shares = _round_units_traded(_pinst, _pexit_shares, _pscale)
+                _min_units = _unit_step(_pscale) if _pinst.integer_units else 1e-9
                 if pd.notna(_praw) and _pexit_shares >= _min_units and _pexit_shares < pos['shares']:
                     _pexit = _inst.apply_slippage(_pinst, _praw, "sell")
                     _pcomm = _inst.commission(_pinst, _pexit_shares)
@@ -3274,6 +3277,7 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                     if pd.notna(_sc_feat):
                         features['EntryScore'] = _sc_feat
                     positions[symbol] = {
+                        'unit_scale': _scale,   # as-traded units per adjusted unit at entry (#509)
                         'shares': shares, 'entry_price': entry_price,
                         'raw_entry_price': raw_entry_price,
                         'entry_date': entry_exec_date, 'features': features,
