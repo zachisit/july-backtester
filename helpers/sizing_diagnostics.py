@@ -61,14 +61,14 @@ REASONS = {
         "reduced by max_contracts_cap before the requested risk budget was reached"),
     "zero_size_adjusted_scale": (
         COVERAGE_DRIFT,
-        "fixed_risk came to under one whole share on the split-adjusted price, "
-        "and no as-traded price was known to floor on instead -- a name that "
-        "later reverse-split may have been refused; add the corpus split "
-        "history (_splits.json) or a raw_low (#509)"),
+        ("a whole-share floor came to zero on the split-adjusted price, and no "
+         "as-traded price was known to floor on instead -- a name that later "
+         "reverse-split may have been refused; add the corpus split history "
+         "(_splits.json) or a raw_low (#509)")),
     "split_factor_conflict": (
         COVERAGE_DRIFT,
-        "the strategy's raw_low / Low_raw and the split history disagree on the "
-        "as-traded scale at the signal bar; the raw price was used (#509)"),
+        ("the strategy's raw_low / Low_raw and the split history disagree on the "
+         "as-traded scale at the signal bar; the raw price was used (#509)")),
     "clamped_by_notional_ceiling": (
         UNREACHABLE,
         "the configured notional ceiling prevents reaching the risk budget, "

@@ -27,8 +27,9 @@ Sources, by ``data_provider``:
 A symbol without events keeps the adjusted floor; a refusal that causes is
 counted as ``zero_size_adjusted_scale`` in the run's sizing diagnostics.
 
-Only fetched when the run sizes in whole units (``fixed_risk``): other methods
-never floor, so the lookup would cost API calls for nothing.
+Only fetched when the run sizes in whole units (``fixed_risk``, or an
+``integer_units`` instrument override): other methods never floor, so the
+lookup would cost API calls for nothing.
 """
 from __future__ import annotations
 
@@ -44,8 +45,13 @@ POLYGON_COVERAGE_START = "2003-09-10"
 
 
 def needs_split_events(config: dict) -> bool:
-    """True when the run floors its size to whole units (#509)."""
-    return str(config.get("position_sizing_method", "fixed")).strip().lower() == "fixed_risk"
+    """True when the run floors a size to whole units (#509): ``fixed_risk``,
+    or any instrument override with ``integer_units`` (an equity forced to
+    whole shares floors under every method)."""
+    if str(config.get("position_sizing_method", "fixed")).strip().lower() == "fixed_risk":
+        return True
+    overrides = ((config.get("instruments") or {}).get("overrides") or {})
+    return any(isinstance(o, dict) and o.get("integer_units") for o in overrides.values())
 
 
 def get_split_events(symbols, config: dict) -> dict | None:
@@ -60,7 +66,9 @@ def get_split_events(symbols, config: dict) -> dict | None:
     if provider == "parquet":
         from helpers.rule_based_universe import resolve_parquet_dir
         return corpus_split_events(symbols, resolve_parquet_dir(config))
-    if provider == "polygon" and config.get("price_adjustment", "total_return") == "total_return":
+    # Same default as services/polygon_service: only an explicit "total_return"
+    # fetches adjusted bars; anything else is already as-traded.
+    if provider == "polygon" and config.get("price_adjustment") == "total_return":
         return polygon_split_events(symbols, config)
     return None
 

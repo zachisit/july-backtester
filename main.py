@@ -125,6 +125,28 @@ def init_worker(comparison_dfs_dict, benchmark_returns_dict, dependency_map_dict
     split_events_global = split_events_for_worker
 
 
+def _load_split_events(symbols, config):
+    """Split history for whole-unit sizing on as-traded prices (#509).
+
+    ``None`` when no split source applies to the run; a dict (possibly empty)
+    when one was consulted -- including when it failed, so refusals on the
+    adjusted floor are still counted as ``zero_size_adjusted_scale``.
+    """
+    from helpers.split_events import get_split_events, needs_split_events
+    if not needs_split_events(config):
+        return None
+    try:
+        events = get_split_events(symbols, config)
+    except (OSError, ValueError) as err:
+        logger.warning(f"  -> Split history unavailable ({err}); whole shares are floored on "
+                       f"split-adjusted prices (#509)")
+        return {}
+    if events is not None:
+        logger.info(f"  -> Split history for {len(events)} of {len(symbols)} symbols "
+                    f"(whole shares on as-traded prices, #509)")
+    return events
+
+
 def _resolve_intrabar_source(path):
     """Resolve ``intrabar_parquet_source`` to a portable absolute path.
 
@@ -1338,19 +1360,7 @@ def main():
                 logger.info(f"  -> No delisted symbols found (or provider doesn't support delisting data).")
 
         # --- SPLIT HISTORY (whole-share sizing on as-traded prices, #509) ---
-        # None = no source applies; a dict (possibly empty) = a source was consulted.
-        split_events = None
-        from helpers.split_events import get_split_events, needs_split_events
-        if needs_split_events(CONFIG):
-            try:
-                split_events = get_split_events(list(portfolio_data), CONFIG)
-            except (OSError, ValueError) as _sp_err:
-                split_events = {}
-                logger.warning(f"  -> Split history unavailable ({_sp_err}); fixed_risk floors whole "
-                               f"shares on split-adjusted prices (#509)")
-            if split_events is not None:
-                logger.info(f"  -> Split history for {len(split_events)} of {len(portfolio_data)} symbols "
-                            f"(fixed_risk whole shares on as-traded prices, #509)")
+        split_events = _load_split_events(list(portfolio_data), CONFIG)
 
         # --- MEMBERSHIP MASKS (precomputed once per portfolio) ---
         # Build a boolean Series per symbol marking which trading dates the

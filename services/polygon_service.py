@@ -268,8 +268,15 @@ def get_splits(symbol, config=None):
     Cached as JSON under ``data_cache/splits/`` with the price cache's TTL
     (``helpers.caching.CACHE_TTL_HOURS``); a failed lookup is not cached.
     """
+    from zoneinfo import ZoneInfo
+
     from helpers.caching import CACHE_TTL_HOURS
     from helpers.filename_utils import resolve_existing
+
+    # The reference also lists ANNOUNCED splits; one not executed by today's
+    # exchange date is in no stored price. Filtered on every read, so a list
+    # cached before a split day still returns it once it executes.
+    today = datetime.now(ZoneInfo("America/New_York")).strftime("%Y-%m-%d")
 
     # READ through resolve_existing, the one read-path entry point (every
     # spelling, CON / PRN included).
@@ -277,7 +284,7 @@ def get_splits(symbol, config=None):
     try:
         if cached and datetime.now() - datetime.fromtimestamp(os.path.getmtime(cached)) < timedelta(hours=CACHE_TTL_HOURS):
             with open(cached, "rb") as fh:
-                return [(ex, float(r)) for ex, r in orjson.loads(fh.read())]
+                return [(ex, float(r)) for ex, r in orjson.loads(fh.read()) if ex <= today]
     except (OSError, ValueError, TypeError):
         pass
     api_key = os.environ.get("POLYGON_API_KEY")
@@ -299,10 +306,7 @@ def get_splits(symbol, config=None):
     except (requests.exceptions.RequestException, ValueError, KeyError, TypeError) as err:
         logger.warning("split history lookup failed for %s: %s", symbol, _redact(err))
         return None
-    # The reference also lists ANNOUNCED splits; one not yet executed is in no
-    # stored price, so un-adjusting for it would be wrong.
-    today = datetime.utcnow().strftime("%Y-%m-%d")
-    out = sorted(e for e in out if e[0] <= today)
+    out.sort()
     try:
         dest = _splits_cache_path(symbol)
         os.makedirs(os.path.dirname(dest), exist_ok=True)
@@ -310,4 +314,4 @@ def get_splits(symbol, config=None):
             fh.write(orjson.dumps(out))
     except OSError:
         pass
-    return out
+    return [e for e in out if e[0] <= today]

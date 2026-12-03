@@ -371,3 +371,86 @@ def test_main_forwards_split_events_to_the_engine():
              and getattr(n.func, "id", None) == "run_portfolio_simulation"]
     kws = {k.arg: ast.unparse(k.value) for c in calls for k in c.keywords}
     assert kws.get("split_events") == "split_events_global"
+
+
+# --- QA session 2 on #556 -------------------------------------------------------
+
+_FUT = {"instruments": {"default_asset_class": "equity", "overrides": {},
+                        "futures_initial_margin_pct": 0.1,
+                        "futures_commission_per_contract": 0.0,
+                        "futures_slippage_ticks": 0.0}}
+
+
+@pytest.mark.parametrize("method", ["fixed", "fixed_risk"])
+def test_futures_raw_low_is_not_a_share_scale(method):
+    # A back-adjusted futures series carries raw != adjusted (roll offsets);
+    # contracts stay whole and the same as without the column.
+    base = _flat(5_000.0)
+    with_raw = base.copy()
+    with_raw["Low_raw"] = with_raw["Low"] - 700.0
+    sizes = []
+    for df in (base, with_raw):
+        res = _run({"MESM6": df}, {"MESM6": [1, 0, 0, 0, 0, 0]}, split_events={},
+                   position_sizing_method=method, **_FUT)
+        sizes.append(res["trade_log"][0]["Shares"] if res else 0.0)
+    assert sizes[0] == sizes[1] and float(sizes[1]).is_integer()
+
+
+def test_short_leg_flags_only_cash_funded_names_with_a_source():
+    # Futures short over the cap, and a too-expensive equity short with no
+    # split source: neither is counted.
+    res = _run({"OK": _flat(50.0), "MESM6": _flat(500_000.0)},
+               {"OK": [1, 0, 0, 0, 0, 0], "MESM6": [-2, 0, 0, 0, 0, 0]}, split_events={}, **_FUT)
+    assert "zero_size_adjusted_scale" not in _reasons(res)
+    res = _run({"OK": _flat(50.0), "REV": _flat(27_000.0)},
+               {"OK": [1, 0, 0, 0, 0, 0], "REV": [-2, 0, 0, 0, 0, 0]})
+    assert "zero_size_adjusted_scale" not in _reasons(res)
+
+
+def test_no_conflict_is_counted_for_a_history_not_yet_usable():
+    # "from" after the fill: the history does not apply, so a disagreeing raw
+    # print is no conflict (it is simply the only source).
+    res = _run({"REV": _flat(27_000.0)}, {"REV": [1, 0, 0, 0, 0, 0]},
+               split_events={"REV": {"events": _LATER, "from": "2030-01-01"}},
+               signal_aux=_aux("REV", 300.0))
+    assert "split_factor_conflict" not in _reasons(res)
+
+
+def test_a_sizer_zero_without_a_stop_is_not_an_adjusted_scale_refusal():
+    res = _run({"OK": _flat(50.0), "REV": _flat(27_000.0)},
+               {"OK": [1, 0, 0, 0, 0, 0], "REV": [1, 0, 0, 0, 0, 0]}, split_events={},
+               max_position_pct=0.05)
+    # with a stop: counted (sanity) ...
+    assert _diag(res, "zero_size_adjusted_scale") == 1
+    with patch.dict("helpers.portfolio_simulations.CONFIG", {**_CFG}, clear=False):
+        signals = {s: pd.Series([1, 0, 0, 0, 0, 0], index=_IDX, dtype=float) for s in ("OK", "REV")}
+        res = run_portfolio_simulation({"OK": _flat(50.0), "REV": _flat(27_000.0)}, signals,
+                                       100_000.0, 0.1, None, None, None, {"type": "none"},
+                                       split_events={})
+    # ... without one: the sizer declines for the stop, not the floor.
+    assert "zero_size_adjusted_scale" not in _reasons(res)
+
+
+@pytest.mark.parametrize("signal", [1, -2], ids=["long", "short"])
+def test_a_cash_clamp_refusal_on_the_adjusted_floor_is_counted(signal):
+    # AAA takes 90% of the book; REV (no history, a source consulted) is sized
+    # to more than the 10,000 left, and the cash clamp's whole-share floor on
+    # the adjusted $27,000 is 0: counted.
+    nine = {"AAA": pd.Series(0.9, index=_IDX)}
+    res = _run({"AAA": _flat(50.0), "REV": _flat(27_000.0)},
+               {"AAA": [signal, 0, 0, 0, 0, 0], "REV": [signal, 0, 0, 0, 0, 0]},
+               split_events={}, size_mults=nine, max_position_pct=1.0, risk_per_trade=1.0,
+               short_margin_requirement=1.0)
+    assert [t["Symbol"] for t in res["trade_log"]] == ["AAA"]
+    assert _diag(res, "zero_size_adjusted_scale") == 1
+
+
+def test_load_split_events_none_vs_consulted(monkeypatch, caplog):
+    import helpers.split_events as se
+    import main
+    assert main._load_split_events(["X"], {"position_sizing_method": "fixed"}) is None
+    def boom(*a, **k):
+        raise ValueError("bad _splits.json")
+    monkeypatch.setattr(se, "get_split_events", boom)
+    assert main._load_split_events(["X"], {"position_sizing_method": "fixed_risk"}) == {}
+    assert "bad _splits.json" in caplog.text

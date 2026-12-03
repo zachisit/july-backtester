@@ -189,3 +189,53 @@ def test_get_splits_drops_announced_future_splits(cache_dir, monkeypatch):
                         {"execution_date": "2999-01-02", "split_from": 10, "split_to": 1}]}
     monkeypatch.setattr(poly.SESSION, "get", lambda *a, **k: _Resp(body))
     assert poly.get_splits("FUT") == [("2020-08-31", 4.0)]
+
+
+def test_integer_unit_override_also_fetches():
+    cfg = {"position_sizing_method": "fixed", "instruments": {"overrides": {"X": {"integer_units": True}}}}
+    assert se.needs_split_events(cfg) is True
+    assert se.needs_split_events({"position_sizing_method": "fixed"}) is False
+
+
+def test_polygon_needs_an_explicit_total_return():
+    # Same default as polygon_service: a missing price_adjustment is unadjusted bars.
+    assert se.get_split_events(["Y"], {"data_provider": "polygon", "position_sizing_method": "fixed_risk"}) is None
+
+
+class _Clock:
+    def __init__(self, iso):
+        import datetime as _dt
+        self._now = _dt.datetime.fromisoformat(iso)
+
+    def __call__(self, tz=None):
+        # tz=None: local wall time, as datetime.now() and fromtimestamp() use.
+        return self._now.astimezone(tz) if tz is not None else self._now.astimezone().replace(tzinfo=None)
+
+
+def test_future_filter_uses_the_exchange_date_and_applies_on_every_read(cache_dir, monkeypatch):
+    import datetime as _dt
+    body = {"results": [{"execution_date": "2026-12-04", "split_from": 10, "split_to": 1}]}
+    monkeypatch.setattr(poly.SESSION, "get", lambda *a, **k: _Resp(body))
+
+    class Fake(_dt.datetime):
+        clock = None
+
+        @classmethod
+        def now(cls, tz=None):
+            return cls.clock(tz)
+    monkeypatch.setattr(poly, "datetime", Fake)
+    # 23:30 ET on 12-03 (04:30 UTC on 12-04): not executed yet on the exchange.
+    Fake.clock = _Clock("2026-12-04T04:30:00+00:00")
+    assert poly.get_splits("ZZ") == []
+    # The cache file was written "then" (9.5h before the next read: fresh).
+    t0 = _dt.datetime.fromisoformat("2026-12-04T04:30:00+00:00").timestamp()
+    os.utime(poly._splits_cache_path("ZZ"), (t0, t0))
+    # A cached read before it executes is filtered too (the file keeps it).
+    monkeypatch.setattr(poly.SESSION, "get", lambda *a, **k: pytest.fail("cache hit expected"))
+    assert poly.get_splits("ZZ") == []
+    # Next morning, same (fresh) cache: it has executed -- returned on read.
+    Fake.clock = _Clock("2026-12-04T14:00:00+00:00")
+    assert poly.get_splits("ZZ") == [("2026-12-04", 0.1)]
+    # A fresh fetch ON the execution day includes it (executed today).
+    monkeypatch.setattr(poly.SESSION, "get", lambda *a, **k: _Resp(body))
+    assert poly.get_splits("YY") == [("2026-12-04", 0.1)]
