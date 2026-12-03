@@ -70,6 +70,11 @@ from helpers import instruments as _inst
 
 logger = logging.getLogger(__name__)
 
+#: Per-bar excess-return std below which Sharpe is reported as 0 (review W5).
+#: Float noise on a constant-return curve is ~1e-16; a real daily series, even a
+#: T-bill fund's, is above 1e-7.
+_SHARPE_MIN_STD = 1e-12
+
 
 # ---------------------------------------------------------------------------
 # Config defaults (mirrored in config.py SECTION 30 / config_validator.KNOWN_KEYS)
@@ -82,7 +87,91 @@ _DEFAULT_ROTATION = {
     "weighting": "equal",    # key into WEIGHTING_SCHEMES
     "sell_buffer_rank": 0,    # hysteresis: keep a holding while rank <= top_n + this
     "drift_trim_pct": 0.0,    # only trim/add when |weight - target| > this fraction
+    # Idle-cash return (issue #516). Mutually exclusive; both off by default.
+    "cash_rate_annual": 0.0,  # fixed annual rate on idle cash, compounded per trading day
+    "cash_sweep_symbol": None,  # idle cash follows this instrument's close-to-close return
 }
+
+# Trading days per year for the fixed cash rate — the same (1+annual)^(1/252)-1
+# convention the engine uses for the short hard-to-borrow debit.
+_CASH_DAYS_PER_YEAR = 252
+
+
+def _resolve_cash_yield(rcfg: dict, data: dict):
+    """Validate the idle-cash keys and split the sweep instrument out of *data*.
+
+    Returns ``(mode, annual_rate, sweep_symbol, sweep_df, trade_data)`` where
+    ``mode`` is ``None`` (disabled), ``"fixed"`` or ``"sweep"`` and ``trade_data``
+    is *data* without the sweep instrument (identical object when not sweeping).
+    """
+    raw_rate = rcfg.get("cash_rate_annual", 0.0)
+    try:
+        rate = float(raw_rate or 0.0)
+    except (TypeError, ValueError):
+        raise ValueError(f"rotation.cash_rate_annual must be a number, got {raw_rate!r}")
+    if not np.isfinite(rate) or rate <= -1.0:
+        raise ValueError(f"rotation.cash_rate_annual must be finite and > -1, got {raw_rate!r}")
+    sweep = rcfg.get("cash_sweep_symbol")
+    if sweep is not None and not isinstance(sweep, str):
+        raise ValueError(f"rotation.cash_sweep_symbol must be a string or None, got {sweep!r}")
+    sweep = sweep or None
+    if sweep and rate != 0.0:
+        raise ValueError(
+            "rotation.cash_rate_annual and rotation.cash_sweep_symbol are mutually "
+            "exclusive — set one of them, not both."
+        )
+    if sweep:
+        if sweep not in (data or {}) or data[sweep] is None or data[sweep].empty:
+            raise ValueError(
+                f"rotation.cash_sweep_symbol '{sweep}' is not present in data — pass its "
+                "OHLCV frame in data (it is removed from the tradeable universe)."
+            )
+        trade_data = {k: v for k, v in data.items() if k != sweep}
+        return "sweep", 0.0, sweep, data[sweep], trade_data
+    if rate != 0.0:
+        return "fixed", rate, None, None, data
+    return None, 0.0, None, None, data
+
+
+def _cash_daily_series(mode, annual_rate, sweep_sym, sweep_df, all_dates) -> np.ndarray:
+    """Per-master-date input for the idle-cash accrual.
+
+    * ``"fixed"``: the per-day rate ``(1 + annual) ** (1/252) - 1`` once per
+      trading session — on the first bar of each calendar date after the
+      first (``[0]`` is 0 — nothing elapses before the first bar). On daily
+      bars that is every bar after the first; on intraday bars the other bars
+      of a session carry 0, so a session earns one day's interest, not one
+      day's per bar (review W3).
+    * ``"sweep"``: the sweep instrument's Close on each master date, NaN where
+      it has no valid (positive, finite) bar. Sweep bars on dates outside the
+      master calendar are ignored; their move is still captured at the next
+      master date the sweep trades on. Warns once when the series has no bar in
+      the run or starts after the run's first bar.
+    """
+    n = len(all_dates)
+    if mode == "fixed":
+        rates = np.zeros(n, dtype=float)
+        days = pd.DatetimeIndex(all_dates).normalize()
+        new_session = np.asarray(days[1:] != days[:-1], dtype=bool)
+        rates[1:][new_session] = (1.0 + annual_rate) ** (1.0 / _CASH_DAYS_PER_YEAR) - 1.0
+        return rates
+    closes = pd.to_numeric(sweep_df["Close"], errors="coerce")
+    closes = closes[np.isfinite(closes) & (closes > 0)]
+    closes = closes[~closes.index.duplicated(keep="last")]
+    on_master = closes.reindex(pd.DatetimeIndex(all_dates)).to_numpy(dtype=float)
+    valid = ~np.isnan(on_master)
+    if not valid.any():
+        logger.warning(
+            "[WARNING] rotation.cash_sweep_symbol '%s' has no valid Close on any "
+            "trading date of the run — idle cash earns 0.", sweep_sym,
+        )
+    elif not valid[0]:
+        logger.warning(
+            "[WARNING] rotation.cash_sweep_symbol '%s' starts on %s, after the run's "
+            "first bar %s — idle cash earns 0 before it.",
+            sweep_sym, all_dates[int(np.argmax(valid))], all_dates[0],
+        )
+    return on_master
 
 
 # Cash-affordability comparisons must not trip on floating-point noise at the
@@ -290,10 +379,48 @@ def run_rotation(
         Blocked drift top-ups are not counted. A name withheld on several closed
         rebalances counts once per rebalance.
 
+    Idle cash (issue #516)
+    ----------------------
+    By default uninvested cash earns 0%. Two mutually exclusive ``rotation``
+    keys make it earn a return (setting both raises ``ValueError``):
+
+    * ``cash_rate_annual`` — fixed annual rate, compounded once per trading
+      session (calendar date) of the master calendar at
+      ``(1 + annual) ** (1/252) - 1`` (the engine's short-borrow convention),
+      credited on the session's first bar — so intraday bars earn one day's
+      interest per session, not per bar.
+    * ``cash_sweep_symbol`` — idle cash earns the close-to-close return of that
+      instrument, whose OHLCV frame MUST be supplied in ``data`` (else
+      ``ValueError``). It is removed from the tradeable universe before anything
+      else runs: ``rank_fn`` / ``regime_gate`` never see it, it is never bought,
+      and it does not contribute dates to the master calendar or the rebalance
+      schedule. A master date it has no bar for earns 0 on the day; the next
+      valid bar's span return is spread geometrically over the gap and applied
+      to the balance actually held on each gap day, credited on that bar (so a
+      rebalance inside a gap is attributed correctly and the move is not lost).
+      Dates before its first bar earn 0 with a one-time warning; dates after
+      its last bar earn 0. If cash spent inside a gap had already lost value,
+      the catch-up loss can leave cash negative: the loss is kept (not
+      clamped), one warning is logged and the result records
+      ``cash_shortfall_max`` / ``cash_shortfall_first_date``.
+
+    Interest for master date *i* is earned on the cash balance held over it —
+    on an execution day, the cash left after that day's Open fills — and is
+    credited into ``cash`` itself, so it compounds and funds later buys and the
+    daily equity curve rises every day. It is not trade P&L: ``trade_log``
+    Profit is unaffected and the total is reported as ``cash_interest_total``
+    (plus ``cash_yield_mode``: ``"fixed"`` / ``"sweep"``). Both keys absent
+    or ``0`` / ``None`` is byte-for-byte the legacy behaviour (and the
+    idle-cash result keys are omitted). Drift trims are unchanged: a trim is
+    still driven only by ``drift_trim_pct``; interest simply raises equity and
+    therefore every target dollar amount at the next rebalance.
+
     Returns
     -------
     dict | None
-        Pipeline-shaped result dict, or ``None`` when no trade ever closed.
+        Pipeline-shaped result dict, or ``None`` when no trade ever closed
+        (unless idle cash earns a return — then a cash-only run still returns
+        its equity curve and ``cash_interest_total``, with ``Trades == 0``).
     """
     params = dict(params or {})
     rcfg = get_rotation_config(config)
@@ -313,6 +440,11 @@ def run_rotation(
             weighting,
         )
         weight_fn = _equal_weights
+
+    # Idle-cash return (issue #516). The sweep instrument, if any, is removed
+    # from the tradeable universe here — never ranked, never bought, and it does
+    # not shape the master calendar or the rebalance dates.
+    cash_mode, cash_rate, sweep_sym, sweep_df, data = _resolve_cash_yield(rcfg, data)
 
     if not data:
         return None
@@ -339,6 +471,85 @@ def run_rotation(
     gate_closed_rebalances = 0
     gate_blocked_entries = 0
     gate_errors = 0
+
+    # Idle-cash accrual state (issue #516). ``cash_path[i]`` is the cash balance
+    # at the close of master date i, including that day's interest; it replaces
+    # the snapshot cash in the daily curve so accrual shows every day.
+    cash_series = (_cash_daily_series(cash_mode, cash_rate, sweep_sym, sweep_df, all_dates)
+                   if cash_mode else None)
+    cash_path = np.full(len(all_dates), np.nan) if cash_mode else None
+    date_index = {d: i for i, d in enumerate(all_dates)} if cash_mode else None
+    accrued_upto = 0          # next master-date index still to accrue
+    cash_interest_total = 0.0
+    sweep_last_close = None   # last valid sweep Close already accrued through
+    sweep_gap_balances: list = []  # balances held over sweep-gap days, pending
+    # Funding shortfall (review W1): a sweep loss credited after a gap applies to
+    # balances held on the gap days; if that cash was spent inside the gap (at
+    # the then-unknown, lower value), cash goes negative. The loss is real, so it
+    # is kept — never clamped — but warned about once and recorded in the result.
+    cash_shortfall_max = 0.0
+    cash_shortfall_first_date = None
+
+    def _sweep_interest(i: int) -> float:
+        """Interest for master date *i* in sweep mode. A gap day (no valid
+        sweep Close) earns 0 now and its balance is remembered; the next valid
+        bar's span return ``close / last_close - 1`` is spread geometrically
+        over the span's days and applied to the balance actually held on each
+        of them (compounding within the span), then credited on that bar. So a
+        cash flow inside a gap never earns, or loses, return for days before it
+        happened — and nothing reads a price after the bar it is credited on.
+        A negative balance (a W1 shortfall) holds no sweep shares, so it earns
+        and loses nothing: the debt is fixed in dollars until a sale repays it,
+        whatever the sweep does later (review W4)."""
+        nonlocal sweep_last_close
+        c = cash_series[i]
+        if np.isnan(c):
+            if sweep_last_close is not None:
+                sweep_gap_balances.append(cash)
+            return 0.0
+        if sweep_last_close is None:   # first valid bar: nothing to measure from
+            sweep_last_close = c
+            return 0.0
+        balances = sweep_gap_balances + [cash]
+        g = (c / sweep_last_close) ** (1.0 / len(balances)) - 1.0
+        pending = 0.0
+        for b in balances:
+            pending += max(b + pending, 0.0) * g
+        sweep_gap_balances.clear()
+        sweep_last_close = c
+        return pending
+
+    def _accrue_until(stop: int) -> None:
+        """Credit interest for master dates ``[accrued_upto, stop)`` on the cash
+        balance held over each of them. Called just before the fills on master
+        date ``stop`` (so interest earned through the prior close funds those
+        fills) and once at the end. No trades happen on the dates it covers, so
+        the balance it applies to is the post-trade cash of the latest
+        execution — i.e. interest for an execution day is earned on the cash
+        left idle after that day's Open fills."""
+        nonlocal cash, accrued_upto, cash_interest_total
+        nonlocal cash_shortfall_max, cash_shortfall_first_date
+        for i in range(accrued_upto, stop):
+            if cash_mode == "fixed":
+                interest = cash * cash_series[i]
+            else:
+                interest = _sweep_interest(i)
+            cash += interest
+            cash_interest_total += interest
+            cash_path[i] = cash
+            if interest < 0 and cash < -(1e-6 + 1e-9 * initial_capital):
+                if cash_shortfall_first_date is None:
+                    cash_shortfall_first_date = all_dates[i]
+                    logger.warning(
+                        "[WARNING] rotation.cash_sweep_symbol '%s': a sweep loss "
+                        "credited on %s left cash at %.2f — cash spent during a "
+                        "sweep-price gap had already lost value. The loss is kept "
+                        "(cash is negative until the next sale); see "
+                        "cash_shortfall_max in the result.",
+                        sweep_sym, all_dates[i], cash,
+                    )
+                cash_shortfall_max = max(cash_shortfall_max, float(-cash))
+        accrued_upto = max(accrued_upto, stop)
 
     def _mtm(date, col: str = "Close") -> float:
         """Equity = cash + live position value at *date*. ``col`` selects the
@@ -593,6 +804,10 @@ def run_rotation(
             # MTM close below marks any open book to that bar's Close.
             continue
 
+        if cash_mode:
+            # Interest through the prior close lands in cash before the fills.
+            _accrue_until(date_index[exec_date])
+
         # Decisions read data strictly up to and including signal_date; fills land
         # on exec_date (the next bar). rank_fn is contractually bound to the
         # signal bar, so there is no look-ahead into the execution bar.
@@ -728,25 +943,65 @@ def run_rotation(
     # No terminal empty snapshot: the last rebalance snapshot's holdings are marked
     # to each day's Close by _build_daily_timeline, so the terminal equity already
     # includes open-position value (parallel to the engine's EoB mark-to-market).
+    if cash_mode:
+        _accrue_until(len(all_dates))
+
     for sym in list(positions.keys()):
         _do_close_mtm(sym, terminal_date)
 
     pnl_list = [t["Profit"] for t in trade_log]
-    if not pnl_list:
+    if not pnl_list and not cash_mode:
         return None
+    # With idle cash earning a return (review W2), a run that never trades still
+    # has a result: the cash-only equity curve and the interest it earned. Trade
+    # statistics keep calculate_advanced_metrics' no-trade defaults.
 
     # --- Daily mark-to-market equity curve ----------------------------------
     # cash + live position MTM only change at rebalance dates, so each daily
     # equity value is the most-recent snapshot's cash plus its held shares priced
     # at that day's close. Scale-invariant: every term is linear in share counts.
-    timeline = _build_daily_timeline(data, insts, snapshots, all_dates)
+    timeline = _build_daily_timeline(data, insts, snapshots, all_dates,
+                                     cash_path=cash_path)
 
     from helpers.simulations import calculate_advanced_metrics  # lazy (CONFIG import)
     duration_list = [t["HoldDuration"] for t in trade_log]
-    metrics = calculate_advanced_metrics(pnl_list, timeline.dropna(), duration_list)
+    if pnl_list:
+        metrics = calculate_advanced_metrics(pnl_list, timeline.dropna(), duration_list)
+    else:
+        # Cash-only run (idle-cash mode, review W2 / codex C1): the helper returns
+        # its defaults outright for an empty pnl_list, so feed it a neutral
+        # placeholder to get the equity-curve metrics (drawdown, Sharpe, Calmar,
+        # recovery), then restore the no-trade defaults for trade statistics.
+        metrics = calculate_advanced_metrics([0.0], timeline.dropna(), duration_list)
+        metrics.update({"win_rate": 0, "profit_factor": 0, "avg_trade_duration": 0})
+    # Review W5: a curve whose per-bar returns are constant up to float rounding
+    # (cash-only at a fixed rate, or a sweep that rises at a constant rate) has
+    # an excess-return std of ~1e-16, not 0, so mean/std explodes (a Sharpe of
+    # -4e12 for a 4% sweep against a 5% risk-free rate). Treat a std below
+    # _SHARPE_MIN_STD as zero, as calculate_advanced_metrics does for exactly 0
+    # (helpers/simulations.py is Do Not Touch, so the guard lives here).
+    _rets = timeline.dropna().pct_change().dropna()
+    if len(_rets) > 1:
+        from config import CONFIG as _GCFG   # the same CONFIG the Sharpe above read
+        from helpers.timeframe_utils import get_bars_per_year
+        _rf = (1 + _GCFG.get("risk_free_rate", 0.05)) ** (1 / get_bars_per_year(_GCFG)) - 1
+        if (_rets - _rf).std() < _SHARPE_MIN_STD:
+            metrics["sharpe_ratio"] = 0
     final_pnl_percent = (timeline.dropna().iloc[-1] / initial_capital) - 1
 
+    extra = {}
+    if cash_mode:
+        # Interest is NOT trade P&L: it is in cash / the equity curve / pnl_percent,
+        # never in trade_log Profit or trade_pnl_list.
+        extra = {"cash_interest_total": cash_interest_total,
+                 "cash_yield_mode": cash_mode,
+                 "cash_shortfall_max": cash_shortfall_max,
+                 "cash_shortfall_first_date": (cash_shortfall_first_date.isoformat()
+                                               if cash_shortfall_first_date is not None
+                                               else None)}
+
     result = {
+        **extra,
         **metrics,
         "pnl_percent": final_pnl_percent,
         "Trades": len(pnl_list),
@@ -762,7 +1017,7 @@ def run_rotation(
     return result
 
 
-def _build_daily_timeline(data, insts, snapshots, all_dates) -> pd.Series:
+def _build_daily_timeline(data, insts, snapshots, all_dates, cash_path=None) -> pd.Series:
     """Daily equity curve from per-rebalance ``(date, cash, {sym: shares})``
     snapshots.
 
@@ -770,7 +1025,13 @@ def _build_daily_timeline(data, insts, snapshots, all_dates) -> pd.Series:
     that day; equity is that snapshot's cash plus its held shares priced at the
     day's close. cash and holdings only change at rebalance dates, so this is
     exact. Scale-invariant: every term is linear in share counts, which are
-    themselves proportional to initial capital."""
+    themselves proportional to initial capital.
+
+    ``cash_path`` (issue #516, idle-cash return): when given, an array aligned
+    to the sorted ``all_dates`` holding each day's closing cash balance including
+    accrued interest. It replaces the snapshot's cash so the accrual shows on
+    every day instead of jumping at rebalance dates. Holdings still come from
+    the snapshots. ``None`` (default) is the unchanged legacy path."""
     if not all_dates or not snapshots:
         return pd.Series(dtype=float)
 
@@ -785,6 +1046,8 @@ def _build_daily_timeline(data, insts, snapshots, all_dates) -> pd.Series:
         if si < 0:
             continue  # before the first rebalance (shouldn't happen: rebal[0]==dates[0])
         _, cash, holdings = snapshots[si]
+        if cash_path is not None:
+            cash = cash_path[i]
         val = cash
         for sym, shares in holdings.items():
             # Same carry-forward rule as _mtm so the two equity paths agree (F3).
