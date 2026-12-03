@@ -158,6 +158,7 @@ Both failures are **silent**: `gh` exits 0 and prints a URL. Nothing tells you t
 "stop_gap_fill_armed_trail": "level"  # "open" also applies gap fills to an ARMED trailing_atr trail (default keeps Sleeve A exact-level parity)
 "entry_bar_stop_check": True  # execution_time="open": a fill-bar Low (High for shorts) breaching the initial stop closes the trade on the fill bar; False = legacy next-bar check (#426)
 "open_exec_same_bar_reentry_guard": True  # execution_time="open": a symbol closed this bar by a stop / margin call / last-close PIT exit cannot be re-entered (either side) at this bar's open; at-open exits don't block; False = legacy (#401 follow-up)
+"rotation": {"rebalance_schedule": None}  # rotation signal dates: None = every rebalance_days bars (default, unchanged) | "month_end" | "quarter_end" (last trading day of Mar/Jun/Sep/Dec) | [explicit dates; a date with no time snaps to that day's last bar]; non-default schedules hold cash until the first fill; rebalance_days is read only by the default stride; malformed schedules raise, unknown rotation sub-keys warn; see helpers/rotation.build_rebalance_dates. `rotation.gate_cadence`: None = regime gate on signal dates only (default, unchanged) | "daily" = gate every bar, trade only on a state change (off -> liquidate next Open; on -> re-rank, re-form next Open; no hysteresis, so the gate should debounce itself if it can flap); unknown values raise
 ```
 
 ## Architecture Notes

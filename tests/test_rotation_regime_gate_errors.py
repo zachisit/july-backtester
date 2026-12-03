@@ -133,6 +133,47 @@ class TestBadReturnsCountedVerdictUnchanged:
         assert regime_off is (not legacy_verdict)
 
 
+def _daily_cfg():
+    cfg = _cfg()
+    cfg["rotation"]["gate_cadence"] = "daily"
+    return cfg
+
+
+# Bad returns whose bool() raises (or that raise outright): these are also
+# exceptions for #491's gate_exception_count.
+_RAISING = {"pd_na", "series", "raises"}
+
+
+class TestDailyCadenceCounting:
+    """#533 x #491: under rotation.gate_cadence="daily" the gate is evaluated on
+    every bar, so regime_gate_errors counts every erroring evaluation; verdicts
+    are unchanged and warnings are bounded (first unusable return + first
+    exception), matching #491's warn-once policy for daily gates."""
+
+    @pytest.mark.parametrize("label,after,legacy_verdict", _BAD, ids=[b[0] for b in _BAD])
+    def test_daily_counts_every_bad_evaluation_verdict_unchanged(self, label, after,
+                                                                 legacy_verdict, caplog):
+        data = _universe()
+        gate = _scheduled(True, after)
+        with caplog.at_level(logging.WARNING, logger="helpers.rotation"):
+            res = rotation.run_rotation(data, _rank, _daily_cfg(), regime_gate=gate)
+        legacy = rotation.run_rotation(data, _rank, _daily_cfg(),
+                                       regime_gate=_legacy(_scheduled(True, after)))
+        n_bad = sum(gate.calls)
+        assert n_bad > 10                            # daily: far more than the signal dates
+        assert res["regime_gate_errors"] == n_bad
+        assert res["gate_exception_count"] == (n_bad if label in _RAISING else 0)
+        _assert_same_run(res, legacy)
+        msgs = [r for r in caplog.records if "regime_gate" in r.getMessage()]
+        assert len(msgs) == 1                        # one warning, not one per bar
+
+    def test_daily_clean_gate_counts_zero(self):
+        res = rotation.run_rotation(_universe(), _rank, _daily_cfg(),
+                                    regime_gate=_scheduled(True, False))
+        assert res["regime_gate_errors"] == 0
+        assert res["gate_exception_count"] == 0
+
+
 # Healthy returns: (label, before, after). Ints and other scalars are verdicts.
 _GOOD = [
     ("bool", True, False),
