@@ -22,14 +22,35 @@ def _bars(path, days):
                  index=pd.DatetimeIndex(days, tz="UTC", name="Datetime")).to_parquet(path)
 
 
+def _set_stamp(path, stamp):
+    import pyarrow.parquet as pq
+    t = pq.read_table(path)
+    md = dict(t.schema.metadata or {})
+    if stamp is None:
+        md.pop(se.STAMP_KEY, None)
+    else:
+        md[se.STAMP_KEY] = json.dumps(stamp).encode()
+    pq.write_table(t.replace_schema_metadata(md), path)
+
+
 def _corpus(tmp_path, doc=None, stems=("AAA", "BBB", "CCC", "WB-200812"),
-            spy_days=("2024-01-01", "2024-01-02")):
+            spy_days=("2024-01-01", "2024-01-02"), stamps=None):
+    """A corpus as the data repo's daily job leaves it: each file with events
+    is stamped with its latest one (split_stamp.py), unless ``stamps``
+    ({stem: stamp | None}) says otherwise."""
     for stem in stems:
         _bars(tmp_path / f"{stem}.parquet", ["2024-01-02"])
     if spy_days is not None:
         _bars(tmp_path / "SPY.parquet", list(spy_days))
     if doc is not None:
         (tmp_path / "_splits.json").write_text(json.dumps(doc))
+        for stem, entry in (doc.get("files") or {}).items():
+            evs = [(e["ex"], e["split_to"] / e["split_from"]) for e in entry["events"]]
+            if stem in stems and evs:
+                ex, ratio = se.latest_split(evs)
+                _set_stamp(tmp_path / f"{stem}.parquet", {"security": stem, "ex": ex, "ratio": ratio})
+    for stem, stamp in (stamps or {}).items():
+        _set_stamp(tmp_path / f"{stem}.parquet", stamp)
     return str(tmp_path)
 
 
@@ -285,71 +306,143 @@ def test_direct_stems_skip_the_parquet_resolver(tmp_path, monkeypatch):
     assert set(out) == {"AAA", "aaa", "BRK-B"}
 
 
-# --- corpus_last_session: the file must match the local parquets (data #64) ---
+# --- the split stamp: each file's own basis must match _splits.json (data #66) ---
 
-def test_matching_session_uses_the_file(tmp_path, caplog):
-    out = se.corpus_split_events(["AAA"], _corpus(tmp_path, _DOC))
+def _st(sid, ex, ratio):
+    return {"security": sid, "ex": ex, "ratio": ratio}
+
+
+def test_matching_stamps_use_the_file(tmp_path, caplog):
+    out = se.corpus_split_events(["AAA", "BBB", "WB-200812"], _corpus(tmp_path, _DOC))
     assert out["AAA"]["events"] == [("2025-01-02", 0.1)]
-    assert "not using" not in caplog.text
+    assert out["BBB"]["events"] == [("2014-06-09", 7.0)]
+    assert out["WB-200812"]["events"] == []                 # never split: no stamp, no events
+    assert "not on the split basis" not in caplog.text
 
 
-def test_todays_file_over_yesterdays_parquets_is_refused(tmp_path, caplog):
-    # The file was built after today's sync; the local SPY still ends a day
-    # earlier, so a run-day split in the file was never applied to these bars.
-    doc = {**_DOC, "corpus_last_session": "2024-01-03"}
-    out = se.corpus_split_events(["AAA", "BBB"], _corpus(tmp_path, doc))
-    assert out == {}
-    assert "2024-01-03" in caplog.text and "ends 2024-01-02" in caplog.text
-    assert "zero_size_adjusted_scale" in caplog.text
+def test_a_stamp_behind_falls_back_for_that_security_only(tmp_path, caplog):
+    # A partial sync: AAA's parquet is the old one, re-based only to an earlier
+    # split; the file lists a newer one. BBB is current and still used.
+    # (Same ratio as the file's latest, on an earlier day: the ex-date decides.)
+    d = _corpus(tmp_path, _DOC, stamps={"AAA": _st("AAA", "2019-03-01", 0.1)})
+    out = se.corpus_split_events(["AAA", "BBB"], d)
+    assert "AAA" not in out and out["BBB"]["events"] == [("2014-06-09", 7.0)]
+    assert "stamp behind" in caplog.text and "zero_size_adjusted_scale" in caplog.text
 
 
-def test_yesterdays_file_over_todays_parquets_is_refused(tmp_path, caplog):
-    # Today's parquets are already re-based for a run-day split the old file lacks.
-    doc = {**_DOC, "corpus_last_session": "2024-01-01"}
-    d = _corpus(tmp_path, doc, spy_days=("2024-01-01", "2024-01-02"))
-    assert se.corpus_split_events(["AAA", "BBB"], d) == {}
-    assert "2024-01-01" in caplog.text and "different syncs" in caplog.text
+def test_a_stamp_ahead_falls_back(tmp_path, caplog):
+    # Today's parquet (re-based for a split today) with yesterday's file.
+    d = _corpus(tmp_path, _DOC, stamps={"AAA": _st("AAA", "2026-12-03", 2.0)})
+    assert "AAA" not in se.corpus_split_events(["AAA"], d)
+    assert "stamp ahead" in caplog.text
 
 
-def test_file_without_the_field_is_refused_with_a_warning(tmp_path, caplog):
-    doc = {k: v for k, v in _DOC.items() if k != "corpus_last_session"}
-    assert se.corpus_split_events(["AAA"], _corpus(tmp_path, doc)) == {}
-    assert "no corpus_last_session" in caplog.text
-    assert "zero_size_adjusted_scale" in caplog.text
+def test_a_stamp_on_a_security_the_file_says_never_split_falls_back(tmp_path, caplog):
+    d = _corpus(tmp_path, _DOC, stamps={"WB-200812": _st("WB-200812", "2026-12-03", 0.1)})
+    assert "WB-200812" not in se.corpus_split_events(["WB-200812"], d)
+    assert "does not list" in caplog.text
 
 
-def test_no_local_spy_is_refused(tmp_path, caplog):
-    assert se.corpus_split_events(["AAA"], _corpus(tmp_path, _DOC, spy_days=None)) == {}
-    assert "no local SPY.parquet" in caplog.text
+def test_weekend_build_pair_is_caught_both_ways(tmp_path):
+    # Sunday's and Monday's builds share SPY's last bar (Friday); only Monday's
+    # re-bases a Monday split. The stamp tells them apart either way.
+    monday = {**_DOC, "through": "2026-12-07", "files": {**_DOC["files"], "AAA": {"events": [
+        {"ex": "2025-01-02", "split_from": 10, "split_to": 1},
+        {"ex": "2026-12-07", "split_from": 1, "split_to": 2}]}}}
+    # Monday's file over Sunday's parquet (stamped to the 2025 split): AAA falls back.
+    for sub in ("a", "b", "c"):
+        (tmp_path / sub).mkdir()
+    d = _corpus(tmp_path / "a", monday, stamps={"AAA": _st("AAA", "2025-01-02", 0.1)})
+    assert "AAA" not in se.corpus_split_events(["AAA"], d)
+    # Sunday's file over Monday's parquet (stamped to the Monday split): AAA falls back.
+    d = _corpus(tmp_path / "b", _DOC, stamps={"AAA": _st("AAA", "2026-12-07", 2.0)})
+    assert "AAA" not in se.corpus_split_events(["AAA"], d)
+    # The matching pair is used.
+    out = se.corpus_split_events(["AAA"], _corpus(tmp_path / "c", monday))
+    assert out["AAA"]["events"] == [("2025-01-02", 0.1), ("2026-12-07", 2.0)]
 
 
-def test_refused_file_counts_refusals_as_zero_size_adjusted_scale(tmp_path):
-    # {} is "a source was consulted": a 27,000 adjusted bar is refused on the
-    # adjusted floor and the refusal is counted (none would be, with None).
+def test_no_stamp_falls_back(tmp_path, caplog):
+    # A file written before stamps existed (or by a writer that dropped it).
+    d = _corpus(tmp_path, _DOC, stamps={"AAA": None})
+    out = se.corpus_split_events(["AAA", "BBB"], d)
+    assert "AAA" not in out and "BBB" in out
+    assert "no split stamp" in caplog.text
+
+
+@pytest.mark.parametrize("stamp", [
+    _st("BBB", "2025-01-02", 0.1),            # another security's stamp
+    {"ex": "2025-01-02", "ratio": 0.1},        # no security
+    _st("AAA", "2025-01-02", "0.1"),           # ratio not a number
+    _st("AAA", "2025-01-02", True),
+    _st("AAA", 20250102, 0.1),                 # ex not a string
+    _st("AAA", "2025-01-02", 0.2),             # same day, different ratio
+])
+def test_a_stamp_that_does_not_describe_this_file_falls_back(tmp_path, stamp):
+    d = _corpus(tmp_path, _DOC, stamps={"AAA": stamp})
+    assert "AAA" not in se.corpus_split_events(["AAA"], d)
+
+
+def test_same_day_splits_are_one_stamp(tmp_path):
+    doc = {**_DOC, "files": {**_DOC["files"], "AAA": {"events": [
+        {"ex": "2025-01-02", "split_from": 10, "split_to": 1},
+        {"ex": "2025-01-02", "split_from": 1, "split_to": 3}]}}}
+    out = se.corpus_split_events(["AAA"], _corpus(tmp_path, doc))
+    assert len(out["AAA"]["events"]) == 2
+    d = _corpus(tmp_path, doc, stamps={"AAA": _st("AAA", "2025-01-02", 0.1)})   # one of the two
+    assert "AAA" not in se.corpus_split_events(["AAA"], d)
+    d = _corpus(tmp_path, doc, stamps={"AAA": _st("AAA", "2025-01-02", 3.0)})   # the other
+    assert "AAA" not in se.corpus_split_events(["AAA"], d)
+    assert se.latest_split([("2025-01-02", 0.1), ("2025-01-02", 3.0), ("2020-01-02", 2.0)]) == \
+        ("2025-01-02", pytest.approx(0.3))
+
+
+def test_a_boolean_ratio_is_not_a_number():
+    # JSON true is not a ratio, even against a 1:1 event.
+    st = _st("AAA", "2025-01-02", True)
+    assert se.stamp_mismatch("AAA", [("2025-01-02", 1.0)], st) is not None
+    assert se.stamp_mismatch("AAA", [("2025-01-02", 1.0)], _st("AAA", "2025-01-02", 1)) is None
+
+
+def test_a_garbled_or_unreadable_stamp_is_none(tmp_path):
+    import pyarrow.parquet as pq
+    path = tmp_path / "X.parquet"
+    _bars(path, ["2024-01-02"])
+    t = pq.read_table(path)
+    for raw in (b"not json", b"[1]"):
+        pq.write_table(t.replace_schema_metadata({**t.schema.metadata, se.STAMP_KEY: raw}), path)
+        assert se.read_split_stamp(str(path)) is None
+    (tmp_path / "Y.parquet").write_bytes(b"not a parquet")
+    assert se.read_split_stamp(str(tmp_path / "Y.parquet")) is None
+    assert se.read_split_stamp(str(tmp_path / "missing.parquet")) is None
+
+
+def test_a_mismatched_stamp_counts_refusals_as_zero_size_adjusted_scale(tmp_path):
+    # Fallback for that security is a consulted source with no history: a
+    # 27,000 adjusted bar is refused on the adjusted floor and counted.
     from test_asof_whole_shares_509 import _diag, _flat, _run
-    doc = {**_DOC, "corpus_last_session": "2024-01-03",
-           "known": ["REV", "OK"], "known_since_coverage": [],
+    doc = {**_DOC, "known": ["REV", "OK"], "known_since_coverage": [],
            "files": {"REV": {"events": [{"ex": "2025-01-02", "split_from": 900, "split_to": 1}]}}}
-    d = _corpus(tmp_path, doc, stems=("REV", "OK"))
+    d = _corpus(tmp_path, doc, stems=("REV", "OK"), stamps={"REV": None})
     events = se.corpus_split_events(["OK", "REV"], d)
-    assert events == {}
+    assert set(events) == {"OK"}
     res = _run({"OK": _flat(50.0), "REV": _flat(27_000.0)},
                {"OK": [1, 0, 0, 0, 0, 0], "REV": [1, 0, 0, 0, 0, 0]}, split_events=events)
     assert [t["Symbol"] for t in res["trade_log"]] == ["OK"]
     assert _diag(res, "zero_size_adjusted_scale") == 1
-    # The same file with a matching session sizes REV on its as-traded scale.
-    doc["corpus_last_session"] = "2024-01-02"
-    (tmp_path / "_splits.json").write_text(json.dumps(doc))
+    # Stamped: REV is sized on its as-traded scale.
+    _set_stamp(tmp_path / "REV.parquet", _st("REV", "2025-01-02", 1 / 900))
     events = se.corpus_split_events(["OK", "REV"], d)
     res = _run({"OK": _flat(50.0), "REV": _flat(27_000.0)},
                {"OK": [1, 0, 0, 0, 0, 0], "REV": [1, 0, 0, 0, 0, 0]}, split_events=events)
     assert sorted(t["Symbol"] for t in res["trade_log"]) == ["OK", "REV"]
 
 
-@pytest.mark.parametrize("bad", [None, "2024-01-02T00:00:00", "2024-02-30", 20240102])
-def test_malformed_session_raises(tmp_path, bad):
-    with pytest.raises(ValueError):
-        se.corpus_split_events(["AAA"], _corpus(tmp_path, {**_DOC, "corpus_last_session": bad}))
+def test_corpus_last_session_is_not_a_gate(tmp_path):
+    # Any SPY date, or none: the per-file stamps decide.
+    out = se.corpus_split_events(["AAA"], _corpus(tmp_path, {**_DOC, "corpus_last_session": "1999-01-04"},
+                                                  spy_days=None))
+    assert out["AAA"]["events"] == [("2025-01-02", 0.1)]
 
 
 def test_538_reader_accepts_the_new_envelope(tmp_path):
@@ -444,33 +537,7 @@ def test_get_price_data_records_the_basis_of_a_fetch(cache_dir, monkeypatch, bas
 
 
 
-# --- the local session: index shapes, malformed files, a file replaced mid-read ---
-
-def test_session_from_a_tz_naive_spy_index(tmp_path):
-    d = _corpus(tmp_path, _DOC, spy_days=None)
-    pd.DataFrame({"Close": [1.0, 1.0]},
-                 index=pd.DatetimeIndex(["2024-01-01", "2024-01-02"])).to_parquet(tmp_path / "SPY.parquet")
-    assert se.corpus_split_events(["AAA"], d)["AAA"]["events"] == [("2025-01-02", 0.1)]
-
-
-@pytest.mark.parametrize("last, session, used", [
-    ("2024-01-01 20:00", "2024-01-02", True),    # 20:00 ET = 01:00 UTC next day: the writer's UTC date
-    ("2024-01-01 20:00", "2024-01-01", False),
-    ("2024-01-02 10:00", "2024-01-02", True),
-])
-def test_session_from_a_new_york_spy_index_is_its_utc_date(tmp_path, last, session, used):
-    d = _corpus(tmp_path, {**_DOC, "corpus_last_session": session}, spy_days=None)
-    pd.DataFrame({"Close": [1.0]}, index=pd.DatetimeIndex([last]).tz_localize("America/New_York")
-                 ).to_parquet(tmp_path / "SPY.parquet")
-    assert ("AAA" in se.corpus_split_events(["AAA"], d)) is used
-
-
-def test_an_empty_spy_is_refused(tmp_path, caplog):
-    d = _corpus(tmp_path, _DOC, spy_days=None)
-    pd.DataFrame({"Close": []}, index=pd.DatetimeIndex([], tz="UTC")).to_parquet(tmp_path / "SPY.parquet")
-    assert se.corpus_split_events(["AAA"], d) == {}
-    assert "no bars" in caplog.text
-
+# --- malformed files, a file replaced mid-read ---
 
 @pytest.mark.parametrize("body", ["5", "null", "[]", '"x"'])
 def test_a_non_object_file_is_a_value_error(tmp_path, body):

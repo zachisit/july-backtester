@@ -17,15 +17,15 @@ Sources, by ``data_provider``:
   for fills on/after ``coverage_start`` (its earlier splits may be missing);
   either only from its ``verified_from`` day when the file gives one (the
   writer's check starts there). Any other security gets none.
-  The whole file is refused (every symbol keeps the adjusted floor unless a
-  raw print gives its scale, with a warning) unless its
-  ``corpus_last_session`` equals the last bar of the local ``SPY.parquet``: a file and parquets from different syncs are off by
-  a full split ratio for every security that split on the run day, and the
-  reader cannot tell which bars were re-based. A file without the field
-  (written before it existed) is refused the same way. SPY's last bar is a
-  proxy for the build: two builds with no session between them (a weekend
-  or holiday run and the next morning's) share it, and a partial sync can
-  update SPY but not a split security's file -- neither is caught.
+  A security's events are used only when its parquet's split stamp (the
+  latest split its bars are adjusted for, in the file's metadata; data repo
+  ``scripts/split_stamp.py``) matches its latest event: a ``_splits.json`` and
+  parquets from different builds (a partial sync, a weekend build and the
+  next morning's) are a full split ratio apart for a security that split in
+  between, and the stamp, written with the bars, shows exactly which files
+  disagree. Those fall back, each on its own; the rest are used. (The file's
+  ``corpus_last_session`` is not checked: one corpus-wide SPY date cannot say
+  which files a partial sync updated, and it does not change over a weekend.)
 * ``polygon`` with ``price_adjustment="total_return"`` (Polygon's
   ``adjusted=true`` bars) -- Polygon's ``/v3/reference/splits`` per symbol,
   cached with the price cache's TTL (:func:`services.polygon_service.get_splits`).
@@ -48,6 +48,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 
 logger = logging.getLogger(__name__)
@@ -118,61 +119,66 @@ def _coverage_fields(path: str):
     return start.strftime("%Y-%m-%d"), frozenset(ids), verified_from
 
 
-#: The corpus file whose last bar ``corpus_last_session`` records.
-SESSION_FILE = "SPY.parquet"
+#: Parquet key-value metadata key of a corpus file's split stamp (data repo
+#: ``scripts/split_stamp.py``): ``{"security", "ex", "ratio"}`` of the latest
+#: split its stored bars are adjusted for; no key = no split.
+STAMP_KEY = b"july.split_basis"
 
 
-def _local_last_session(data_dir: str) -> str | None:
-    """Last bar of the local ``SPY.parquet`` as ``YYYY-MM-DD`` (UTC date, as
-    the writer reads it), or ``None`` if there is no such file or bar."""
-    import pandas as pd
+def read_split_stamp(path: str) -> dict | None:
+    """The parquet's split stamp, or ``None`` (no file, no stamp, unreadable)."""
+    import pyarrow.parquet as pq
 
-    spy = os.path.join(data_dir, SESSION_FILE)
-    if not os.path.exists(spy):
+    try:
+        raw = (pq.read_schema(path).metadata or {}).get(STAMP_KEY)
+        stamp = json.loads(raw) if raw is not None else None
+    except (OSError, ValueError):     # ArrowInvalid is a ValueError
         return None
-    idx = pd.DatetimeIndex(pd.read_parquet(spy, columns=["Close"]).index)
-    if not len(idx):
+    return stamp if isinstance(stamp, dict) else None
+
+
+def latest_split(events) -> tuple[str, float] | None:
+    """``(ex, ratio)`` of the latest ex-date in ``[(ex, ratio), ...]`` (the
+    ratio multiplied over every split that day), or ``None``."""
+    if not events:
         return None
-    last = idx[-1]
-    if last.tzinfo is not None:
-        last = last.tz_convert("UTC")
-    return last.strftime("%Y-%m-%d")
+    ex = max(e for e, _ in events)
+    ratio = 1.0
+    for e, r in events:
+        if e == ex:
+            ratio *= r
+    return ex, ratio
 
 
-def corpus_session_mismatch(path: str, data_dir: str) -> str | None:
-    """Why the ``_splits.json`` at ``path`` does not match the local corpus,
-    or ``None`` when its ``corpus_last_session`` equals the local SPY's last bar.
-
-    The writer records the corpus session it verified against (data repo
-    #64). Today's file over yesterday's parquets applies a run-day split to
-    bars that were never re-based; yesterday's file over today's re-based
-    parquets misses it. Either is a full split ratio wrong, so on any mismatch
-    -- or a file too old to say -- nothing in the file is used.
-    """
-    from helpers.rule_based_universe import _parse_split_date
-
-    with open(path, encoding="utf-8") as fh:
-        raw = json.load(fh)
-    if not isinstance(raw, dict):
-        # ValueError, the malformed-file contract main._load_split_events handles.
-        raise ValueError(f"{path}: split history must be a JSON object")  # noqa: TRY004
-    if "corpus_last_session" not in raw:
-        return ("it has no corpus_last_session (written before the field existed), "
-                "so it cannot be matched to the local parquets")
-    built = _parse_split_date(raw["corpus_last_session"], path,
-                              "corpus_last_session").strftime("%Y-%m-%d")
-    local = _local_last_session(data_dir)
-    if local is None:
-        return (f"there is no local {SESSION_FILE} (or it has no bars) to match its "
-                f"corpus_last_session {built} against")
-    if local != built:
-        return (f"it was built on the corpus session {built} but the local {SESSION_FILE} "
-                f"ends {local} (the file and the parquets are from different syncs)")
+def stamp_mismatch(sid: str, events, stamp: dict | None) -> str | None:
+    """Why the parquet's stamp does not describe the bars ``events`` assume,
+    or ``None`` when it does (no events and no stamp included)."""
+    want = latest_split(events)
+    if stamp is None:
+        return None if want is None else f"no split stamp; _splits.json's latest split is {want[0]}"
+    ex, ratio = stamp.get("ex"), stamp.get("ratio")
+    if str(stamp.get("security", "")).upper() != sid or not isinstance(ex, str) \
+            or isinstance(ratio, bool) or not isinstance(ratio, (int, float)):
+        return f"its split stamp is not this security's ({stamp!r})"
+    if want is None:
+        return f"stamp ahead: its bars are adjusted for a {ex} split _splits.json does not list"
+    if ex != want[0] or not math.isclose(ratio, want[1], rel_tol=1e-9):
+        side = "behind" if ex < want[0] else "ahead" if ex > want[0] else "different"
+        return f"stamp {side}: its bars are on the {ex} split, _splits.json's latest is {want[0]}"
     return None
 
 
 def corpus_split_events(symbols, data_dir: str) -> dict:
-    """Events from the corpus ``_splits.json``, keyed by the run's symbols."""
+    """Events from the corpus ``_splits.json``, keyed by the run's symbols.
+
+    A verified security's events are used only when its parquet's split stamp
+    matches its latest event (:func:`stamp_mismatch`): the stamp is written
+    into the file with the bars it describes, so it says exactly which splits
+    THOSE bars are adjusted for, whichever sync they came from. A mismatch
+    (a stamp behind or ahead of the file, or none) falls back for that
+    security only -- the adjusted floor, unless a raw print gives its scale,
+    with refusals counted as ``zero_size_adjusted_scale``.
+    """
     from helpers.rule_based_universe import SPLITS_FILE, load_corpus_splits
     from services.parquet_service import _find_parquet
 
@@ -182,32 +188,22 @@ def corpus_split_events(symbols, data_dir: str) -> dict:
                        "split-adjusted prices (names that later reverse-split can be refused; "
                        "counted as zero_size_adjusted_scale, #509)", SPLITS_FILE, data_dir)
         return {}
-    def _refuse(why):
-        # {} (a source consulted, no history): every symbol keeps the adjusted
-        # floor (unless a raw print gives its scale) and each refusal it
-        # causes is counted as zero_size_adjusted_scale.
-        logger.warning("whole-share sizing: not using %s in %s: %s. Shares are floored on "
-                       "split-adjusted prices unless a raw_low / Low_raw print gives the "
-                       "as-traded scale (names that later reverse-split can be refused; "
-                       "counted as zero_size_adjusted_scale, #509). Re-sync the corpus so the "
-                       "file and the parquets match.", SPLITS_FILE, data_dir, why)
-        return {}
 
-    def _stamp():
+    def _file_stamp():
         st = os.stat(path)
         return st.st_mtime_ns, st.st_size
 
-    stamp = _stamp()
-    why = corpus_session_mismatch(path, data_dir)
-    if why is not None:
-        return _refuse(why)
+    before = _file_stamp()
     events, known = load_corpus_splits(data_dir)
     coverage_start, since_cov, verified_from = _coverage_fields(path)
-    # The file is read three times (the session check, the events, the
-    # coverage fields); a sync replacing it in between would pair a checked
-    # session with unchecked events.
-    if _stamp() != stamp:
-        return _refuse("it changed while it was being read")
+    # Read twice (the events, the coverage fields): a sync replacing the file
+    # in between would mix two builds.
+    if _file_stamp() != before:
+        logger.warning("whole-share sizing: %s in %s changed while it was being read; not using "
+                       "it (shares are floored on split-adjusted prices unless a raw_low / Low_raw "
+                       "print gives the scale; counted as zero_size_adjusted_scale, #509)",
+                       SPLITS_FILE, data_dir)
+        return {}
     # Security IDs compared case-insensitively: the parquet lookup is, and on a
     # case-insensitive filesystem it hands back the spelling it was asked for.
     ev_u = {k.upper(): v for k, v in events.items()}
@@ -216,23 +212,37 @@ def corpus_split_events(symbols, data_dir: str) -> dict:
     # One directory listing for the run: a symbol that IS a corpus stem maps
     # directly; only other spellings (BRK-B -> BRK.B) go through the parquet
     # resolver, which lists the corpus and may warn on every call.
-    stems = {os.path.splitext(n)[0].upper() for n in os.listdir(data_dir) if n.endswith(".parquet")}
-    out, missing = {}, 0
+    names = {os.path.splitext(n)[0].upper(): n for n in os.listdir(data_dir) if n.endswith(".parquet")}
+    out, missing, stale = {}, 0, []
     for sym in symbols:
         sid = str(sym).upper()
-        if sid not in stems:
+        fname = names.get(sid)
+        if fname is None:
             found = _find_parquet(sym, data_dir)
-            sid = (os.path.splitext(os.path.basename(found))[0] if found else str(sym)).upper()
-        # verified_from (when the file has it) is where the writer's check
-        # started: a split before it is unverified, so the history applies to
-        # fills from there on.
+            fname = os.path.basename(found) if found else None
+            sid = (os.path.splitext(fname)[0] if fname else str(sym)).upper()
         if known_u is None or sid in known_u:
-            out[sym] = {"events": ev_u.get(sid, []), "from": verified_from.get(sid)}
+            # verified_from (when the file has it) is where the writer's check
+            # started: a split before it is unverified, so the history applies
+            # to fills from there on.
+            frm = verified_from.get(sid)
         elif sid in since_u:
-            out[sym] = {"events": ev_u.get(sid, []),
-                        "from": max(filter(None, (coverage_start, verified_from.get(sid))))}
+            frm = max(filter(None, (coverage_start, verified_from.get(sid))))
         else:
             missing += 1
+            continue
+        evs = ev_u.get(sid, [])
+        why = stamp_mismatch(sid, evs, read_split_stamp(os.path.join(data_dir, fname)) if fname else None)
+        if why is not None:
+            stale.append(f"{sym} ({why})")
+            continue
+        out[sym] = {"events": evs, "from": frm}
+    if stale:
+        logger.warning("whole-share sizing: %d symbol(s) whose parquet is not on the split basis %s "
+                       "lists keep the adjusted whole-share floor unless a raw_low / Low_raw print "
+                       "gives the scale (refusals counted as zero_size_adjusted_scale, #509); "
+                       "re-sync the corpus: %s%s", len(stale), SPLITS_FILE, "; ".join(stale[:5]),
+                       "; ..." if len(stale) > 5 else "")
     if missing:
         logger.info("split history: %d of %d symbols have no verified history in %s; they "
                     "keep the adjusted whole-share floor (#509)", missing, len(symbols), SPLITS_FILE)
