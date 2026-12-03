@@ -21,7 +21,12 @@ and it needs no membership data at all::
                     and history(s, D)           >= min_bars }
 
 (``close`` is the corpus's ADJUSTED close, so a non-zero ``min_price`` is
-look-ahead: it depends on splits/dividends after D. Off by default — #474.)
+look-ahead: it depends on splits/dividends after D. Off by default — #474.
+``universe_price_basis="split_unadjusted"`` reverses SPLITS only, rebuilt
+from the corpus's ``_splits.json`` — #508. Dividend adjustment stays in the
+price and can still move a name across the floor. The adjusted basis stays the
+default; enable the new one on a real run only with complete,
+security-ID-keyed split history.)
 
 optionally capped to the top N by dollar volume for a fixed-size universe
 comparable across dates (a liquidity-ranked stand-in for an index's size
@@ -63,7 +68,7 @@ import math
 import numbers
 import os
 import re
-from datetime import datetime
+from datetime import date, datetime
 
 import pandas as pd
 
@@ -106,6 +111,16 @@ DEFAULTS = {
     # screen needs the split history to un-adjust closes (#508).
     # Setting this > 0 still works but warns.
     "universe_min_price": 0.0,
+    # Which close universe_min_price is compared against (#508):
+    #   "adjusted"         - the corpus close as stored (look-ahead; warns when
+    #                        the screen is on). Default, keeps #475 behaviour.
+    #   "split_unadjusted" - close_adj(D) x product of split ratios executed
+    #                        AFTER D, from the corpus's _splits.json. Reverses
+    #                        SPLITS only: dividend adjustment stays in the
+    #                        price and can still move a name across the floor.
+    #                        Needs complete, security-ID-keyed split history
+    #                        before use on a real run (#538 review).
+    "universe_price_basis": "adjusted",
     "universe_min_dollar_volume": 1_000_000.0,
     "universe_min_bars": 252,
     "universe_top_n": None,
@@ -411,8 +426,12 @@ def build_span_index(data_dir: str, cache_path: str | None = None,
 # Universe resolution
 # ---------------------------------------------------------------------------
 
-def _liquidity_at(path: str, as_of: pd.Timestamp, adv_window: int):
+def _liquidity_at(path: str, as_of: pd.Timestamp, adv_window: int,
+                  with_bar_date: bool = False):
     """``(close, dollar_volume, n_bars)`` as of *as_of*, using only bars <= as_of.
+
+    With *with_bar_date*, a fourth element: the date of the bar *close* came
+    from (the last bar <= as_of), which the split un-adjustment keys on (#508).
 
     Returns ``None`` when the security has no bar on or before ``as_of``.
     """
@@ -435,10 +454,216 @@ def _liquidity_at(path: str, as_of: pd.Timestamp, adv_window: int):
 
     window = df.tail(adv_window)
     dollar_volume = float((window["Close"] * window["Volume"]).mean())
+    if with_bar_date:
+        return float(df["Close"].iloc[-1]), dollar_volume, len(df), df.index[-1]
     return float(df["Close"].iloc[-1]), dollar_volume, len(df)
 
 
 _ADJUSTED_PRICE_WARNED: set = set()
+
+# ---------------------------------------------------------------------------
+# As-of price basis for the min-price screen (#508)
+# ---------------------------------------------------------------------------
+
+PRICE_BASIS_ADJUSTED = "adjusted"
+PRICE_BASIS_SPLIT_UNADJUSTED = "split_unadjusted"
+PRICE_BASES = (PRICE_BASIS_ADJUSTED, PRICE_BASIS_SPLIT_UNADJUSTED)
+
+#: Corpus side file holding split history, next to ``_dividends.json`` and
+#: ``_renames.json``. Same envelope as ``_dividends.json``::
+#:
+#:     {"version": 1,
+#:      "through": "2026-11-17",          # optional: prices adjusted through here
+#:      "known": ["AAPL", "NVDA", ...],   # optional: securities whose split
+#:                                        #   history is complete
+#:      "files": {"NVDA": {"events": [
+#:          {"ex": "2024-06-10", "split_from": 1, "split_to": 10}]}}}
+#:
+#: ``files`` is keyed by **security ID** (the parquet stem, e.g. ``WB-200812``),
+#: never by bare ticker: a reused ticker's splits must not un-adjust the
+#: previous company's prices. ``ratio = split_to / split_from`` (10.0 for a
+#: 10-for-1, 0.1 for a 1-for-10 reverse split).
+SPLITS_FILE = "_splits.json"
+
+_SPLITS_CACHE: dict = {}
+_SPLIT_BASIS_NOTED: set = set()
+
+
+def _validate_price_basis(value) -> str:
+    """``universe_price_basis`` must be one of :data:`PRICE_BASES` (exact)."""
+    if not isinstance(value, str) or value not in PRICE_BASES:
+        raise ValueError(
+            f"universe_price_basis must be one of {list(PRICE_BASES)}, got {value!r}")
+    return value
+
+
+_SPLIT_DATE_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+
+
+def _parse_split_date(value, path: str, field: str,
+                      security: str | None = None) -> pd.Timestamp:
+    """A ``_splits.json`` date: an exact calendar date in strict ``YYYY-MM-DD``.
+
+    Returns a tz-naive midnight Timestamp, which is what the cutoff and the
+    factor use. Anything else raises ``ValueError`` naming the file, the
+    security (if any) and the field. ``pd.Timestamp`` is deliberately NOT the
+    parser (#538 review): it accepts ``"NaT"``; a time component
+    (``"2018-01-02T12:00:00"``) that sorts after that day's midnight bar, so a
+    split already in the bar's close would be reversed; and relative or
+    time-only text (``"today"``, ``"12:00"``) that resolves against the
+    runtime clock.
+    """
+    where = f"split for {security}" if security is not None else "split history"
+    day = None
+    if isinstance(value, str) and _SPLIT_DATE_RE.fullmatch(value):
+        try:
+            day = date.fromisoformat(value)
+        except ValueError:          # e.g. 2018-02-30
+            day = None
+    if day is None:
+        raise ValueError(
+            f"{path}: {where} has a missing or invalid '{field}' date: "
+            f"{value!r} (expected a calendar date as 'YYYY-MM-DD', no time)")
+    return pd.Timestamp(day)
+
+
+def load_corpus_splits(data_dir: str):
+    """``(events_by_security, known)`` from ``<data_dir>/_splits.json``.
+
+    ``events_by_security[security] = [(ex_date_str, ratio), ...]`` (the shape
+    :func:`helpers.corporate_actions.split_adjustment_factor` takes). ``known``
+    is a frozenset of security IDs whose history is complete, or ``None`` when
+    the file does not say (then every security is treated as known: absent from
+    ``files`` = never split).
+
+    Events after ``through`` are dropped: the stored prices do not reflect them
+    yet, so un-adjusting for them would push the price the wrong way.
+
+    Raises
+    ------
+    FileNotFoundError
+        The file is absent. Under ``split_unadjusted`` this is fatal on purpose:
+        silently falling back to adjusted closes would bring back the exact
+        look-ahead the caller opted out of.
+    ValueError
+        The file is unreadable; a split has a non-positive / non-finite side;
+        an ``ex`` date (or a supplied ``through``) is not an exact calendar
+        date in strict ``YYYY-MM-DD`` form; or a supplied ``known`` is not an array of non-empty
+        security-ID strings. The message names the security and the field.
+
+    Partial files are supported only through ``known``: a security outside it
+    is screened on its adjusted close and each resolve logs a ``WARNING``
+    naming it. Before enabling ``split_unadjusted`` on a real run, the file
+    should hold complete, security-ID-keyed history for every security in the
+    corpus. Only splits are reversed: dividend adjustment stays in the price
+    and can still move a name across the floor.
+    """
+    import json
+
+    path = os.path.join(data_dir, SPLITS_FILE)
+    try:
+        st = os.stat(path)
+    except OSError:
+        raise FileNotFoundError(
+            f"universe_price_basis='split_unadjusted' needs split history at "
+            f"'{path}', which does not exist. Add the corpus side file or set "
+            f"universe_price_basis='adjusted' (look-ahead, see #474/#508).") from None
+    key = (os.path.abspath(path), st.st_mtime_ns, st.st_size)
+    if key in _SPLITS_CACHE:
+        return _SPLITS_CACHE[key]
+
+    try:
+        with open(path, encoding="utf-8") as fh:
+            raw = json.load(fh)
+        files = raw["files"]
+        if not isinstance(files, dict):
+            raise TypeError("'files' must be an object")
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise ValueError(f"unreadable split history {path}: {exc}") from None
+
+    # Dates are validated here, at load, not where they are compared:
+    # pd.Timestamp("NaT") parses, and every comparison against NaT is False, so
+    # a missing ex-date would apply the split on every bar and a missing
+    # 'through' would disable the cutoff (#538 review).
+    through = raw.get("through")
+    through = (None if through is None
+               else _parse_split_date(through, path, "through"))
+    events_by_security: dict[str, list[tuple[str, float]]] = {}
+    for security, entry in files.items():
+        if entry is None:
+            continue
+        if not isinstance(entry, dict):
+            raise ValueError(
+                f"{path}: split entry for {security} must be an object, got {entry!r}")
+        raw_events = entry.get("events")
+        if raw_events is None:
+            raw_events = []
+        if not isinstance(raw_events, list):
+            raise ValueError(
+                f"{path}: 'events' for {security} must be an array, got {raw_events!r}")
+        events = []
+        for ev in raw_events:
+            try:
+                f, t = float(ev["split_from"]), float(ev["split_to"])
+                ex = ev["ex"]
+            except (KeyError, TypeError, ValueError) as exc:
+                raise ValueError(
+                    f"{path}: malformed split event for {security}: {ev!r} ({exc})") from None
+            ex_day = _parse_split_date(ex, path, "ex", security)
+            if not (math.isfinite(f) and math.isfinite(t) and f > 0 and t > 0):
+                raise ValueError(
+                    f"{path}: split for {security} on {ex} needs positive finite "
+                    f"split_from/split_to, got {f!r}/{t!r}")
+            if through is not None and ex_day > through:
+                continue
+            # Carry the validated date, not the raw text, into the factor.
+            events.append((ex_day.strftime("%Y-%m-%d"), t / f))
+        if events:
+            events_by_security[str(security)] = sorted(events)
+    known = raw.get("known")
+    if known is not None:
+        # A bare string would iterate into one-letter IDs ("WINNER" ->
+        # W, I, N, E, R) and silently send the book through the adjusted
+        # fallback (#538 review), so the shape is checked, not coerced.
+        if not isinstance(known, list):
+            raise ValueError(
+                f"{path}: 'known' must be an array of security-ID strings, "
+                f"got {type(known).__name__} {known!r}")
+        bad = [s for s in known if not isinstance(s, str) or not s.strip()]
+        if bad:
+            raise ValueError(
+                f"{path}: 'known' must be an array of non-empty security-ID "
+                f"strings; bad entries: {bad[:5]!r}")
+        known = frozenset(known)
+    _SPLITS_CACHE.clear()          # one corpus at a time; keep memory flat
+    _SPLITS_CACHE[key] = (events_by_security, known)
+    return events_by_security, known
+
+
+def unsplit_factor(events, bar_date) -> float:
+    """Multiply an adjusted close from *bar_date* by this to get the as-traded
+    (split-unadjusted) close: the product of every split ratio executed
+    **after** *bar_date*.
+
+    Delegates to :func:`helpers.corporate_actions.split_adjustment_factor`
+    under ``ADJUSTED_TO_TODAY``, which is exactly that product (a split
+    executing ON *bar_date* is already in that bar's traded price, so it is
+    excluded). Only splits after *bar_date* are used, and each only to undo an
+    adjustment the vendor already applied to the stored bar, so no information
+    later than *bar_date* reaches the screen except through the un-adjustment.
+    """
+    from helpers.corporate_actions import ADJUSTED_TO_TODAY, split_adjustment_factor
+    return split_adjustment_factor(events, bar_date, price_adjustment=ADJUSTED_TO_TODAY)
+
+
+def _price_floor_warnings(basis: str) -> list[str]:
+    """The shared absolute-price-floor check, mapped to this module's basis."""
+    from helpers.corporate_actions import (
+        ADJUSTED_TO_TODAY, AS_TRADED, validate_fundamentals_basis)
+    convention = AS_TRADED if basis == PRICE_BASIS_SPLIT_UNADJUSTED else ADJUSTED_TO_TODAY
+    return validate_fundamentals_basis({"price_adjustment": convention},
+                                       uses_per_share_ratio=False,
+                                       uses_absolute_price_floor=True)
 
 
 def _validate_min_price(value) -> float:
@@ -464,13 +689,33 @@ def _warn_adjusted_price_screen(min_price: float) -> None:
     if min_price in _ADJUSTED_PRICE_WARNED:
         return
     _ADJUSTED_PRICE_WARNED.add(min_price)
+    # The shared check (helpers.corporate_actions) is the authority on whether
+    # an absolute floor on this basis is look-ahead; it logs its own generic
+    # WARNING, and this adds the rule-universe specifics.
+    if not _price_floor_warnings(PRICE_BASIS_ADJUSTED):
+        return
     logger.warning(
         "rule universe: universe_min_price=%s is applied to retrospectively "
         "ADJUSTED closes, so eligibility on date D depends on splits/dividends "
         "after D (look-ahead; it excludes the early history of future split "
         "winners such as AAPL/NVDA/AMZN). The corpus has no as-traded price. "
-        "Set universe_min_price=0.0 (the default) unless you accept this bias. "
-        "See issue #474.", min_price)
+        "Set universe_min_price=0.0 (the default) unless you accept this bias, "
+        "or set universe_price_basis='split_unadjusted' with a corpus "
+        "_splits.json (#508). See issue #474.", min_price)
+
+
+def _note_split_basis(min_price: float) -> None:
+    """Once per threshold: what the split-unadjusted basis does and does not fix."""
+    if min_price in _SPLIT_BASIS_NOTED:
+        return
+    _SPLIT_BASIS_NOTED.add(min_price)
+    _price_floor_warnings(PRICE_BASIS_SPLIT_UNADJUSTED)   # [] by contract: not the trap
+    logger.info(
+        "rule universe: universe_min_price=%s is applied to the SPLIT-UNADJUSTED "
+        "close (adjusted close x splits executed after the bar, from %s, #508). "
+        "Dividend adjustment stays in the price, so long-history payers sit "
+        "slightly below their as-traded price; keep the floor low.",
+        min_price, SPLITS_FILE)
 
 
 def resolve_universe(as_of, config: dict | None = None,
@@ -482,7 +727,8 @@ def resolve_universe(as_of, config: dict | None = None,
     as_of : str | datetime | pd.Timestamp
         The evaluation date. Only bars at or before this date are read.
     config : dict, optional
-        Reads ``universe_min_price``, ``universe_min_dollar_volume``,
+        Reads ``universe_min_price``, ``universe_price_basis``,
+        ``universe_min_dollar_volume``,
         ``universe_min_bars``, ``universe_top_n``, ``universe_adv_window``,
         and ``parquet_data_dir``. Missing keys fall back to :data:`DEFAULTS`.
     span_index : DataFrame, optional
@@ -505,7 +751,9 @@ def resolve_universe(as_of, config: dict | None = None,
         return DEFAULTS[key] if val is None and key != "universe_top_n" else val
 
     min_price = _validate_min_price(_cfg("universe_min_price"))
-    if min_price > 0:
+    price_basis = _validate_price_basis(_cfg("universe_price_basis"))
+    unsplit = min_price > 0 and price_basis == PRICE_BASIS_SPLIT_UNADJUSTED
+    if min_price > 0 and not unsplit:
         _warn_adjusted_price_screen(min_price)
     min_dollar_volume = _cfg("universe_min_dollar_volume")
     min_bars = _cfg("universe_min_bars")
@@ -513,6 +761,13 @@ def resolve_universe(as_of, config: dict | None = None,
     adv_window = _cfg("universe_adv_window")
 
     data_dir = resolve_parquet_dir(config)
+
+    # Split history is only needed when the screen is on; the basis is a no-op
+    # with universe_min_price=0, so a missing file must not fail that run.
+    split_events, split_known = load_corpus_splits(data_dir) if unsplit else ({}, None)
+    if unsplit:
+        _note_split_basis(min_price)
+    unknown_split_history: list[str] = []
 
     if span_index is None:
         span_index = build_span_index(data_dir, cache_path=default_cache_path(data_dir))
@@ -564,16 +819,35 @@ def resolve_universe(as_of, config: dict | None = None,
     rows = []
     for security in alive.index:
         stats = _liquidity_at(
-            os.path.join(data_dir, f"{security}.parquet"), as_of, adv_window
+            os.path.join(data_dir, f"{security}.parquet"), as_of, adv_window,
+            with_bar_date=unsplit,
         )
         if stats is None:
             continue
-        close, dollar_volume, n_bars = stats
+        close, dollar_volume, n_bars = stats[:3]
+        if unsplit:
+            # Only the PRICE screen moves to the as-traded basis. Dollar volume
+            # is split-invariant (price/k x volume*k), so it stays as stored.
+            # Outside a present 'known' list the history may be partial even
+            # when some events are recorded, so use the adjusted close and
+            # say so, rather than apply an incomplete un-adjustment.
+            if split_known is not None and security not in split_known:
+                unknown_split_history.append(security)
+            else:
+                close *= unsplit_factor(split_events.get(security, ()), stats[3])
         if close < min_price or dollar_volume < min_dollar_volume:
             continue
         if min_bars and n_bars < min_bars:
             continue
         rows.append((security, dollar_volume))
+
+    if unknown_split_history:
+        logger.warning(
+            "rule universe %s: %d securities are not in %s's 'known' list, so "
+            "their split history is unknown and universe_min_price was applied "
+            "to their ADJUSTED close (look-ahead for those names only, #508). "
+            "e.g. %s", as_of.date(), len(unknown_split_history), SPLITS_FILE,
+            ", ".join(sorted(unknown_split_history)[:5]))
 
     if top_n:
         rows.sort(key=lambda r: r[1], reverse=True)

@@ -439,6 +439,17 @@ def _gate_verdict(value) -> bool | None:
     return None
 
 
+def _regime_gate_error(value) -> bool:
+    """True when a ``regime_gate`` return is a counted gate error (issue #533):
+    a missing scalar (float NaN, ``pd.NA``, ``None``, ``NaT``) or a non-scalar
+    (a Series, an ndarray -- including a 0-d one -- a list, ...). Ints and other
+    non-missing scalars are NOT errors: ``bool()`` of them is the verdict, as it
+    always was. Classification only -- it never changes the verdict."""
+    if not pd.api.types.is_scalar(value):
+        return True
+    return bool(pd.isna(value))
+
+
 def _carry_forward_close(df: pd.DataFrame, date) -> float:
     """Close on *date* when *date* has a bar; otherwise (calendar gap) the Close
     of the most recent prior bar. Returns NaN when *date* precedes the symbol's
@@ -520,6 +531,25 @@ def run_rotation(
           With no ``regime_gate`` the setting has no effect.
 
         An unknown ``gate_cadence`` raises ``ValueError`` (and warns at config load).
+
+        Gate errors (issue #533). The verdict is ``bool()`` of the return value,
+        and an exception (from the call or from ``bool()``) fails open
+        (risk-on). Ints and other non-missing scalars are verdicts, not errors
+        (``0`` closes, ``1`` opens), so existing gates keep their results. When
+        a gate is supplied the result carries ``regime_gate_errors``: the number
+        of gate evaluations (signal dates under the default cadence; every
+        evaluated bar under ``"daily"``) on which the gate raised or returned a
+        missing scalar (NaN, ``pd.NA``, ``None``, ``NaT``) or a non-scalar (a
+        Series, an ndarray, a list...). Counting never changes the verdict: NaN
+        stays risk-on (``bool(nan)``), ``None`` stays risk-off (``bool(None)``),
+        ``pd.NA`` and a Series stay risk-on (``bool()`` raises). Under the
+        default cadence each counted error logs one warning; under ``"daily"``
+        the first unusable return and the first exception each log one warning
+        (one in all when they are the same evaluation, e.g. a Series whose
+        ``bool()`` raises) and the rest are only counted
+        (``gate_exception_count`` still counts exceptions alone). With
+        ``regime_gate=None`` (default) the key is absent and the result is
+        unchanged.
     params : dict, optional
         Static kwargs forwarded to ``rank_fn``.
     entry_gate : Callable, optional
@@ -610,6 +640,19 @@ def run_rotation(
         (unless idle cash earns a return — then a cash-only run still returns
         its equity curve and ``cash_interest_total``, with ``Trades == 0``).
 
+        Without idle cash, a gate closed for the whole run (or one whose errors
+        leave no trade) still returns ``None``: callers test ``is None`` for
+        "nothing to report", so the contract is kept (issue #533). Instead, when
+        a gate was supplied and the run reached the end with no trade, the gate
+        counters that would have gone in the result (``regime_gate_errors``
+        and/or the three ``entry_gate_*`` keys) are logged once at WARNING, and
+        the same dict is attached to that log record as
+        ``rotation_gate_counters`` so a logging handler can read it without
+        parsing text. With idle cash earning a return (issue #516) a no-trade
+        run returns its cash-only result, and the gate counters are in that
+        result like any other. The early ``None`` returns (empty ``data``, no
+        rebalance dates) never call a gate and log nothing.
+
     Notes
     -----
     Cash before the first signal: the book is formed at the first signal's fill.
@@ -699,7 +742,8 @@ def run_rotation(
     snapshots: list = []
     gate_closed_rebalances = 0
     gate_blocked_entries = 0
-    entry_gate_errors_n = 0   # entry_gate errors (#517); regime_gate's are counted in gate_errors below
+    regime_gate_errors = 0   # regime_gate errors (#533), counted in _gate_on
+    entry_gate_errors_n = 0   # entry_gate errors (#517); regime_gate's are counted in regime_gate_errors
 
     # Idle-cash accrual state (issue #516). ``cash_path[i]`` is the cash balance
     # at the close of master date i, including that day's interest; it replaces
@@ -1025,27 +1069,59 @@ def run_rotation(
     # Seed the equity curve before the first fill (fully in cash).
     snapshots.append((all_dates[0], cash, {}))
 
-    gate_errors = {"n": 0, "first": None}
+    gate_errors = {"n": 0, "first": None}   # regime_gate EXCEPTIONS (#491, gate_exception_count)
+    bad_return_warned = False                # daily cadence: first unusable return logged (#533)
 
     def _gate_on(date) -> bool:
         """Evaluate ``regime_gate`` on ``date``; no gate, or a gate that raises, means risk-on.
 
-        Default cadence: every exception is logged (once per signal date, unchanged).
-        ``"daily"``: only the first exception is logged as a warning; every exception
-        is counted and reported at the end of the run (``gate_exception_count``)."""
+        The verdict is ``bool()`` of the return, risk-on if the call or ``bool()``
+        raises (issue #533, Option 1: errors are counted, verdicts unchanged). An
+        evaluation that raised or returned a missing scalar / non-scalar adds one
+        to ``regime_gate_errors``.
+
+        Default cadence: every counted error is logged once (once per signal date).
+        ``"daily"``: only the first exception and the first unusable return are
+        logged as warnings (one warning when they are the same evaluation); every
+        exception is also counted in ``gate_exception_count`` and reported at the
+        end of the run."""
+        nonlocal regime_gate_errors, bad_return_warned
         if regime_gate is None:
             return True
+        regime_error = False
+        warned = False   # one warning per evaluation at most
         try:
-            return bool(regime_gate(data, date))
+            raw = regime_gate(data, date)
+            regime_error = _regime_gate_error(raw)
+            if regime_error and (gate_cadence is None or not bad_return_warned):
+                warned = True
+                if gate_cadence is None:
+                    logger.warning("[WARNING] rotation regime_gate returned %s (%r), not a "
+                                   "usable verdict; counted as a gate error, verdict "
+                                   "unchanged", type(raw).__name__, raw)
+                else:
+                    bad_return_warned = True
+                    logger.warning("[WARNING] rotation regime_gate returned %s (%r) on %s, not a "
+                                   "usable verdict; counted as a gate error, verdict unchanged "
+                                   "(gate_cadence='daily': further unusable returns in this run "
+                                   "are counted, not logged)", type(raw).__name__, raw, date)
+            verdict = bool(raw)
         except Exception as exc:  # a bad gate must not corrupt the whole run
             gate_errors["n"] += 1
             if gate_cadence is None:
-                logger.warning("[WARNING] rotation regime_gate raised: %s", exc)
+                if not regime_error:  # one warning per error (a Series lands here too)
+                    logger.warning("[WARNING] rotation regime_gate raised: %s", exc)
             elif gate_errors["n"] == 1:
                 gate_errors["first"] = (date, exc)
-                logger.warning("[WARNING] rotation regime_gate raised: %s (on %s; gate_cadence='daily': further "
-                               "exceptions in this run are counted, not logged; each counts as risk-on)", exc, date)
-            return True
+                if not warned:  # a Series' bool() raising was already warned above
+                    logger.warning("[WARNING] rotation regime_gate raised: %s (on %s; gate_cadence='daily': "
+                                   "further exceptions in this run are counted, not logged; each counts as "
+                                   "risk-on)", exc, date)
+            regime_error = True
+            verdict = True
+        if regime_error:
+            regime_gate_errors += 1
+        return verdict
 
     def _go_flat(exec_date):
         """Risk-off: liquidate everything to cash at the execution bar's Open."""
@@ -1236,8 +1312,22 @@ def run_rotation(
         logger.info("rotation regime_gate raised on %d bar(s) in this run (gate_cadence='daily'; first on %s: %s); "
                     "each was treated as risk-on", gate_errors["n"], gate_errors["first"][0], gate_errors["first"][1])
 
+    gate_counters = {}
+    if regime_gate is not None:
+        gate_counters["regime_gate_errors"] = regime_gate_errors
+    if entry_gate is not None:
+        gate_counters["entry_gate_closed_rebalances"] = gate_closed_rebalances
+        gate_counters["entry_gate_blocked_entries"] = gate_blocked_entries
+        gate_counters["entry_gate_errors"] = entry_gate_errors_n
+
     pnl_list = [t["Profit"] for t in trade_log]
     if not pnl_list and not cash_mode:
+        if gate_counters:
+            # The None contract is kept (issue #533); the gate counters that
+            # would explain an empty run go to the log instead, also attached
+            # to the record as ``rotation_gate_counters`` for handlers.
+            logger.warning("[WARNING] rotation produced no trades; gate counters: %s",
+                           gate_counters, extra={"rotation_gate_counters": dict(gate_counters)})
         return None
     # With idle cash earning a return (review W2), a run that never trades still
     # has a result: the cash-only equity curve and the interest it earned. Trade
@@ -1298,10 +1388,7 @@ def run_rotation(
         "portfolio_timeline": timeline.dropna(),
         **({"gate_exception_count": gate_errors["n"]} if gate_cadence == "daily" else {}),
     }
-    if entry_gate is not None:
-        result["entry_gate_closed_rebalances"] = gate_closed_rebalances
-        result["entry_gate_blocked_entries"] = gate_blocked_entries
-        result["entry_gate_errors"] = entry_gate_errors_n
+    result.update(gate_counters)
     return result
 
 
