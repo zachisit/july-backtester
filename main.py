@@ -95,18 +95,19 @@ portfolio_data_global = None
 delisting_dates_global = None
 pit_member_masks_global = None
 intrabar_data_global = None
+split_events_global = None   # {symbol: {"events", "from"}} for as-traded whole units (#509)
 
 # --------------------------------------------------------------------
 # --- WORKER INITIALIZER FOR MULTIPROCESSING ---
 # --------------------------------------------------------------------
-def init_worker(comparison_dfs_dict, benchmark_returns_dict, dependency_map_dict, portfolio_data_for_worker, delisting_dates_for_worker=None, pit_member_masks_dict=None, intrabar_data_for_worker=None, config_for_worker=None):
+def init_worker(comparison_dfs_dict, benchmark_returns_dict, dependency_map_dict, portfolio_data_for_worker, delisting_dates_for_worker=None, pit_member_masks_dict=None, intrabar_data_for_worker=None, config_for_worker=None, split_events_for_worker=None):
     """
     Initializer for the multiprocessing pool.
     Makes comparison ticker DataFrames, benchmark returns, dependency symbol map,
     the current portfolio's data, delisting dates, optional PIT membership masks,
     and optional intraday (sub-bar) data globally available to each worker process.
     """
-    global comparison_dfs_global, benchmark_returns_global, dependency_map_global, portfolio_data_global, delisting_dates_global, pit_member_masks_global, intrabar_data_global
+    global comparison_dfs_global, benchmark_returns_global, dependency_map_global, portfolio_data_global, delisting_dates_global, pit_member_masks_global, intrabar_data_global, split_events_global
     if config_for_worker is not None:
         # Spawned workers import config.py afresh rather than inheriting CLI
         # overrides. Update the shared dict in place so helpers see the same
@@ -121,6 +122,7 @@ def init_worker(comparison_dfs_dict, benchmark_returns_dict, dependency_map_dict
     delisting_dates_global = delisting_dates_for_worker
     pit_member_masks_global = pit_member_masks_dict
     intrabar_data_global = intrabar_data_for_worker
+    split_events_global = split_events_for_worker
 
 
 def _resolve_intrabar_source(path):
@@ -382,7 +384,7 @@ def run_single_simulation(args):
     This version now uses globally initialized dataframes AND portfolio_data.
     """
     # Access ALL globally initialized data
-    global comparison_dfs_global, benchmark_returns_global, dependency_map_global, portfolio_data_global, delisting_dates_global, pit_member_masks_global, intrabar_data_global
+    global comparison_dfs_global, benchmark_returns_global, dependency_map_global, portfolio_data_global, delisting_dates_global, pit_member_masks_global, intrabar_data_global, split_events_global
 
     # 1. Unpack the arguments. `portfolio_data` has been REMOVED from the tuple.
     portfolio_name, name, logic_func, dependencies, stop_config, \
@@ -476,6 +478,7 @@ def run_single_simulation(args):
             intrabar_data=intrabar_data_global,
             start_date=CONFIG["start_date"],
             signal_aux=signal_aux or None,
+            split_events=split_events_global or None,
         )
         
         # Zero trades: run_portfolio_simulation returns None. Return a stub so the
@@ -1334,6 +1337,18 @@ def main():
             else:
                 logger.info(f"  -> No delisted symbols found (or provider doesn't support delisting data).")
 
+        # --- SPLIT HISTORY (whole-share sizing on as-traded prices, #509) ---
+        split_events = {}
+        from helpers.split_events import get_split_events, needs_split_events
+        if needs_split_events(CONFIG):
+            try:
+                split_events = get_split_events(list(portfolio_data), CONFIG)
+            except (OSError, ValueError) as _sp_err:
+                logger.warning(f"  -> Split history unavailable ({_sp_err}); fixed_risk floors whole "
+                               f"shares on split-adjusted prices (#509)")
+            logger.info(f"  -> Split history for {len(split_events)} of {len(portfolio_data)} symbols "
+                        f"(fixed_risk whole shares on as-traded prices, #509)")
+
         # --- MEMBERSHIP MASKS (precomputed once per portfolio) ---
         # Build a boolean Series per symbol marking which trading dates the
         # symbol was a member of the tradeable universe.  Workers apply this
@@ -1467,7 +1482,7 @@ def main():
 
         # Pass comparison data, portfolio data, delisting dates, PIT masks, and
         # optional intraday data and the resolved runtime config at initialization.
-        init_args = (comparison_dfs, benchmark_returns, comparison_config["dependencies"], portfolio_data, delisting_dates, _pit_member_masks, _intrabar_data, dict(CONFIG))
+        init_args = (comparison_dfs, benchmark_returns, comparison_config["dependencies"], portfolio_data, delisting_dates, _pit_member_masks, _intrabar_data, dict(CONFIG), split_events)
 
         # _n_workers caps at the actual task count (not always cpu_count()): with
         # intrabar_resolution on, each worker gets its own pickled copy of the full

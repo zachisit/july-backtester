@@ -1,0 +1,239 @@
+# tests/test_asof_whole_shares_509.py
+"""Issue #509: ``fixed_risk`` floors to whole shares, but on split-ADJUSTED
+prices. A name that later reverse-splits 900:1 (1:10, 1:10, 1:9) shows a
+$27,000 bar on a day it traded at $30, so ``floor(5,000 / 27,000) = 0`` and a
+trade that happened (166 real shares) was refused -- look-ahead in trade
+selection. With the symbol's split history the floor is on whole AS-TRADED
+shares at the fill; without it the adjusted floor stays and the refusal is
+counted as ``zero_size_adjusted_scale``.
+"""
+import json
+import os
+import sys
+from unittest.mock import patch
+
+import pandas as pd
+import pytest
+
+PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+if PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, PROJECT_ROOT)
+
+from helpers import portfolio_simulations as ps
+from helpers.portfolio_simulations import run_portfolio_simulation
+
+_CFG = {
+    "slippage_pct": 0.0, "commission_per_share": 0.0, "execution_time": "open",
+    "risk_free_rate": 0.0, "htb_rate_annual": 0.0, "volume_impact_coeff": 0.0,
+    "max_pct_adv": 0.0, "position_sizing_method": "fixed_risk", "max_portfolio_heat": 1.0,
+    "risk_per_trade": 0.01, "max_position_pct": 0.05, "entry_priority": "alphabetical",
+    "exclude_open_positions": False, "include_delisted": False,
+    "gap_below_stop_on_entry": "skip", "short_margin_requirement": 0.5,
+}
+_IDX = pd.bdate_range("2024-01-01", periods=6, name="Datetime")
+_STOP = {"type": "percentage", "value": 0.05}
+# 1:10, 1:10, 1:9 after the backtest: a 900x factor (ratio = split_to / split_from).
+_LATER = [("2025-01-02", 0.1), ("2025-06-02", 0.1), ("2025-09-02", 1 / 9)]
+
+
+def _flat(px, idx=_IDX):
+    return pd.DataFrame({"Open": px, "High": px, "Low": px, "Close": px, "Volume": 1e9},
+                        index=idx)
+
+
+def _run(data, sigs, split_events=None, signal_aux=None, size_mults=None, **cfg):
+    signals = {s: pd.Series(v, index=data[s].index, dtype=float) for s, v in sigs.items()}
+    with patch.dict("helpers.portfolio_simulations.CONFIG", {**_CFG, **cfg}, clear=False):
+        return run_portfolio_simulation(
+            portfolio_data=data, signals=signals, initial_capital=100_000.0,
+            allocation_pct=0.1, spy_df=None, vix_df=None, tnx_df=None,
+            stop_config=_STOP, split_events=split_events, signal_aux=signal_aux,
+            size_mults=size_mults)
+
+
+def _diag(res, reason):
+    return (res or {}).get("sizing_diagnostics", {}).get(reason, 0)
+
+
+def _reasons(res):
+    return set((res or {}).get("sizing_diagnostics", {}))
+
+
+# --- the repro ----------------------------------------------------------------
+
+def test_without_split_history_the_adjusted_floor_refuses_and_is_counted():
+    # 5% cap of 100,000 = 5,000 notional at an adjusted 27,000: 0.185 adjusted
+    # shares -> floor 0 -> refused. That refusal is now counted.
+    res = _run({"REV": _flat(27_000.0)}, {"REV": [1, 0, 0, 0, 0, 0]})
+    assert res is None or not res["trade_log"]
+
+
+def test_split_history_floors_whole_as_traded_shares():
+    # At the as-traded $30: 5,000 / 30 = 166.67 -> 166 real shares
+    # = 166 / 900 adjusted shares.
+    res = _run({"REV": _flat(27_000.0)}, {"REV": [1, 0, 0, 0, 0, 0]},
+               split_events={"REV": {"events": _LATER, "from": None}})
+    t, = res["trade_log"]
+    assert t["Shares"] == pytest.approx(166 / 900, rel=1e-12)
+    assert t["Shares"] * 900 == pytest.approx(166.0, abs=1e-9)
+    assert "zero_size_adjusted_scale" not in _reasons(res)
+
+
+def test_zero_size_adjusted_scale_is_recorded_on_the_refusal():
+    # Two names: the reverse splitter is refused (no history) and counted; a
+    # second normal name trades so the run returns a result.
+    res = _run({"OK": _flat(50.0), "REV": _flat(27_000.0)},
+               {"OK": [1, 0, 0, 0, 0, 0], "REV": [1, 0, 0, 0, 0, 0]})
+    assert [t["Symbol"] for t in res["trade_log"]] == ["OK"]
+    assert _diag(res, "zero_size_adjusted_scale") == 1
+
+
+def test_a_name_with_no_later_splits_is_unchanged():
+    # Empty history (never split): the as-traded scale is 1, the size is the
+    # same whole-share floor as before -- 5,000 / 30 = 166.
+    base = _run({"A": _flat(30.0)}, {"A": [1, 0, 0, 0, 0, 0]})
+    hist = _run({"A": _flat(30.0)}, {"A": [1, 0, 0, 0, 0, 0]},
+                split_events={"A": {"events": [], "from": None}})
+    assert base["trade_log"][0]["Shares"] == hist["trade_log"][0]["Shares"] == 166.0
+
+
+# --- the factor as of the fill --------------------------------------------------
+
+def test_a_split_between_the_signal_and_the_fill_uses_the_fill_factor():
+    # Signal d1, fill d2 open. A 1:10 reverse split executes ON d2 (the fill
+    # bar), so the fill already trades on the post-split basis: the adjusted
+    # 300 is the as-traded 300 -> 5,000 / 300 = 16 shares. Taking the factor at
+    # the signal bar would have used the d2 split too: 5,000 / 30 -> 166 / 10.
+    res = _run({"R": _flat(300.0)}, {"R": [0, 1, 0, 0, 0, 0]},
+               split_events={"R": {"events": [(str(_IDX[2].date()), 0.1)], "from": None}})
+    t, = res["trade_log"]
+    assert t["EntryDate"][:10] == str(_IDX[2].date())
+    assert t["Shares"] == 16.0
+
+
+def test_history_usable_only_from_its_start_date():
+    # known_since_coverage-style history: usable for fills on/after "from".
+    late = {"REV": {"events": _LATER, "from": "2030-01-01"}}
+    res = _run({"OK": _flat(50.0), "REV": _flat(27_000.0)},
+               {"OK": [1, 0, 0, 0, 0, 0], "REV": [1, 0, 0, 0, 0, 0]}, split_events=late)
+    assert [t["Symbol"] for t in res["trade_log"]] == ["OK"]
+    assert _diag(res, "zero_size_adjusted_scale") == 1
+    early = {"REV": {"events": _LATER, "from": "2003-09-10"}}
+    res = _run({"REV": _flat(27_000.0)}, {"REV": [1, 0, 0, 0, 0, 0]}, split_events=early)
+    assert res["trade_log"][0]["Shares"] * 900 == pytest.approx(166.0)
+
+
+# --- raw_low / Low_raw cross-check ------------------------------------------------
+
+def _aux(symbol, raw_low):
+    return {symbol: pd.DataFrame({"raw_low": [raw_low] * 6}, index=_IDX)}
+
+
+def test_raw_low_alone_gives_the_as_traded_scale():
+    res = _run({"REV": _flat(27_000.0)}, {"REV": [1, 0, 0, 0, 0, 0]},
+               signal_aux=_aux("REV", 30.0))
+    assert res["trade_log"][0]["Shares"] * 900 == pytest.approx(166.0)
+
+
+def test_low_raw_column_is_read_too():
+    df = _flat(27_000.0)
+    df["Low_raw"] = 30.0
+    res = _run({"REV": df}, {"REV": [1, 0, 0, 0, 0, 0]})
+    assert res["trade_log"][0]["Shares"] * 900 == pytest.approx(166.0)
+
+
+def test_raw_low_wins_a_conflict_and_it_is_counted():
+    # The history says 900x, the strategy's raw print says 90x (raw 300): the
+    # print wins -> 5,000 / 300 = 16 real shares = 16 / 90 adjusted.
+    res = _run({"REV": _flat(27_000.0)}, {"REV": [1, 0, 0, 0, 0, 0]},
+               split_events={"REV": {"events": _LATER, "from": None}},
+               signal_aux=_aux("REV", 300.0))
+    assert res["trade_log"][0]["Shares"] * 90 == pytest.approx(16.0)
+    assert _diag(res, "split_factor_conflict") == 1
+
+
+def test_a_dividend_sized_gap_is_not_a_conflict():
+    # Total-return corpus: raw / (adjusted x split factor) is a dividend factor
+    # (> 1). 900x splits and a 1.2 dividend factor: raw = 30 * 1.2 = 36.
+    res = _run({"REV": _flat(27_000.0)}, {"REV": [1, 0, 0, 0, 0, 0]},
+               split_events={"REV": {"events": _LATER, "from": None}},
+               signal_aux=_aux("REV", 36.0))
+    assert "split_factor_conflict" not in _reasons(res)
+    # The print is the exact ratio: 5,000 / 36 = 138 real shares.
+    assert res["trade_log"][0]["Shares"] * 750 == pytest.approx(138.0)
+
+
+# --- the shared whole-unit helper: cash clamp (#536) and the short leg ----------------
+
+@pytest.mark.parametrize("signal", [1, -2], ids=["long", "short"])
+def test_cash_clamp_floors_whole_as_traded_shares(signal):
+    # AAA (sized at half the book via size_mults) leaves 50,000 of buying
+    # power. REV is sized to the whole book (3,333 real shares at $30), so the
+    # cash clamp binds: 50,000 / 30 = 1,666.67 -> 1,666 real shares, not the
+    # adjusted floor(50,000 / 27,000) = 1 adjusted share (900 real).
+    half = {"AAA": pd.Series(0.5, index=_IDX)}
+    res = _run({"AAA": _flat(50.0), "REV": _flat(27_000.0)},
+               # Same side: short entries run before long ones, so AAA must
+               # take its half of the book on REV's leg.
+               {"AAA": [signal, 0, 0, 0, 0, 0], "REV": [signal, 0, 0, 0, 0, 0]},
+               split_events={"REV": {"events": _LATER, "from": None}}, size_mults=half,
+               max_position_pct=1.0, risk_per_trade=1.0, short_margin_requirement=1.0)
+    rev = next(t for t in res["trade_log"] if t["Symbol"] == "REV")
+    assert rev["Shares"] * 900 == pytest.approx(1666.0)
+    assert res["sizing_diagnostics"].get("clamped_by_cash", 0) >= 1
+
+
+def test_short_leg_floors_whole_as_traded_shares():
+    res = _run({"REV": _flat(27_000.0)}, {"REV": [-2, 0, 0, 0, 0, 0]},
+               split_events={"REV": {"events": _LATER, "from": None}})
+    t, = res["trade_log"]
+    assert t["Trade"].startswith("Short")
+    assert t["Shares"] * 900 == pytest.approx(166.0)
+
+
+def test_short_leg_without_history_is_refused_and_counted():
+    res = _run({"OK": _flat(50.0), "REV": _flat(27_000.0)},
+               {"OK": [1, 0, 0, 0, 0, 0], "REV": [-2, 0, 0, 0, 0, 0]})
+    assert [t["Symbol"] for t in res["trade_log"]] == ["OK"]
+    assert _diag(res, "zero_size_adjusted_scale") == 1
+
+
+def test_helpers_are_identity_at_scale_one():
+    from types import SimpleNamespace
+    eq = SimpleNamespace(integer_units=False)
+    fut = SimpleNamespace(integer_units=True)
+    for scale in (None, 1.0):
+        assert ps._clamp_units(3.7, True, scale) == 3.0
+        assert ps._clamp_units(3.7, False, scale) == 3.7
+        assert ps._unit_step(scale) == 1.0
+        assert ps._round_units_traded(fut, 3.7, scale) == 3.0
+        assert ps._round_units_traded(eq, 3.7, scale) == 3.7
+    assert ps._clamp_units(3.7037, True, 900.0) == pytest.approx(3333 / 900)
+    assert ps._unit_step(900.0) == pytest.approx(1 / 900)
+    assert ps._round_units_traded(fut, 0.5, 10.0) == pytest.approx(0.5)
+    assert ps._round_units_traded(eq, 0.5, 10.0) == 0.5
+
+
+def test_as_traded_scale_rules():
+    t = pd.Timestamp
+    ev = {"events": _LATER, "from": None}
+    assert ps._as_traded_scale(ev, t("2024-06-03"))[0] == pytest.approx(900.0)
+    assert ps._as_traded_scale(ev, t("2025-01-02"))[0] == pytest.approx(90.0)   # ON the ex day: priced in
+    assert ps._as_traded_scale({"events": _LATER, "from": "2025-01-01"}, t("2024-06-03")) == (None, False)
+    assert ps._as_traded_scale(None, t("2024-06-03")) == (None, False)
+    # raw print bridged by a split between the signal and the fill
+    s, c = ps._as_traded_scale(ev, t("2025-01-02"), raw_scale_at_signal=900.0,
+                               signal_day=t("2024-12-31"))
+    assert s == pytest.approx(90.0) and c is False
+
+
+@pytest.mark.parametrize("signal", [1, -2], ids=["long", "short"])
+def test_minimum_size_is_measured_in_as_traded_shares(signal):
+    # 10,000x of later reverse splits: 5 real shares at $1,000 (5% cap of
+    # 100,000) are 0.0005 adjusted shares -- under the 0.001 minimum on the
+    # adjusted scale, but a real 5-share order.
+    big = [("2025-01-02", 0.01), ("2025-06-02", 0.01)]
+    res = _run({"X": _flat(10_000_000.0)}, {"X": [signal, 0, 0, 0, 0, 0]},
+               split_events={"X": {"events": big, "from": None}})
+    t, = res["trade_log"]
+    assert t["Shares"] * 10_000 == pytest.approx(5.0)

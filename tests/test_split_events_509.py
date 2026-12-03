@@ -1,0 +1,184 @@
+# tests/test_split_events_509.py
+"""Where #509's split history comes from: the corpus ``_splits.json`` (parquet
+runs) or Polygon's split reference (Polygon runs, cached). No network."""
+import json
+import os
+import sys
+import time
+
+import pandas as pd
+import pytest
+
+PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+if PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, PROJECT_ROOT)
+
+from helpers import split_events as se
+from services import polygon_service as poly
+
+
+def _corpus(tmp_path, doc=None, stems=("AAA", "BBB", "CCC", "WB-200812")):
+    for stem in stems:
+        pd.DataFrame({"Open": [1.0], "High": [1.0], "Low": [1.0], "Close": [1.0], "Volume": [1.0]},
+                     index=pd.DatetimeIndex(["2024-01-02"], tz="UTC")).to_parquet(
+            tmp_path / f"{stem}.parquet")
+    if doc is not None:
+        (tmp_path / "_splits.json").write_text(json.dumps(doc))
+    return str(tmp_path)
+
+
+_DOC = {
+    "version": 1, "through": "2026-12-03",
+    "known": ["AAA", "WB-200812"],
+    "coverage_start": "2003-09-10", "known_since_coverage": ["BBB"],
+    "files": {"AAA": {"events": [{"ex": "2025-01-02", "split_from": 10, "split_to": 1}]},
+              "BBB": {"events": [{"ex": "2014-06-09", "split_from": 1, "split_to": 7}]}},
+}
+
+
+def test_corpus_known_since_coverage_and_unknown(tmp_path):
+    d = _corpus(tmp_path, _DOC)
+    out = se.corpus_split_events(["AAA", "BBB", "CCC", "WB-200812"], d)
+    assert out["AAA"] == {"events": [("2025-01-02", 0.1)], "from": None}
+    assert out["BBB"] == {"events": [("2014-06-09", 7.0)], "from": "2003-09-10"}
+    assert out["WB-200812"] == {"events": [], "from": None}        # known, never split
+    assert "CCC" not in out                                      # unverified: no history
+
+
+def test_corpus_symbols_resolve_to_their_file(tmp_path):
+    d = _corpus(tmp_path, _DOC)
+    assert se.corpus_split_events(["aaa"], d)["aaa"]["events"] == [("2025-01-02", 0.1)]
+
+
+def test_corpus_file_without_known_treats_every_security_as_known(tmp_path):
+    doc = {k: v for k, v in _DOC.items() if k not in ("known", "known_since_coverage", "coverage_start")}
+    out = se.corpus_split_events(["AAA", "CCC"], _corpus(tmp_path, doc))
+    assert out["CCC"] == {"events": [], "from": None}
+
+
+def test_corpus_missing_file_is_empty_and_warns(tmp_path, caplog):
+    out = se.corpus_split_events(["AAA"], _corpus(tmp_path))
+    assert out == {}
+    assert "zero_size_adjusted_scale" in caplog.text
+
+
+@pytest.mark.parametrize("bad", [
+    {"known_since_coverage": "BBB"},
+    {"known_since_coverage": ["BBB"], "coverage_start": "2003-9-10"},
+    {"known_since_coverage": ["BBB"], "coverage_start": None},
+])
+def test_corpus_bad_coverage_fields_raise(tmp_path, bad):
+    with pytest.raises(ValueError):
+        se.corpus_split_events(["AAA"], _corpus(tmp_path, {**_DOC, **bad}))
+
+
+def test_only_fixed_risk_runs_fetch(tmp_path, monkeypatch):
+    calls = []
+    monkeypatch.setattr(se, "corpus_split_events", lambda *a: calls.append(a) or {"X": 1})
+    monkeypatch.setattr(se, "polygon_split_events", lambda *a: calls.append(a) or {"Y": 1})
+    base = {"data_provider": "parquet", "parquet_data_dir": str(tmp_path)}
+    assert se.get_split_events(["X"], {**base, "position_sizing_method": "fixed"}) == {}
+    assert se.get_split_events(["X"], {**base, "position_sizing_method": "fixed_risk"}) == {"X": 1}
+    pol = {"data_provider": "polygon", "position_sizing_method": "fixed_risk"}
+    assert se.get_split_events(["Y"], {**pol, "price_adjustment": "total_return"}) == {"Y": 1}
+    # Unadjusted Polygon bars are already as-traded; other providers have no source.
+    assert se.get_split_events(["Y"], {**pol, "price_adjustment": "none"}) == {}
+    assert se.get_split_events(["Y"], {"data_provider": "yahoo", "position_sizing_method": "fixed_risk"}) == {}
+    assert len(calls) == 2
+
+
+def test_polygon_events_start_at_coverage_and_skip_failures(monkeypatch):
+    monkeypatch.setattr(poly, "get_splits", lambda s, c=None: None if s == "BAD" else [("2020-08-31", 4.0)])
+    out = se.polygon_split_events(["AAPL", "BAD"], {})
+    assert out == {"AAPL": {"events": [("2020-08-31", 4.0)], "from": se.POLYGON_COVERAGE_START}}
+
+
+# --- services.polygon_service.get_splits -----------------------------------------
+
+class _Resp:
+    def __init__(self, body, status=200):
+        self.body, self.status_code = body, status
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            import requests
+            raise requests.exceptions.HTTPError(f"{self.status_code} for url ...?apiKey=SECRET123")
+
+    def json(self):
+        return self.body
+
+
+@pytest.fixture
+def cache_dir(tmp_path, monkeypatch):
+    import helpers.caching as caching
+    monkeypatch.setattr(caching, "CACHE_DIR", str(tmp_path))
+    monkeypatch.setenv("POLYGON_API_KEY", "SECRET123")
+    return tmp_path
+
+
+def test_get_splits_paginates_and_caches(cache_dir, monkeypatch):
+    pages = [
+        {"results": [{"execution_date": "2014-06-09", "split_from": 1, "split_to": 7}],
+         "next_url": "https://api.polygon.io/v3/reference/splits?cursor=2"},
+        {"results": [{"execution_date": "2020-08-31", "split_from": 1, "split_to": 4},
+                     {"execution_date": "2000-06-21", "split_from": 1, "split_to": 2}]},
+    ]
+    calls = []
+
+    def fake_get(url, params=None, timeout=None):
+        calls.append((url, dict(params or {})))
+        return _Resp(pages[len(calls) - 1])
+    monkeypatch.setattr(poly.SESSION, "get", fake_get)
+    out = poly.get_splits("AAPL")
+    assert out == [("2000-06-21", 2.0), ("2014-06-09", 7.0), ("2020-08-31", 4.0)]
+    assert calls[0][1]["ticker"] == "AAPL" and calls[1][0].endswith("cursor=2")
+    assert all(c[1].get("apiKey") == "SECRET123" for c in calls)
+    # Cached: no second request inside the TTL.
+    assert poly.get_splits("AAPL") == out and len(calls) == 2
+
+
+def test_get_splits_cache_expires(cache_dir, monkeypatch):
+    monkeypatch.setattr(poly.SESSION, "get", lambda *a, **k: _Resp({"results": []}))
+    assert poly.get_splits("ZZZ") == []
+    path = poly._splits_cache_path("ZZZ")
+    old = time.time() - 25 * 3600
+    os.utime(path, (old, old))
+    calls = []
+    monkeypatch.setattr(poly.SESSION, "get",
+                        lambda *a, **k: calls.append(1) or _Resp({"results": []}))
+    poly.get_splits("ZZZ")
+    assert calls == [1]
+
+
+def test_get_splits_failure_is_unknown_not_cached_and_redacted(cache_dir, monkeypatch, caplog):
+    monkeypatch.setattr(poly.SESSION, "get", lambda *a, **k: _Resp({}, status=500))
+    assert poly.get_splits("FAIL") is None
+    assert not os.path.exists(poly._splits_cache_path("FAIL"))
+    assert "SECRET123" not in caplog.text and "apiKey=***" in caplog.text
+
+
+def test_get_splits_without_a_key_is_unknown(cache_dir, monkeypatch):
+    monkeypatch.delenv("POLYGON_API_KEY")
+    monkeypatch.setattr(poly.SESSION, "get", lambda *a, **k: pytest.fail("no request without a key"))
+    assert poly.get_splits("NOKEY") is None
+
+
+# --- main.py wiring ------------------------------------------------------------------
+
+def test_init_worker_carries_split_events():
+    import main
+    ev = {"X": {"events": [], "from": None}}
+    main.init_worker({}, {}, {}, {"X": None}, split_events_for_worker=ev)
+    assert main.split_events_global is ev
+    main.init_worker({}, {}, {}, {"X": None})
+    assert main.split_events_global is None
+
+
+def test_get_splits_reads_a_legacy_unguarded_cache_name(cache_dir, monkeypatch):
+    # A reserved-name symbol cached under its bare spelling is still a hit
+    # (the read goes through resolve_existing, like every read path).
+    d = cache_dir / "splits"
+    d.mkdir()
+    (d / "CON.json").write_text('[["2020-01-02", 0.5]]')
+    monkeypatch.setattr(poly.SESSION, "get", lambda *a, **k: pytest.fail("cache hit expected"))
+    assert poly.get_splits("CON") == [("2020-01-02", 0.5)]

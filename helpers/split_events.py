@@ -1,0 +1,130 @@
+"""Per-symbol split history for as-traded whole-unit sizing (#509).
+
+The engine prices every bar on the split-adjusted series. ``fixed_risk`` (and
+any integer-unit instrument) floors its size to whole units, and on adjusted
+prices that floor is look-ahead: a name that later reverse-splits 900:1 shows
+a $27,000 bar on a day it traded at $30, so ``floor(5,000 / 27,000) = 0`` and a
+trade that happened (166 real shares) is refused. With the symbol's split
+history the engine floors whole AS-TRADED shares instead
+(``portfolio_simulations._as_traded_scale``).
+
+Sources, by ``data_provider``:
+
+* ``parquet`` -- the corpus side file ``_splits.json`` (written by the data
+  repo's ``scripts/split_history.py``; read with #538's
+  :func:`helpers.rule_based_universe.load_corpus_splits`). A security in
+  ``known`` gets its events for every fill; one in ``known_since_coverage`` only
+  for fills on/after ``coverage_start`` (its earlier splits may be missing). Any
+  other security gets none.
+* ``polygon`` with ``price_adjustment="total_return"`` (Polygon's
+  ``adjusted=true`` bars) -- Polygon's ``/v3/reference/splits`` per symbol,
+  cached with the price cache's TTL (:func:`services.polygon_service.get_splits`).
+  Usable for fills on/after :data:`POLYGON_COVERAGE_START`, where Polygon's
+  split record becomes complete.
+* anything else (unadjusted Polygon bars are already as-traded; yahoo / csv /
+  norgate have no source here) -- none.
+
+A symbol without events keeps the adjusted floor; a refusal that causes is
+counted as ``zero_size_adjusted_scale`` in the run's sizing diagnostics.
+
+Only fetched when the run sizes in whole units (``fixed_risk``): other methods
+never floor, so the lookup would cost API calls for nothing.
+"""
+from __future__ import annotations
+
+import json
+import logging
+import os
+
+logger = logging.getLogger(__name__)
+
+#: Polygon's split reference is complete from here (dense from 2003; its
+#: grouped daily bars start 2003-09-10). The data repo's writer uses the same date.
+POLYGON_COVERAGE_START = "2003-09-10"
+
+
+def needs_split_events(config: dict) -> bool:
+    """True when the run floors its size to whole units (#509)."""
+    return str(config.get("position_sizing_method", "fixed")).strip().lower() == "fixed_risk"
+
+
+def get_split_events(symbols, config: dict) -> dict:
+    """``{symbol: {"events": [(ex, ratio), ...], "from": day | None}}`` for the
+    symbols with a usable split history (see the module docstring)."""
+    if not needs_split_events(config):
+        return {}
+    provider = str(config.get("data_provider", "polygon")).strip().lower()
+    if provider == "parquet":
+        from helpers.rule_based_universe import resolve_parquet_dir
+        return corpus_split_events(symbols, resolve_parquet_dir(config))
+    if provider == "polygon" and config.get("price_adjustment", "total_return") == "total_return":
+        return polygon_split_events(symbols, config)
+    return {}
+
+
+def _coverage_fields(path: str):
+    """``(coverage_start | None, frozenset(known_since_coverage))``, validated
+    like the rest of the file (strict dates, string IDs)."""
+    from helpers.rule_based_universe import _parse_split_date
+
+    with open(path, encoding="utf-8") as fh:
+        raw = json.load(fh)
+    ids = raw.get("known_since_coverage") or []
+    if not isinstance(ids, list) or any(not isinstance(s, str) or not s.strip() for s in ids):
+        raise ValueError(f"{path}: 'known_since_coverage' must be an array of security-ID strings")
+    if not ids:
+        return None, frozenset()
+    start = _parse_split_date(raw.get("coverage_start"), path, "coverage_start")
+    return start.strftime("%Y-%m-%d"), frozenset(ids)
+
+
+def corpus_split_events(symbols, data_dir: str) -> dict:
+    """Events from the corpus ``_splits.json``, keyed by the run's symbols."""
+    from helpers.rule_based_universe import SPLITS_FILE, load_corpus_splits
+    from services.parquet_service import _find_parquet
+
+    path = os.path.join(data_dir, SPLITS_FILE)
+    if not os.path.exists(path):
+        logger.warning("fixed_risk whole-share sizing: no %s in %s, so shares are floored on "
+                       "split-adjusted prices (names that later reverse-split can be refused; "
+                       "counted as zero_size_adjusted_scale, #509)", SPLITS_FILE, data_dir)
+        return {}
+    events, known = load_corpus_splits(data_dir)
+    coverage_start, since_cov = _coverage_fields(path)
+    # Security IDs compared case-insensitively: the parquet lookup is, and on a
+    # case-insensitive filesystem it hands back the spelling it was asked for.
+    ev_u = {k.upper(): v for k, v in events.items()}
+    known_u = None if known is None else {k.upper() for k in known}
+    since_u = {k.upper() for k in since_cov}
+    out, missing = {}, 0
+    for sym in symbols:
+        found = _find_parquet(sym, data_dir)
+        sid = (os.path.splitext(os.path.basename(found))[0] if found else str(sym)).upper()
+        if known_u is None or sid in known_u:
+            out[sym] = {"events": ev_u.get(sid, []), "from": None}
+        elif sid in since_u:
+            out[sym] = {"events": ev_u.get(sid, []), "from": coverage_start}
+        else:
+            missing += 1
+    if missing:
+        logger.info("split history: %d of %d symbols have no verified history in %s; they "
+                    "keep the adjusted whole-share floor (#509)", missing, len(symbols), SPLITS_FILE)
+    return out
+
+
+def polygon_split_events(symbols, config: dict) -> dict:
+    """Events from Polygon's split reference (cached per symbol)."""
+    from services.polygon_service import get_splits
+
+    out, failed = {}, []
+    for sym in symbols:
+        events = get_splits(sym, config)
+        if events is None:
+            failed.append(sym)
+            continue
+        out[sym] = {"events": events, "from": POLYGON_COVERAGE_START}
+    if failed:
+        logger.warning("split history unavailable for %d symbol(s) (%s%s); they keep the "
+                       "adjusted whole-share floor (#509)", len(failed), ", ".join(failed[:5]),
+                       "..." if len(failed) > 5 else "")
+    return out

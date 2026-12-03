@@ -37,11 +37,75 @@ def _whole_units(inst, sizing_method):
     return bool(inst.integer_units) or sizing_method == "fixed_risk"
 
 
-def _clamp_units(units, whole):
+def _clamp_units(units, whole, scale=None):
     """Floor a cash-clamped count to whole units when ``whole``. The 1e-9
     matches ``_fixed_risk``'s tolerance so ``3 * p / p`` stays 3; any float
-    overshoot is removed by the caller's one-unit step-down."""
-    return float(max(0.0, np.floor(units + 1e-9))) if whole else units
+    overshoot is removed by the caller's one-unit step-down.
+
+    ``scale`` is as-traded units per adjusted unit at the fill (#509; ``None``
+    or 1.0 = the adjusted scale). Whole means whole AS-TRADED shares: a name
+    that later reverse-split 900:1 holds 166 real shares in 0.184 adjusted ones.
+    """
+    if not whole:
+        return units
+    if scale is not None and scale > 0 and scale != 1.0:
+        return float(max(0.0, np.floor(units * scale + 1e-9))) / scale
+    return float(max(0.0, np.floor(units + 1e-9)))
+
+
+def _unit_step(scale=None):
+    """One whole as-traded unit, in adjusted units (the whole-unit step-down, #509)."""
+    return 1.0 / scale if (scale is not None and scale > 0 and scale != 1.0) else 1.0
+
+
+def _round_units_traded(inst, units, scale=None):
+    """``instruments.round_units`` (integer-unit floor, #530/#525) on the
+    as-traded scale (#509). Identity for fractional-unit instruments."""
+    if inst.integer_units and scale is not None and scale > 0 and scale != 1.0:
+        return _inst.round_units(inst, units * scale) / scale
+    return _inst.round_units(inst, units)
+
+
+def _as_traded_scale(events_entry, fill_day, raw_scale_at_signal=None, signal_day=None):
+    """As-traded units per adjusted unit at ``fill_day`` (#509), or ``None``.
+
+    ``events_entry`` = ``{"events": [(ex, ratio), ...], "from": day | None}``
+    (``helpers.split_events``): usable for a fill on/after ``from``. The
+    adjusted price of a bar times the product of the split ratios executed
+    AFTER it is the as-traded price, so the share scale is its inverse -- taken
+    at the FILL bar, so a split between the signal and the fill is included.
+    ``raw_scale_at_signal`` (adjusted / raw Low at the signal bar, from the
+    strategy's ``raw_low`` or a ``Low_raw`` column) is an observed print: the
+    exact share ratio, dividend adjustment included, which the events (splits
+    only) cannot give. When present it is used, bridged to the fill by any
+    events between the two bars; the events only cross-check it. ``conflict``
+    flags a disagreement no dividend factor explains (outside [1/1.5, 1.03]).
+    Returns ``(scale, conflict)``.
+    """
+    from helpers.corporate_actions import ADJUSTED_TO_TODAY, split_adjustment_factor
+
+    def _f(day):
+        return split_adjustment_factor(events_entry["events"], day,
+                                       price_adjustment=ADJUSTED_TO_TODAY)
+    usable = (events_entry is not None
+              and (events_entry.get("from") is None or fill_day >= pd.Timestamp(events_entry["from"])))
+    conflict = False
+    if raw_scale_at_signal is not None and raw_scale_at_signal > 0:
+        scale = raw_scale_at_signal
+        if events_entry is not None and signal_day is not None:
+            # Events between the signal and the fill (none -> 1.0): the scale is
+            # 1 / factor, so it moves by factor(signal) / factor(fill).
+            scale = scale * _f(signal_day) / _f(fill_day)
+            if usable:
+                # raw / events = 1 / dividend factor on a total-return corpus:
+                # (1/1.5, 1]. A split-sized gap is a conflict; the print wins.
+                r = raw_scale_at_signal * _f(signal_day)
+                conflict = not (1 / 1.5 <= r <= 1.03)
+        return scale, conflict
+    if usable:
+        f = _f(fill_day)
+        return (1.0 / f if f > 0 else None), False
+    return None, False
 
 
 def _equity_contribution(inst, pos, close, side="long"):
@@ -403,7 +467,7 @@ def _is_entry_bar(signals, edge_masks, symbol, sig_date, entry_value):
     return bool(_sym_masks[entry_value].loc[sig_date])
 
 
-def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocation_pct, spy_df, vix_df, tnx_df, stop_config, size_mults=None, delisting_dates=None, intrabar_data=None, start_date=None, signal_aux=None, _shadow=False):
+def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocation_pct, spy_df, vix_df, tnx_df, stop_config, size_mults=None, delisting_dates=None, intrabar_data=None, start_date=None, signal_aux=None, _shadow=False, split_events=None):
     """
     Runs a portfolio simulation with integrated stop-loss handling and logs
     a rich set of features for each trade for future machine learning analysis.
@@ -423,6 +487,12 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
         UNADJUSTED low, for the ``signal_bar_low`` stop, #501) and
         ``entry_score`` (score-based entry priority, #500). Only values at the
         signal bar are read.
+    split_events : dict[str, dict], optional
+        ``{symbol: {"events": [(ex, ratio), ...], "from": "YYYY-MM-DD" | None}}``
+        from :mod:`helpers.split_events` (#509): the symbol's split history, usable
+        for fills on/after ``from``. Whole-unit sizing (``fixed_risk``, integer-
+        unit instruments) floors on AS-TRADED units at the fill with it, instead
+        of on the split-adjusted count. ``None`` keeps the adjusted floor.
     """
     from helpers.timeframe_utils import get_bars_per_year, get_bars_per_day_exact
 
@@ -877,6 +947,38 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
             return np.nan
         v = aux.at[at_date, column]
         return v if pd.notna(v) else np.nan
+
+    _split_conflict_warned = set()
+
+    def _entry_scale(symbol, df, signal_date, fill_date):
+        """As-traded units per adjusted unit for an entry filling on ``fill_date``
+        (#509), or ``None`` when no as-traded price is known. Sources: the
+        strategy's raw Low at the signal bar (``raw_low`` / ``Low_raw``, which
+        wins) and the symbol's split history (``split_events``)."""
+        raw_scale = None
+        if pd.notna(signal_date) and signal_date in df.index:
+            _rl = _aux_value(symbol, signal_date, 'raw_low')
+            if pd.isna(_rl):
+                for _c in ('Low_raw', 'raw_low'):
+                    if _c in df.columns:
+                        _rl = df.at[signal_date, _c]
+                        break
+            _al = df.at[signal_date, 'Low'] if 'Low' in df.columns else np.nan
+            if pd.notna(_rl) and pd.notna(_al) and _rl > 0 and _al > 0:
+                raw_scale = float(_al) / float(_rl)
+        entry = split_events.get(symbol) if split_events else None
+        if raw_scale is None and entry is None:
+            return None
+        scale, conflict = _as_traded_scale(
+            entry, fill_date, raw_scale, signal_date if pd.notna(signal_date) else None)
+        if conflict:
+            _sizing_diag.record("split_factor_conflict", symbol)
+            if symbol not in _split_conflict_warned:
+                _split_conflict_warned.add(symbol)
+                logger.warning("%s: raw_low/Low_raw and the split history disagree on the "
+                               "as-traded scale at %s; using the raw price (#509)",
+                               symbol, signal_date)
+        return scale
 
     def _signal_bar_low_level(symbol, df, signal_date):
         """Initial stop for ``{"type": "signal_bar_low", "offset": 0.01}`` (#501).
@@ -1882,6 +1984,11 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                     "point_value": inst_se.point_value,
                     "margined": inst_se.margin_mode == _inst.INITIAL_MARGIN,
                 }
+                # As-traded whole units at the fill (#509), as on the long leg.
+                _s_scale = (_entry_scale(symbol, df_se, sig_date, date)
+                            if _whole_units(inst_se, _s_eq_sizing_method) else None)
+                if _s_eq_sizing_method == "fixed_risk":
+                    _s_sizing_kwargs_base["unit_scale"] = _s_scale
                 # kelly's inputs, from the same builder the long path uses. The
                 # method was DISPATCHED on both short legs but never SUPPLIED,
                 # so it degraded to fixed allocation on every short past ten
@@ -2263,11 +2370,11 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                     _s_whole = _whole_units(inst_se, _s_eq_sizing_method)
                     _s_cash_whole = False   # cash bound under the whole-unit rule
                     if _s_bp / _s_unit_budget < shares:
-                        shares = _clamp_units(_s_bp / _s_unit_budget, _s_whole)
+                        shares = _clamp_units(_s_bp / _s_unit_budget, _s_whole, _s_scale)
                         _s_cash_whole = _s_whole
                     while (shares > 0 and shares * _s_budget_price
                            + _inst.commission(inst_se, shares) > _s_bp):
-                        shares = ((shares - 1.0) if _s_whole
+                        shares = ((shares - _unit_step(_s_scale)) if _s_whole
                                   else float(np.nextafter(shares, 0.0)))
                     if shares <= 0:
                         _cand(symbol, "short", sig_date, False,
@@ -2290,7 +2397,7 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                                 # count whole through the ADV cut; 0 whole
                                 # units is an ADV refusal (mirror of long).
                                 if _s_cash_whole:
-                                    _s_max_shares = _clamp_units(_s_max_shares, True)
+                                    _s_max_shares = _clamp_units(_s_max_shares, True, _s_scale)
                                     if _s_max_shares <= 0:
                                         _cand(symbol, "short", sig_date, False, "adv")
                                         continue
@@ -2312,9 +2419,9 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                     # clamp and ADV cap, as the long path rounds after its cap
                     # (#525). Flooring only shrinks the size, so it still fits;
                     # identity for fractional units (QA on #530).
-                    shares = _inst.round_units(inst_se, shares)
+                    shares = _round_units_traded(inst_se, shares, _s_scale)
                     # Match the cash-long minimum meaningful equity size.
-                    if shares <= 0.001:
+                    if shares * (_s_scale or 1.0) <= 0.001:
                         _cand(symbol, "short", sig_date, False,
                               "zero_size" if _s_sized_zero else "cash")
                         continue
@@ -2518,6 +2625,12 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                     "diagnostics": _sizing_diag, "diagnostic_symbol": symbol,
                     "stop_type": stop_config.get("type", "none"),
                 }
+                # Whole units are whole AS-TRADED units (#509): the scale at the
+                # fill, only where a whole-unit rule applies.
+                _scale = (_entry_scale(symbol, df, signal_date, date)
+                          if _whole_units(instruments[symbol], sizing_method) else None)
+                if sizing_method == "fixed_risk":
+                    sizing_kwargs["unit_scale"] = _scale
 
                 # For risk_parity: derive stop_distance_pct from the configured stop so
                 # sizing uses the actual stop rather than always falling back to 3x ATR.
@@ -2864,7 +2977,7 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                         # #507: keep the method's unit rule through the clamp.
                         _cash_whole = _whole_units(inst, sizing_method)
                         shares = _clamp_units(
-                            _bp / _inst.margin_required(inst, 1, entry_price), _cash_whole)
+                            _bp / _inst.margin_required(inst, 1, entry_price), _cash_whole, _scale)
                         _sizing_diag.record("clamped_by_cash", symbol)
 
                 # --- VOLUME-BASED LIQUIDITY FILTER ---
@@ -2886,7 +2999,7 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                             # ADV refusal. ADV-only cuts keep their size.
                             if _cash_whole:
                                 max_shares_allowed = _clamp_units(
-                                    max_shares_allowed, True)
+                                    max_shares_allowed, True, _scale)
                                 if max_shares_allowed <= 0:
                                     _cand(symbol, "long", signal_date, False, "adv")
                                     continue
@@ -2904,7 +3017,7 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                         entry_impact_bps = round(impact_additional * 10000, 1)
 
                 # Integer contracts for futures; fractional shares pass through for equities.
-                shares = _inst.round_units(inst, shares)
+                shares = _round_units_traded(inst, shares, _scale)
                 if inst.integer_units and shares < 1 and not _adv_cut:
                     _sized_zero = True   # target under one contract: a size outcome, not cash
 
@@ -2962,7 +3075,7 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                         # cash can still fund a cheaper later candidate on this
                         # bar. Identity for fractional-unit methods.
                         _whole = _whole_units(inst, sizing_method)
-                        shares = (_clamp_units(_bp / _unit_cost, _whole)
+                        shares = (_clamp_units(_bp / _unit_cost, _whole, _scale)
                                   if _unit_cost > 0 else 0.0)
                         if shares <= 0:  # Cannot afford even a fraction (or one whole unit)
                             _cand(symbol, "long", signal_date, False, "cash")
@@ -2974,13 +3087,14 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                         # fits (one whole unit at a time under the whole-unit
                         # rule), rather than rejecting the entire entry or overdrawing.
                         while total_cost > _bp and shares > 0:
-                            shares = (shares - 1.0 if _whole
+                            shares = (shares - _unit_step(_scale) if _whole
                                       else float(np.nextafter(shares, 0.0)))
                             total_cost = _entry_cost(shares)
                         if shares <= 0:
                             _cand(symbol, "long", signal_date, False, "cash")
                             continue
-                    can_afford = _bp >= total_cost and shares > 0.001
+                    # The minimum meaningful size, in as-traded shares (#509).
+                    can_afford = _bp >= total_cost and shares * (_scale or 1.0) > 0.001
 
                 # Final check: Ensure we can afford the trade and it's a meaningful size
                 if not can_afford:

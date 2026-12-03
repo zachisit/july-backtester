@@ -6,6 +6,17 @@ Dates are GitHub release dates; v1.6.1 and v1.7.0, which have tags but no GitHub
 
 ### Fixes
 
+- **`fixed_risk` rounds down to whole as-traded shares, not whole split-adjusted ones** (#509). **Results change** for `fixed_risk` runs (both legs) that hold names with splits after the trade date.
+  - **The bug:** the engine prices every bar on the split-adjusted series, so a name that later reverse-splits 900:1 (1:10, 1:10, 1:9) shows a $27,000 bar on a day it traded at $30. A 5% cap of $100,000 gave `floor(5,000 / 27,000) = 0` and the entry was refused, though it would have bought 166 shares. Whether a trade happened therefore depended on corporate actions after the trade date. That's look-ahead in trade selection, and it fell mostly on names that later lost value.
+  - **The fix:** with the symbol's split history, the floor and the whole-unit cash clamp and step-down (#507/#536) round to whole as-traded shares, using the split factor as of the **fill** bar, so a split between the signal and the fill is handled. The integer-unit floor (#530) does the same, and so does the 0.001-share minimum. In the example, the entry fills 166 as-traded shares (0.1844 adjusted).
+  - **Where the split history comes from:**
+    - **Parquet runs:** the corpus `_splits.json`. A security in `known` is used for every fill; one in `known_since_coverage` only for fills on or after `coverage_start`.
+    - **Polygon runs** (`price_adjustment: "total_return"`): Polygon's split reference per symbol, cached with the price cache's 24h TTL, for fills from 2003-09-10.
+    - It's fetched only for `fixed_risk` runs.
+  - **A strategy's `raw_low` / `Low_raw`** at the signal bar is the exact as-traded ratio, dividends included, so it's used when present. A disagreement with the split history that no dividend factor explains is counted as `split_factor_conflict`.
+  - **Without a split history** the adjusted floor is unchanged. A refusal it causes is now counted as `zero_size_adjusted_scale` in the run's sizing diagnostics.
+  - **What doesn't change:** names with no later splits, every other sizing method, and every non-`fixed_risk` run. Golden master unchanged.
+
 - **A broken rotation `regime_gate` is visible in the result** (#533). With a `regime_gate` supplied, the result carries `regime_gate_errors`: gate evaluations on which the gate raised or returned a missing scalar (NaN, `pd.NA`, `None`, `NaT`) or a non-scalar (a Series, an array, a list). Each logs one warning. Under `rotation.gate_cadence="daily"` (#491) every evaluated bar is counted, and only the first unusable return and the first exception are logged. Verdicts are unchanged: the gate still decides by `bool()` and fails open on an exception, and ints and other scalars are verdicts, not errors (`0` still closes). Trades and equity curves are byte-identical to before. A gated run with no trades still returns `None`, but now logs its gate counters (`regime_gate_errors` and/or the `entry_gate_*` keys) once at WARNING, attached to the record as `rotation_gate_counters`. With idle cash earning a return (`rotation.cash_rate_annual` / `cash_sweep_symbol`, #516) a no-trade run returns its cash-only result instead, and the counters are in that result.
 
 ## [1.17.0] — 2026-11-30

@@ -243,3 +243,69 @@ def get_last_n_bars(symbol, n_bars, config):
     except requests.exceptions.RequestException as e:
         logger.error(f"Polygon HTTP ERROR for last N bars on '{symbol}': {_redact(e)}")
         return None
+
+# --- Split history (#509) ----------------------------------------------------
+SPLITS_CACHE_SUBDIR = "splits"
+
+
+def _splits_cache_dir():
+    from helpers.caching import CACHE_DIR
+    return os.path.join(CACHE_DIR, SPLITS_CACHE_SUBDIR)
+
+
+def _splits_cache_path(symbol):
+    """Where a split list is WRITTEN (the guarded spelling)."""
+    from helpers.filename_utils import sanitize_symbol_for_filename
+    return os.path.join(_splits_cache_dir(), f"{sanitize_symbol_for_filename(symbol)}.json")
+
+
+def get_splits(symbol, config=None):
+    """``[(ex_date, ratio), ...]`` for ``symbol`` from Polygon's
+    ``/v3/reference/splits`` (``ratio = split_to / split_from``, the shape
+    ``helpers.corporate_actions.split_adjustment_factor`` takes), or ``None``
+    when the lookup failed -- unknown, which is not the same as "never split".
+
+    Cached as JSON under ``data_cache/splits/`` with the price cache's TTL
+    (``helpers.caching.CACHE_TTL_HOURS``); a failed lookup is not cached.
+    """
+    from helpers.caching import CACHE_TTL_HOURS
+
+    from helpers.filename_utils import resolve_existing
+
+    # READ through resolve_existing, the one read-path entry point (every
+    # spelling, CON / PRN included).
+    cached = resolve_existing(_splits_cache_dir(), symbol, template="{name}.json")
+    try:
+        if cached and datetime.now() - datetime.fromtimestamp(os.path.getmtime(cached)) < timedelta(hours=CACHE_TTL_HOURS):
+            with open(cached, "rb") as fh:
+                return [(ex, float(r)) for ex, r in orjson.loads(fh.read())]
+    except (OSError, ValueError, TypeError):
+        pass
+    api_key = os.environ.get("POLYGON_API_KEY")
+    if not api_key:
+        logger.warning("POLYGON_API_KEY not set: no split history for %s", symbol)
+        return None
+    ticker = normalize_ticker(symbol, "polygon")
+    url, params, out = f"{_BASE_URL}/v3/reference/splits", {"ticker": ticker, "limit": 1000}, []
+    try:
+        while url:
+            resp = SESSION.get(url, params={**(params or {}), "apiKey": api_key}, timeout=30)
+            resp.raise_for_status()
+            body = resp.json()
+            for s in body.get("results") or []:
+                f, t = float(s["split_from"]), float(s["split_to"])
+                if f > 0 and t > 0:
+                    out.append((str(s["execution_date"])[:10], t / f))
+            url, params = body.get("next_url"), None
+    except (requests.exceptions.RequestException, ValueError, KeyError, TypeError) as err:
+        logger.warning("split history lookup failed for %s: %s", symbol, _redact(err))
+        return None
+    out.sort()
+    try:
+        dest = _splits_cache_path(symbol)
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        with open(dest, "wb") as fh:
+            fh.write(orjson.dumps(out))
+    except OSError:
+        pass
+    return out
