@@ -42,7 +42,7 @@ Public API
 run_rotation(data, rank_fn, config, *, regime_gate=None, params=None,
              entry_gate=None) -> dict | None
 run_rotation_from_config(data, config) -> dict | None   (honors rotation.enabled)
-build_rebalance_dates(data, rebalance_days) -> list[pd.Timestamp]
+build_rebalance_dates(data, rebalance_days, schedule=None) -> list[pd.Timestamp]
 WEIGHTING_SCHEMES -> dict[str, Callable]     (pluggable weighting registry)
 
 Deferred integration (finding F7)
@@ -77,20 +77,26 @@ _SHARPE_MIN_STD = 1e-12
 
 
 # ---------------------------------------------------------------------------
-# Config defaults (mirrored in config.py SECTION 30 / config_validator.KNOWN_KEYS)
+# Config defaults (mirrored in config.py SECTION 30). Only the top-level "rotation"
+# key is in config_validator.KNOWN_KEYS; its sub-keys are checked against this dict
+# by validate_rotation_config() (at config load and again in run_rotation).
 # ---------------------------------------------------------------------------
 _DEFAULT_ROTATION = {
     "enabled": False,
     "rank_strategy": None,   # name of a registered rotation plugin (used by callers)
     "top_n": 5,
     "rebalance_days": 21,    # forced rebalance interval, in trading days
+    "rebalance_schedule": None,  # None = stride of rebalance_days (legacy) | "month_end" | "quarter_end" | [dates]
     "weighting": "equal",    # key into WEIGHTING_SCHEMES
     "sell_buffer_rank": 0,    # hysteresis: keep a holding while rank <= top_n + this
     "drift_trim_pct": 0.0,    # only trim/add when |weight - target| > this fraction
+    "gate_cadence": None,     # None = regime_gate on signal dates only (legacy) | "daily" = every bar, act on changes
     # Idle-cash return (issue #516). Mutually exclusive; both off by default.
     "cash_rate_annual": 0.0,  # fixed annual rate on idle cash, compounded per trading day
     "cash_sweep_symbol": None,  # idle cash follows this instrument's close-to-close return
 }
+_GATE_CADENCES = (None, "daily")
+_GATE_KEY = "rotation.gate_cadence"
 
 # Trading days per year for the fixed cash rate — the same (1+annual)^(1/252)-1
 # convention the engine uses for the short hard-to-borrow debit.
@@ -184,6 +190,36 @@ def _over_budget(cost: float, cash: float) -> bool:
     return cost - cash > 1e-6 + 1e-9 * abs(cash)
 
 
+def validate_rotation_config(rotation_cfg) -> list[str]:
+    """Static checks on a ``config["rotation"]`` sub-dict, needing no data.
+
+    Returns warning strings for (a) sub-keys that are not in :data:`_DEFAULT_ROTATION`
+    (a typo such as ``rebalance_shedule`` would otherwise silently fall back to the
+    21-bar stride) and (b) a ``rebalance_schedule`` value that
+    :func:`build_rebalance_dates` would reject. Used by
+    ``helpers.config_validator.validate_config`` so these fail at config load,
+    including under ``--dry-run``.
+    """
+    import difflib
+    out: list[str] = []
+    if not isinstance(rotation_cfg, dict):
+        return out
+    for key in rotation_cfg:
+        if key not in _DEFAULT_ROTATION:
+            close = difflib.get_close_matches(str(key), list(_DEFAULT_ROTATION), n=1, cutoff=0.6)
+            hint = f" -- did you mean 'rotation.{close[0]}'?" if close else ""
+            out.append(f"WARNING: unrecognised rotation sub-key 'rotation.{key}'{hint}")
+    sched = rotation_cfg.get("rebalance_schedule")
+    try:
+        _check_schedule_spec(sched)
+    except ValueError as exc:
+        out.append(f"WARNING: {exc}")
+    cadence = rotation_cfg.get("gate_cadence")
+    if cadence not in _GATE_CADENCES:
+        out.append(f"WARNING: {_GATE_KEY} {cadence!r} is not recognised; use None (signal dates only) or 'daily'")
+    return out
+
+
 def get_rotation_config(config: dict) -> dict:
     """Return the ``rotation`` sub-dict merged over :data:`_DEFAULT_ROTATION`."""
     user = dict(config.get("rotation", {}) or {})
@@ -218,13 +254,89 @@ WEIGHTING_SCHEMES: dict[str, Callable] = {
 # ---------------------------------------------------------------------------
 # Rebalance calendar
 # ---------------------------------------------------------------------------
-def build_rebalance_dates(data: dict, rebalance_days: int) -> list:
-    """Every ``rebalance_days``-th trading date across the union of all symbols.
+_CALENDAR_SCHEDULES = {"month_end": (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12), "quarter_end": (3, 6, 9, 12)}
+_KEY = "rotation.rebalance_schedule"
 
-    The union of per-symbol indices is the master trading calendar; we sample it
-    at a fixed stride so the cadence is deterministic and provider-agnostic. The
-    final date is always included so the last window is not silently dropped.
+
+def _check_schedule_spec(schedule) -> None:
+    """Raise ``ValueError`` for a schedule that can never be valid, whatever the data:
+    an unknown name, a scalar date (must be a list), an empty list, or a None/NaT/
+    unparseable entry. Data-dependent problems (dates outside the data) are handled
+    in :func:`build_rebalance_dates`."""
+    if schedule is None:
+        return
+    if isinstance(schedule, str):
+        if schedule not in _CALENDAR_SCHEDULES:
+            raise ValueError(
+                f"{_KEY} {schedule!r} is not recognised; use None, "
+                f"{sorted(_CALENDAR_SCHEDULES)} or a list of dates"
+            )
+        return
+    if isinstance(schedule, (pd.Timestamp, np.datetime64)) or hasattr(schedule, "year") \
+            or not hasattr(schedule, "__iter__"):
+        raise ValueError(
+            f"{_KEY} got a single {type(schedule).__name__} ({schedule!r}); an explicit "
+            f"schedule must be a list of dates, e.g. [{str(schedule)!r}]"
+        )
+    entries = list(schedule)
+    if not entries:
+        raise ValueError(f"{_KEY} is an empty list: no rebalance would ever run (use None for the default stride)")
+    for raw in entries:
+        if raw is None:
+            raise ValueError(f"{_KEY} contains None; every entry must be a date")
+        try:
+            d = pd.Timestamp(raw)
+        except (ValueError, TypeError) as exc:
+            raise ValueError(f"{_KEY} entry {raw!r} is not a date") from exc
+        if pd.isna(d):
+            raise ValueError(f"{_KEY} contains a missing date (NaT); every entry must be a date")
+
+
+def build_rebalance_dates(data: dict, rebalance_days: int, schedule=None) -> list:
+    """Rebalance (signal) dates on the master trading calendar.
+
+    The union of per-symbol indices is the master trading calendar.
+
+    * ``schedule=None`` (default, legacy): every ``rebalance_days``-th trading
+      date, sampled at a fixed stride so the cadence is deterministic and
+      provider-agnostic. The final date is always included so the last window
+      is not silently dropped.
+    * ``schedule="month_end"`` / ``"quarter_end"``: the last trading date of each
+      calendar month / of Mar, Jun, Sep, Dec. Calendar rules suit strategies
+      whose holdings are re-formed on a calendar (index-style quarterly
+      reconstitution); a trading-day stride drifts against the calendar.
+    * ``schedule=[dates]``: explicit signal dates. An entry with no time
+      component (``"2020-03-31"``, or a Timestamp at exactly midnight) means that
+      whole calendar day and snaps to the **last bar on or before the end of that
+      day**, so on intraday data it lands on that day's final bar, matching the
+      calendar modes. An entry with a time snaps to the last bar at or before that
+      instant. Dates before the first bar are dropped and dates after the last bar
+      collapse onto the terminal bar; both are logged at WARNING. Duplicates
+      collapse and the result is sorted. ``rebalance_days`` is ignored by both
+      non-stride modes.
+
+    Return contract
+        A sorted list of calendar timestamps. **The final element may be the
+        data's terminal bar rather than a calendar period end.** If the data ends
+        mid-period, the calendar modes return that partial period's last bar (data
+        ending 2020-12-15 -> ``[..., 2020-09-30, 2020-12-15]``). Inside
+        :func:`run_rotation` a signal on the terminal bar executes nothing (there is
+        no next bar), so it is a harmless no-op there. Other consumers should drop
+        an element equal to the last bar if they need true period ends.
+
+    Calendar caveat
+        The calendar is the *union* of every symbol's index, so a single stray
+        non-session bar (e.g. a Sunday print on one symbol) becomes a trading date.
+        Calendar modes take each period's *maximum* date, so such a bar defines the
+        period end, and ``rank_fn`` is called on a date most symbols lack. Clean or
+        session-align mixed books (e.g. futures + equities) before using a calendar
+        schedule.
+
+    Raises
+        ``ValueError`` for an unknown name, a scalar date, an empty list, a
+        None/NaT/unparseable entry, or a tz-aware date on a tz-naive calendar.
     """
+    _check_schedule_spec(schedule)
     all_dates: set = set()
     for df in data.values():
         if df is not None and not df.empty:
@@ -233,11 +345,56 @@ def build_rebalance_dates(data: dict, rebalance_days: int) -> list:
     if not trading_dates:
         return []
 
-    stride = max(1, int(rebalance_days))
-    dates = trading_dates[::stride]
-    if trading_dates[-1] not in dates:
-        dates.append(trading_dates[-1])
-    return dates
+    if schedule is None:
+        stride = max(1, int(rebalance_days))
+        dates = trading_dates[::stride]
+        if trading_dates[-1] not in dates:
+            dates.append(trading_dates[-1])
+        return dates
+
+    cal = pd.DatetimeIndex(trading_dates)
+    if isinstance(schedule, str):
+        months = _CALENDAR_SCHEDULES[schedule]
+        last_of_month = pd.Series(cal, index=cal).groupby([cal.year, cal.month]).max()
+        return [d for d in last_of_month.tolist() if d.month in months]
+
+    last = cal[-1]
+    out: set = set()
+    before, after = [], []
+    for raw in schedule:
+        d = pd.Timestamp(raw)
+        if d.tz is not None and cal.tz is None:
+            raise ValueError(
+                f"{_KEY} entry {raw!r} is tz-aware but the data calendar is tz-naive; "
+                f"pass naive dates (they are read in the data's own clock)"
+            )
+        if cal.tz is not None:
+            d = d.tz_localize(cal.tz) if d.tz is None else d.tz_convert(cal.tz)
+        whole_day = d == d.normalize()
+        if whole_day:
+            # The day ends at the NEXT LOCAL MIDNIGHT. DateOffset(days=1) is calendar
+            # arithmetic, so on a tz-aware calendar it is 23 h on a spring-forward day and
+            # 25 h on a fall-back day; a fixed Timedelta(days=1) (24 h) would land on the next
+            # day's first bar or miss this day's last one (#491 re-review, C2).
+            next_midnight = d.normalize() + pd.DateOffset(days=1)
+            i = cal.searchsorted(next_midnight, side="left") - 1
+            beyond = d.normalize() > last.normalize()   # local calendar days, so DST-safe too
+        else:
+            i = cal.searchsorted(d, side="right") - 1
+            beyond = d > last
+        if i < 0:
+            before.append(str(raw))
+            continue
+        if beyond:
+            after.append(str(raw))
+        out.add(cal[i])
+    if before:
+        logger.warning("[WARNING] %s: %d date(s) before the first bar were dropped: %s", _KEY, len(before), before)
+    if after:
+        logger.warning(
+            "[WARNING] %s: %d date(s) after the last bar (%s) collapse onto the terminal bar, "
+            "where a signal executes nothing: %s", _KEY, len(after), last, after)
+    return sorted(out)
 
 
 # ---------------------------------------------------------------------------
@@ -338,8 +495,31 @@ def run_rotation(
         ``max_position_pct``, ``initial_capital``, ``allocation_per_trade``, plus
         whatever :func:`helpers.instruments.resolve_instrument` consumes.
     regime_gate : Callable, optional
-        ``regime_gate(data, rebalance_date) -> bool``. When it returns ``False``
-        the book is fully liquidated to cash for that rebalance (risk-off).
+        ``regime_gate(data, date) -> bool``, reading bars up to and including
+        ``date`` only. ``False`` means risk-off: the book is fully liquidated to
+        cash, filled at the next bar's Open. A gate that raises is logged and
+        counts as risk-on. Under the default cadence each exception is logged; under
+        ``"daily"`` the first one is logged as a warning and the rest are counted
+        (``gate_exception_count`` in the result, plus one summary line at the end).
+        When it is evaluated is set by ``rotation.gate_cadence``:
+
+        * ``None`` (default, legacy): **only on signal dates**, so
+          ``rotation.rebalance_schedule`` also sets the risk-off cadence. Under
+          ``"quarter_end"`` a gate that turns off in early April is first acted on
+          at the June quarter-end signal.
+        * ``"daily"``: on **every bar that has a next bar**, acting only on a
+          *change* of state between signal dates. On -> off: liquidate at the next
+          bar's Open (``ExitReason="Regime Off"``). Off -> on: call ``rank_fn`` on
+          the bar where the gate turned back on and re-form the book at the next
+          bar's Open (re-entry acts on the change; it does not wait for the next
+          scheduled date). No change: nothing happens, so a daily gate causes no
+          daily rebalancing or drift trims. Signal dates behave as in the default.
+          Before the first signal there is no book: state is tracked, nothing trades.
+          There is no hysteresis: a gate that flips every bar trades on every flip, so
+          the gate should debounce itself if it can flap.
+          With no ``regime_gate`` the setting has no effect.
+
+        An unknown ``gate_cadence`` raises ``ValueError`` (and warns at config load).
     params : dict, optional
         Static kwargs forwarded to ``rank_fn``.
     entry_gate : Callable, optional
@@ -359,6 +539,14 @@ def run_rotation(
 
         ``regime_gate`` takes precedence: on a rebalance where it returns
         ``False`` the book is liquidated and ``entry_gate`` is not consulted.
+
+        **When it is consulted:** once per re-formation of the book, i.e. on every
+        scheduled signal date where ``regime_gate`` is on and, under
+        ``rotation.gate_cadence="daily"``, also on the bar where ``regime_gate``
+        turns back on (off -> on), called with that bar as the date. That re-form
+        is a rebalance like any other: a closed gate blocks its new buys and
+        top-ups exactly as above. It is **not** consulted on daily monitoring
+        bars where nothing is re-formed, nor on bars where ``regime_gate`` is off.
         ``entry_gate`` must return a real bool (``bool`` or ``numpy.bool_``).
         An exception, or any other return value (NaN, ``pd.NA``, ``None``, a
         Series, an int), is a **gate error**: it logs a warning and fails open
@@ -421,6 +609,25 @@ def run_rotation(
         Pipeline-shaped result dict, or ``None`` when no trade ever closed
         (unless idle cash earns a return — then a cash-only run still returns
         its equity curve and ``cash_interest_total``, with ``Trades == 0``).
+
+    Notes
+    -----
+    Cash before the first signal: the book is formed at the first signal's fill.
+    Under the default stride the first signal is the first bar, so the book is
+    invested from bar 2. Under a calendar or explicit schedule the run **holds
+    cash until the first scheduled fill** (e.g. a ``quarter_end`` run starting
+    1 Jan is flat until the first bar after 31 Mar). That cash is
+    ``initial_capital``, plus any idle-cash return when ``cash_rate_annual`` /
+    ``cash_sweep_symbol`` is set (issue #516).
+    That flat stretch is part of the returned timeline, so it feeds CAGR, Sharpe,
+    benchmark comparisons and any WFA in-sample window. This is the intended
+    index-style semantics.
+
+    A non-default schedule that resolves to **no executable signal** (every
+    date before the first bar or on/after the final bar) logs a WARNING and
+    returns ``None``. A malformed schedule raises ``ValueError`` (see
+    :func:`build_rebalance_dates`). ``rebalance_days`` is read only by the
+    default stride; calendar and explicit schedules ignore it.
     """
     params = dict(params or {})
     rcfg = get_rotation_config(config)
@@ -428,7 +635,13 @@ def run_rotation(
     sell_buffer = max(0, int(rcfg.get("sell_buffer_rank", 0)))
     drift_trim = max(0.0, float(rcfg.get("drift_trim_pct", 0.0)))
     weighting = rcfg.get("weighting", "equal")
-    rebalance_days = int(rcfg.get("rebalance_days", 21))
+    rebalance_schedule = rcfg.get("rebalance_schedule")
+    # rebalance_days is read only in stride mode: the calendar and explicit modes ignore
+    # it, so a placeholder value there (e.g. None) must not raise (#491 re-review, C1).
+    rebalance_days = int(rcfg.get("rebalance_days", 21)) if rebalance_schedule is None else None
+    gate_cadence = rcfg.get("gate_cadence")
+    if gate_cadence not in _GATE_CADENCES:
+        raise ValueError(f"{_GATE_KEY} {gate_cadence!r} is not recognised; use None (signal dates only) or 'daily'")
     # Scale-invariant relative cap only (issue #293) — NO absolute-dollar cap.
     max_pos_pct = float(config.get("max_position_pct", 1.0))
     initial_capital = float(config.get("initial_capital", 100_000.0))
@@ -452,7 +665,23 @@ def run_rotation(
     # Per-symbol instrument metadata (tested cost/accounting primitives).
     insts = {sym: _inst.resolve_instrument(sym, config) for sym in data}
 
-    rebalance_dates = build_rebalance_dates(data, rebalance_days)
+    for msg in validate_rotation_config(config.get("rotation") or {}):
+        logger.warning("[WARNING] %s", msg.removeprefix("WARNING: "))
+
+    rebalance_dates = build_rebalance_dates(data, rebalance_days, rebalance_schedule)
+    if rebalance_schedule is not None:
+        # Checked before the empty-list return so that a schedule whose dates all fall
+        # before the first bar (build_rebalance_dates -> []) gets the same warning as an
+        # all-future one (#491 re-review, C3).
+        bars = [d for df in data.values() if df is not None and not df.empty for d in df.index]
+        last_bar = max(bars) if bars else None
+        if last_bar is not None and not any(d < last_bar for d in rebalance_dates):
+            logger.warning(
+                "[WARNING] %s=%r resolves to no executable signal: every date is before the "
+                "first bar or on/after the final bar (%s), so the run cannot trade. Returning "
+                "None; this is a schedule/config problem, not a strategy with no trades.",
+                _KEY, rebalance_schedule, last_bar)
+            return None
     if not rebalance_dates:
         return None
 
@@ -470,7 +699,7 @@ def run_rotation(
     snapshots: list = []
     gate_closed_rebalances = 0
     gate_blocked_entries = 0
-    gate_errors = 0
+    entry_gate_errors_n = 0   # entry_gate errors (#517); regime_gate's are counted in gate_errors below
 
     # Idle-cash accrual state (issue #516). ``cash_path[i]`` is the cash balance
     # at the close of master date i, including that day's interest; it replaces
@@ -796,36 +1025,51 @@ def run_rotation(
     # Seed the equity curve before the first fill (fully in cash).
     snapshots.append((all_dates[0], cash, {}))
 
-    # --- Rebalance loop -----------------------------------------------------
-    for signal_date in rebalance_dates:
-        exec_date = date_to_next.get(signal_date)
-        if exec_date is None:
-            # Signal on the last bar -> nothing to execute. The end-of-backtest
-            # MTM close below marks any open book to that bar's Close.
-            continue
+    gate_errors = {"n": 0, "first": None}
 
+    def _gate_on(date) -> bool:
+        """Evaluate ``regime_gate`` on ``date``; no gate, or a gate that raises, means risk-on.
+
+        Default cadence: every exception is logged (once per signal date, unchanged).
+        ``"daily"``: only the first exception is logged as a warning; every exception
+        is counted and reported at the end of the run (``gate_exception_count``)."""
+        if regime_gate is None:
+            return True
+        try:
+            return bool(regime_gate(data, date))
+        except Exception as exc:  # a bad gate must not corrupt the whole run
+            gate_errors["n"] += 1
+            if gate_cadence is None:
+                logger.warning("[WARNING] rotation regime_gate raised: %s", exc)
+            elif gate_errors["n"] == 1:
+                gate_errors["first"] = (date, exc)
+                logger.warning("[WARNING] rotation regime_gate raised: %s (on %s; gate_cadence='daily': further "
+                               "exceptions in this run are counted, not logged; each counts as risk-on)", exc, date)
+            return True
+
+    def _go_flat(exec_date):
+        """Risk-off: liquidate everything to cash at the execution bar's Open."""
         if cash_mode:
-            # Interest through the prior close lands in cash before the fills.
+            # Interest through the prior close lands in cash before the fills (#516).
+            _accrue_until(date_index[exec_date])
+        for sym in list(positions.keys()):
+            _do_sell(sym, exec_date, "Regime Off")
+        snapshots.append((exec_date, cash, {}))
+
+    def _rebalance(signal_date, exec_date):
+        """Rank on ``signal_date`` and re-form the book at ``exec_date`` (the next bar)."""
+        if cash_mode:
+            # Interest through the prior close lands in cash before the fills (#516).
             _accrue_until(date_index[exec_date])
 
         # Decisions read data strictly up to and including signal_date; fills land
         # on exec_date (the next bar). rank_fn is contractually bound to the
         # signal bar, so there is no look-ahead into the execution bar.
-        risk_on = True
-        if regime_gate is not None:
-            try:
-                risk_on = bool(regime_gate(data, signal_date))
-            except Exception as exc:  # a bad gate must not corrupt the whole run
-                logger.warning("[WARNING] rotation regime_gate raised: %s", exc)
-                risk_on = True
-
-        if not risk_on:
-            # Risk-off: liquidate everything to cash at the execution bar.
-            for sym in list(positions.keys()):
-                _do_sell(sym, exec_date, "Regime Off")
-            snapshots.append((exec_date, cash, {}))
-            continue
-
+        # Entry gate (#517 / issue #515), consulted once per re-formation: on every
+        # scheduled signal date where regime_gate is on and, under gate_cadence="daily",
+        # on the bar where regime_gate turns back on. Never on plain monitoring bars,
+        # and never when regime_gate is off (regime_gate takes precedence).
+        nonlocal gate_closed_rebalances, gate_blocked_entries, entry_gate_errors_n
         entries_open = True
         if entry_gate is not None:
             verdict = None
@@ -841,7 +1085,7 @@ def run_rotation(
             if verdict is None:
                 # Fail open, but counted (PR #517 review): a broken gate must not
                 # look like a healthy always-open one in the result.
-                gate_errors += 1
+                entry_gate_errors_n += 1
                 entries_open = True
             else:
                 entries_open = verdict
@@ -938,6 +1182,45 @@ def run_rotation(
 
         snapshots.append((exec_date, cash, {s: p["shares"] for s, p in positions.items()}))
 
+    # --- Rebalance loop -----------------------------------------------------
+    if gate_cadence is None or regime_gate is None:
+        # Default: the gate is evaluated only on signal dates (unchanged behaviour).
+        for signal_date in rebalance_dates:
+            exec_date = date_to_next.get(signal_date)
+            if exec_date is None:
+                # Signal on the last bar -> nothing to execute. The end-of-backtest
+                # MTM close below marks any open book to that bar's Close.
+                continue
+            if not _gate_on(signal_date):
+                _go_flat(exec_date)
+                continue
+            _rebalance(signal_date, exec_date)
+    else:
+        # gate_cadence="daily": evaluate the gate on every bar that has a next bar and act
+        # only on a CHANGE of state between signal dates. Off -> liquidate at the next
+        # Open; back on -> rank on the bar it turned on and re-form at the next Open.
+        # Scheduled signal dates behave exactly as in the default. Before the first
+        # signal there is no book, so state is tracked but nothing trades.
+        signal_set = set(rebalance_dates)
+        armed, prev_on = False, None
+        for bar in all_dates:
+            exec_date = date_to_next.get(bar)
+            if exec_date is None:
+                continue
+            on = _gate_on(bar)
+            if bar in signal_set:
+                if on:
+                    _rebalance(bar, exec_date)
+                else:
+                    _go_flat(exec_date)
+                armed = True
+            elif armed and on != prev_on:
+                if on:
+                    _rebalance(bar, exec_date)
+                else:
+                    _go_flat(exec_date)
+            prev_on = on
+
     # --- End of backtest: mark any remaining book to the last Close ----------
     # A close-at-last-Close MTM, NOT a same-bar buy+sell round trip (finding F2).
     # No terminal empty snapshot: the last rebalance snapshot's holdings are marked
@@ -948,6 +1231,10 @@ def run_rotation(
 
     for sym in list(positions.keys()):
         _do_close_mtm(sym, terminal_date)
+
+    if gate_cadence == "daily" and gate_errors["n"]:
+        logger.info("rotation regime_gate raised on %d bar(s) in this run (gate_cadence='daily'; first on %s: %s); "
+                    "each was treated as risk-on", gate_errors["n"], gate_errors["first"][0], gate_errors["first"][1])
 
     pnl_list = [t["Profit"] for t in trade_log]
     if not pnl_list and not cash_mode:
@@ -1009,11 +1296,12 @@ def run_rotation(
         "trade_log": trade_log,
         "initial_capital": initial_capital,
         "portfolio_timeline": timeline.dropna(),
+        **({"gate_exception_count": gate_errors["n"]} if gate_cadence == "daily" else {}),
     }
     if entry_gate is not None:
         result["entry_gate_closed_rebalances"] = gate_closed_rebalances
         result["entry_gate_blocked_entries"] = gate_blocked_entries
-        result["entry_gate_errors"] = gate_errors
+        result["entry_gate_errors"] = entry_gate_errors_n
     return result
 
 
@@ -1044,7 +1332,7 @@ def _build_daily_timeline(data, insts, snapshots, all_dates, cash_path=None) -> 
     for i, d in enumerate(dates):
         si = pos[i]
         if si < 0:
-            continue  # before the first rebalance (shouldn't happen: rebal[0]==dates[0])
+            continue  # unreachable: the seed snapshot at all_dates[0] covers days before the first fill (calendar/explicit schedules start in cash)
         _, cash, holdings = snapshots[si]
         if cash_path is not None:
             cash = cash_path[i]

@@ -660,19 +660,6 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
     # instrument reproduces the engine's prior arithmetic byte-for-byte (see
     # helpers/instruments.py); futures branch on margin_mode / integer_units.
     instruments = {sym: _inst.resolve_instrument(sym, CONFIG) for sym in portfolio_data}
-    # cash_full LONGS price point_value on entry, exits and marks. The cash_full
-    # SHORT entry still budgets and reserves collateral as shares * price with
-    # no multiplier, so point_value != 1 shorts stay rejected (#510 W2, #525 C1).
-    _bad_pv_short = sorted(
-        s for s, i in instruments.items()
-        if i.margin_mode == _inst.CASH_FULL and i.point_value != 1.0
-        and s in signals and (signals[s] == -2).any())
-    if _bad_pv_short:
-        raise ValueError(
-            "point_value != 1 is not supported for cash_full (cash-funded) "
-            f"SHORT entries: {', '.join(_bad_pv_short)}. Longs are supported; "
-            "use an initial_margin (futures) instrument to short a multiplier.")
-
     cash = initial_capital
     reserved_margin = 0.0  # initial margin reserved by open futures positions (buying-power)
     # Collateral reserved by open EQUITY shorts (#430): a constraint on new entries,
@@ -2327,8 +2314,9 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                     # entry commission. Keep this after the heat check, like
                     # the long leg's affordability clamp.
                     # A positive requirement reserves a fraction of notional;
-                    # zero retains the legacy per-entry full-cash clamp.
-                    _s_budget_price = _s_entry_fill * (
+                    # zero retains the legacy per-entry full-cash clamp. Per-unit
+                    # notional carries point_value (== fill at pv 1, #528).
+                    _s_budget_price = _inst.notional(inst_se, 1.0, _s_entry_fill) * (
                         _short_margin_req if _short_margin_req > 0 else 1.0)
                     _s_unit_budget = _s_budget_price + _inst.commission(inst_se, 1.0)
                     if _s_unit_budget <= 0:
@@ -2370,13 +2358,18 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                             _s_entry_fill = _s_entry_fill * (1 - _s_impact_add)
                             _s_entry_impact_bps = round(_s_impact_add * 10000, 1)
 
+                    # Whole-unit instruments are floored here, after the cash
+                    # clamp and ADV cap, as the long path rounds after its cap
+                    # (#525). Flooring only shrinks the size, so it still fits;
+                    # identity for fractional units (QA on #530).
+                    shares = _inst.round_units(inst_se, shares)
                     # Match the cash-long minimum meaningful equity size.
                     if shares <= 0.001:
                         _cand(symbol, "short", sig_date, False,
                               "zero_size" if _s_sized_zero else "cash")
                         continue
                     # --- PER-BAR ENTRY LIMITS (#500) ---
-                    _s_bar_risk = (shares * (_s_stop - _s_entry_fill)
+                    _s_bar_risk = (shares * inst_se.point_value * (_s_stop - _s_entry_fill)
                                    if pd.notna(_s_stop) and _s_stop > _s_entry_fill
                                    else _inst.notional(inst_se, shares, _s_entry_fill) * _s_stop_dist)
                     _blr = _bar_limit_reason(_s_bar_risk, total_equity)
@@ -2387,15 +2380,17 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                     _cand(symbol, "short", sig_date, True, shares=shares, fill=_s_entry_fill)
                     commission = _inst.commission(inst_se, shares)
                     cash -= commission   # proceeds and collateral cancel; only commission is a real cash cost
-                    # Reserve collateral off the FINAL (post-ADV-cap) notional (#430).
-                    _s_collateral = shares * _s_entry_fill * _short_margin_req
+                    # Reserve collateral off the FINAL (post-ADV-cap) notional (#430),
+                    # point_value included (#528).
+                    _s_notional = _inst.notional(inst_se, shares, _s_entry_fill)
+                    _s_collateral = _s_notional * _short_margin_req
                     reserved_short_collateral += _s_collateral
                     # Recompute registered heat risk from the FINAL post-ADV-cap
                     # share count (#317), mirroring the long path.
                     _s_new_risk = _inst.notional(inst_se, shares, _s_entry_fill) * _s_stop_dist
                     short_positions[symbol] = {
                         'entry_date': date, 'entry_price': _s_entry_fill, 'raw_entry_price': ep,
-                        'shares': shares, 'notional': shares * _s_entry_fill, 'total_borrow_cost': 0.0,
+                        'shares': shares, 'notional': _s_notional, 'total_borrow_cost': 0.0,
                         'margin': 0.0, 'collateral': _s_collateral,
                         'stop_loss_level': _s_stop, 'initial_stop_loss_level': _s_stop,
                         'trail_target': _s_target, 'atr_locked': _s_atr,
