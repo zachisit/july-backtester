@@ -739,7 +739,7 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
             # Credit at the entry debit's scale: margin_required applies point_value.
             cash += _inst.market_value(_exit_inst, pos['shares'], exit_price) - commission
             net_pnl = ((exit_price - pos['entry_price']) * pos['shares'] * _exit_inst.point_value) - (2 * commission)
-        _late_note(_late_pre, "long", symbol, pos, exit_reason, exit_date, raw_exit_price)
+        _late_note(_late_pre, "long", symbol, pos, exit_reason, exit_date, raw_exit_price, exit_price)
         cumulative_profit += net_pnl
         duration = _hold_duration_days(pos['entry_date'], exit_date)
         position_value = _inst.notional(_exit_inst, pos['shares'], pos['entry_price'])
@@ -787,7 +787,7 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
         if inst_c.margin_mode == _inst.INITIAL_MARGIN:
             reserved_margin -= spos.get('margin', 0.0)
         reserved_short_collateral = max(reserved_short_collateral - spos.get('collateral', 0.0), 0.0)
-        _late_note(_late_pre, "short", symbol, spos, cover_reason, exit_date, raw_cover_price)
+        _late_note(_late_pre, "short", symbol, spos, cover_reason, exit_date, raw_cover_price, cover_slip)
         trade_counter += 1
         short_trade_df = portfolio_data[symbol].loc[spos['entry_date']:exit_date]
         if not short_trade_df.empty:
@@ -1238,9 +1238,10 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
     def _late_snap():
         return (cash - reserved_margin, cash - reserved_short_collateral)
 
-    def _late_note(pre, side, symbol, pos, reason, at, raw_fill=None):
+    def _late_note(pre, side, symbol, pos, reason, at, raw_fill=None, fill=None):
         """Record an exit executed after the snapshot `pre` (see #495 above).
-        `raw_fill` is the exit's pre-slippage price."""
+        `raw_fill` / `fill` are the exit's price before / after slippage and
+        market impact."""
         if not _late_on or reason in _AT_OPEN_EXIT_REASONS:
             return
         if (reason == TIME_STOP_REASON and _ts_cfg is not None and _ts_cfg[1] == "next_open"
@@ -1259,9 +1260,18 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
         if pd.notna(_sd) and _sd in signals[symbol].index and pd.notna(_open_px):
             _sv = signals[symbol].loc[_sd]
             if (_sv <= -1) if side == "long" else (_sv < 0 and _sv != -2):
-                if raw_fill is not None and pd.notna(raw_fill):
-                    _over = pos['shares'] * instruments[symbol].point_value * (
-                        (raw_fill - _open_px) if side == "long" else (_open_px - raw_fill))
+                if (raw_fill is not None and fill is not None
+                        and pd.notna(raw_fill) and pd.notna(fill)):
+                    # The same order filled at the Open: the instrument's own
+                    # slippage on the Open, times the impact factor this fill
+                    # was booked with (1.0 when impact is off).
+                    _xi = instruments[symbol]
+                    _dir = "sell" if side == "long" else "buy"
+                    _slipped = _inst.apply_slippage(_xi, raw_fill, _dir)
+                    _at_open = _inst.apply_slippage(_xi, _open_px, _dir) * (
+                        fill / _slipped if _slipped else 1.0)
+                    _over = pos['shares'] * _xi.point_value * (
+                        (fill - _at_open) if side == "long" else (_at_open - fill))
                     if _over > 0:
                         _late["F"] += _over
                         _late["E"] += _over
@@ -1592,7 +1602,7 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
             }
             log_entry.update(pos.get('features', {}))
             trade_log.append(log_entry)
-            _late_note(_late_pre, "long", symbol, pos, exit_reason, date, raw_exit_price)
+            _late_note(_late_pre, "long", symbol, pos, exit_reason, date, raw_exit_price, exit_price)
             exited_symbols.append(symbol)
             if _guard_same_bar and not _is_at_open_exit(exit_reason):
                 _open_entry_blocked.add(symbol)
@@ -1739,7 +1749,7 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
             if inst_c.margin_mode == _inst.INITIAL_MARGIN:
                 reserved_margin -= spos.get('margin', 0.0)
             reserved_short_collateral = max(reserved_short_collateral - spos.get('collateral', 0.0), 0.0)
-            _late_note(_late_pre, "short", symbol, spos, cover_reason, date, cover_raw)
+            _late_note(_late_pre, "short", symbol, spos, cover_reason, date, cover_raw, cover_slip)
             trade_counter += 1
             # MAE/MFE for shorts: favorable = price drops, adverse = price rises
             short_trade_df = portfolio_data[symbol].loc[spos['entry_date']:date]

@@ -377,3 +377,74 @@ def test_heat_book_keeps_every_later_in_bar_exit_with_reentry_guard_off():
     assert [t["ExitDate"][:10] for t in aaa] == ["2024-01-04", "2024-01-04"]
     assert _trades(res, "BBB") == []
 
+
+
+def _gap_book(side):
+    """AAA with a pending exit/cover on d2 and a d3 gap through its 5% stop."""
+    if side == "long":
+        px, sig = 80, [1, 0, -1, 0, 0, 0]
+    else:
+        px, sig = 120, [-2, 0, -1, 0, 0, 0]
+    rows = [100, 100, 100, px, px, px]
+    return _frame(rows, rows, rows, rows), sig
+
+
+@pytest.mark.parametrize("side", ["long", "short"])
+def test_open_cap_includes_slippage(side):
+    # With 2% slippage the at-Open proceeds are the slipped Open. Booking the
+    # stop at its level (95 / 105) must not fund BBB beyond what the gap fill
+    # at the Open would have: both gap modes give BBB the same size.
+    d, sig = _gap_book(side)
+    shares = {}
+    for gap_fill in ("open", "level"):
+        res = _run({"AAA": d, "BBB": _flat(50)}, {"AAA": sig, "BBB": [0, 0, 1, 0, 0, 0]},
+                   alloc=1.0, stop_gap_fill=gap_fill, slippage_pct=0.02)
+        shares[gap_fill] = _trades(res, "BBB")[0]["Shares"]
+    assert shares["level"] == pytest.approx(shares["open"], rel=1e-12), shares
+
+
+@pytest.mark.parametrize("side", ["long", "short"])
+def test_open_cap_on_futures_uses_point_value_and_margin_book(side):
+    # 1500 MES post 75,000 margin; the d3 gap (to 80 / 120) loses 150,000 at
+    # the Open. Booked at the 95 / 105 stop level it loses only 37,500. Only
+    # the Open's outcome may fund MESZ6 at that open: nothing is left.
+    d, sig = _gap_book(side)
+    for gap_fill in ("open", "level"):
+        res = _run({"MESM6": d, "MESZ6": _mes([100] * 6, [100] * 6)},
+                   {"MESM6": sig, "MESZ6": [0, 0, 1, 0, 0, 0]},
+                   alloc=0.1, fixed_contracts_per_trade=1500, stop_gap_fill=gap_fill, **_FUT)
+        assert _trades(res, "MESZ6") == [], gap_fill
+
+
+def test_worse_than_open_fill_does_not_offset_another_withheld_exit():
+    # AAA and CCC hold 500 sh each (cash 0). On d3 both trade from 100 to 90
+    # and stop at 95. AAA had a -1 pending: its 47,500 funds the open. CCC's
+    # 47,500 is withheld. AAA's booked fill (95) is worse than its Open (100),
+    # but that shortfall must not shrink CCC's withholding: BBB gets 47,500 /
+    # 50 = 950 sh, not 1,000.
+    res = _run({"AAA": _dips_d3(), "BBB": _flat(50), "CCC": _dips_d3()},
+               {"AAA": [1, 0, -1, 0, 0, 0], "BBB": [0, 0, 1, 0, 0, 0],
+                "CCC": [1, 0, 0, 0, 0, 0]}, alloc=0.5)
+    assert _trades(res, "BBB")[0]["Shares"] == 950.0
+
+
+@pytest.mark.parametrize("aaa_signals, d3", [
+    ([-2, 0, -0.5, 0, 0, 0], {"low": 100.0, "high": 106.0}),   # any non -2 negative covers a short
+    ([1, 0, -2, 0, 0, 0], {"low": 90.0}),                      # -2 also exits a held long
+], ids=["short_fractional_cover", "long_reversal"])
+def test_other_pending_exit_values_fund_the_open(aaa_signals, d3):
+    res = _run({"AAA": _dips_d3(**d3), "BBB": _flat(50)},
+               {"AAA": aaa_signals, "BBB": [0, 0, 1, 0, 0, 0]}, alloc=1.0)
+    assert _trades(res, "AAA")[0]["ExitReason"].startswith("Stop Loss")
+    bbb = [t for t in _trades(res, "BBB") if t["EntryDate"][:10] == "2024-01-04"]
+    assert [t["Shares"] for t in bbb] == [1900.0]
+
+
+def test_pending_exit_does_not_count_toward_heat():
+    # AAA's -1 sold it at the open: it is not held when BBB's order goes in,
+    # so BBB alone (1%) fits the 1.5% cap, although the stop is what is logged.
+    res = _run({"AAA": _dips_d3(), "BBB": _flat(50)},
+               {"AAA": [1, 0, -1, 0, 0, 0], "BBB": [0, 0, 1, 0, 0, 0]}, alloc=0.5,
+               max_portfolio_heat=0.015, target_risk_per_trade=0.02)
+    assert _trades(res, "AAA")[0]["ExitReason"].startswith("Stop Loss")
+    assert len(_trades(res, "BBB")) == 1
