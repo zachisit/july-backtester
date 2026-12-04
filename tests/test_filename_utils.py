@@ -1067,7 +1067,10 @@ class TestReadPathListIsDerived:
                          # is by import, so it is scanned like the readers; it
                          # passes because it never probes a sanitized name for
                          # existence, it only writes one.
-                         "helpers/summary.py"]:
+                         "helpers/summary.py",
+                         # #509: the per-symbol split-history cache reads
+                         # through resolve_existing and writes the guarded name.
+                         "services/polygon_service.py"]:
             assert expected.replace("/", os.sep) in derived, \
                 f"{expected} vanished from the derived read-path set"
 
@@ -1134,6 +1137,13 @@ class TestReadPathListIsDerived:
         tests a sanitized name for existence. The tripwire fired in CI on the
         PR, which is what it is for.
 
+        Raised 5 -> 6 in #509: services/polygon_service.py caches each
+        symbol's split history (``data_cache/splits/{name}.json``). Its read
+        goes through ``resolve_existing`` and its write uses the guarded name,
+        so the contract scan below passes it. The tripwire fired on the
+        branch first, with the read still on the bare name, which the scan
+        also caught; both were fixed rather than bumped.
+
         On #355 I published "234 modules"; the real coverage then was 5, and 234
         came from a walk over a polluted working tree. This exists so a change
         in coverage is noticed rather than assumed.
@@ -1145,9 +1155,9 @@ class TestReadPathListIsDerived:
         below rather than a bare assert.
         """
         found = _derive_read_paths()
-        assert len(found) == 5, (
+        assert len(found) == 6, (
             f"read-path coverage changed: {len(found)} modules now import a "
-            f"filename helper, not 5.\n{found}\n\n"
+            f"filename helper, not 6.\n{found}\n\n"
             f"THIS IS A TRIPWIRE, NOT A FAILURE. If you legitimately added a "
             f"read path, raise this number DELIBERATELY and add the module to "
             f"the floor list in TestReadPathListIsDerived — do not bump it "

@@ -377,8 +377,9 @@ CONFIG = {
     # --- "fixed_risk" method (issue #501) ---------------------------------
     # shares = floor(min(risk_per_trade * equity / (entry - stop),
     #                    max_position_pct * equity / entry))
-    # The stop is the one the position actually gets (same resolver), so this
-    # needs a stop type that yields a level: percentage, points, atr, signal_bar,
+    # The stop is the one the position actually gets (same resolver), and
+    # entry - stop is measured from the slipped fill, on both sides (#550), but
+    # BEFORE volume market impact. This needs a stop type that yields a level: percentage, points, atr, signal_bar,
     # signal_bar_low, trailing_atr. No stop / stop at or above entry -> no trade.
     # max_position_pct (SECTION 30) is shared with rotation: a per-position
     # notional cap as a fraction of equity. Default 1.0 = no cap beyond cash.
@@ -390,9 +391,12 @@ CONFIG = {
     # and a user had no documented dial. Listed here with their real defaults.
 
     # Fraction of CURRENT equity to risk per trade, measured through the
-    # actual stop distance. Unlike target_risk_per_trade (used by vol_parity /
+    # actual stop distance: from the slipped fill the trade records to the stop
+    # level it is given (#550), the same resolver fixed_risk uses. Measured
+    # BEFORE volume market impact (volume_impact_coeff), which moves the fill
+    # after sizing. Unlike target_risk_per_trade (used by vol_parity /
     # risk_parity, which derive their own distance), this budget is subject to
-    # the ceiling and fill-price/stop-anchor drift described below.
+    # the ceiling described below.
     "risk_pct_per_trade": 0.01,
 
     # Hard ceiling on the CONTRACT count. Applies to MARGINED instruments
@@ -419,12 +423,10 @@ CONFIG = {
     # or when unrealized short losses leave cash above equity.
     "risk_pct_capped_max_notional_pct": 1.0,
 
-    # NOTE: setting max_portfolio_heat == risk_pct_per_trade takes ZERO trades
-    # on equities. The heat gate is shown notional(SLIPPED entry) x
-    # stop_fraction(RAW entry), so it evaluates (1 + slippage_pct) times the
-    # risk actually taken -- a position risking exactly 1.000% presents as
-    # 1.0005% and a 1% cap rejects it. The config validator warns; the
-    # underlying raw-vs-slipped drift is tracked on #381-D.
+    # NOTE: max_portfolio_heat == risk_pct_per_trade leaves no headroom. Since
+    # #550 the heat gate sees exactly the risk the position is sized to, which
+    # then equals the cap, so float rounding decides admission. Leave a margin
+    # (e.g. heat 0.011 for a 1% budget). The config validator warns.
 
     # Constant contract count for position_sizing_method="fixed_contracts".
     "fixed_contracts_per_trade": 1,

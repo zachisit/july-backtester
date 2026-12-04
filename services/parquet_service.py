@@ -296,6 +296,47 @@ def _find_index_parquet(requested: str, canonical: str, parquet_dir: str,
     return None, dollar
 
 
+# The split stamp of each corpus file as its bars were LOADED (#509): the
+# split basis of the bars in memory. A sync that rewrites the file later in
+# the run must not vouch for bars read before it.
+_LOADED_SPLIT_STAMPS: dict = {}
+#: Recorded when the file changed while it was read: its stamp is unknown.
+CHANGED_WHILE_LOADED = "changed while loaded"
+
+
+def _stamp_key(path: str) -> tuple[str, str]:
+    """The directory plus the UPPER-cased file name: on a case-insensitive
+    filesystem the loader may open ``aaa.parquet`` while the reader lists the
+    file as ``AAA.parquet`` (corpus stems are compared case-insensitively).
+    Two files differing only by case (case-sensitive filesystem; none in the
+    corpus) share a key; the reader then matches the stamp's security to the
+    listed stem exactly, so a mixed-up stamp falls back."""
+    full = os.path.abspath(path)
+    return os.path.normcase(os.path.dirname(full)), os.path.basename(full).upper()
+
+
+def _note_loaded_split_stamp(path: str, stat_before) -> None:
+    from helpers.split_events import read_split_stamp
+
+    stamp = read_split_stamp(path)
+    try:
+        st = os.stat(path)
+        same = (st.st_mtime_ns, st.st_size) == (stat_before.st_mtime_ns, stat_before.st_size)
+    except OSError:
+        same = False
+    _LOADED_SPLIT_STAMPS[_stamp_key(path)] = stamp if same else CHANGED_WHILE_LOADED
+
+
+def loaded_split_stamp(path: str):
+    """``(True, stamp)`` for a file whose bars were loaded in this process --
+    the stamp they were loaded with, or :data:`CHANGED_WHILE_LOADED` -- else
+    ``(False, None)``."""
+    key = _stamp_key(path)
+    if key in _LOADED_SPLIT_STAMPS:
+        return True, _LOADED_SPLIT_STAMPS[key]
+    return False, None
+
+
 def get_price_data(symbol: str, start_date: str, end_date: str, config: dict):
     """
     Load OHLCV history for *symbol* from a local Parquet file.
@@ -361,10 +402,12 @@ def get_price_data(symbol: str, start_date: str, end_date: str, config: dict):
         return None
     else:
         try:
+            _st0 = os.stat(filepath)
             df = pd.read_parquet(filepath)
         except Exception as e:
             logger.error(f"Failed to read parquet file '{filepath}': {e}")
             return None
+        _note_loaded_split_stamp(filepath, _st0)
 
     logger.debug(f"Loaded {len(df)} rows from {filepath}")
 

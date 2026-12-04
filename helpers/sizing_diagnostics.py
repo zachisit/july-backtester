@@ -59,6 +59,21 @@ REASONS = {
     "clamped_by_contract_cap": (
         OVERRIDDEN,
         "reduced by max_contracts_cap before the requested risk budget was reached"),
+    "zero_size_adjusted_scale": (
+        COVERAGE_DRIFT,
+        ("a whole-share floor came to zero on the split-adjusted price, and no "
+         "as-traded price was known to floor on instead -- a name that later "
+         "reverse-split may have been refused. Parquet: the corpus _splits.json "
+         "is missing, or the security is unverified or its parquet's split stamp "
+         "does not match (re-sync the corpus); Polygon: its split reference was "
+         "unavailable or conflicting; either: the fill is before the history's "
+         "usable date (Polygon 2003-09-10, the corpus coverage_start / "
+         "verified_from); or supply a raw_low / Low_raw (#509)")),
+    "split_factor_conflict": (
+        COVERAGE_DRIFT,
+        ("the strategy's raw_low / Low_raw and the split history disagree on the "
+         "as-traded scale at the raw print's bar (the fill bar's Low_raw, else the "
+         "signal bar's); the raw price was used (#509)")),
     "clamped_by_notional_ceiling": (
         UNREACHABLE,
         "the configured notional ceiling prevents reaching the risk budget, "
