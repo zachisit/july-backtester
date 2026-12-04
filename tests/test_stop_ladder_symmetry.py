@@ -68,18 +68,30 @@ def _ladder_keys(tree, method):
     return None
 
 
-def test_both_stop_distance_ladders_read_the_same_stop_config_keys():
+def test_risk_pct_capped_has_no_ladder_of_its_own():
+    """#550 retired the POINTS ladder: risk_pct_capped now takes its distance
+    from `_initial_long_stop`, the resolver that sets the position's stop, so
+    the two can no longer drift on a stop_config key. That is the exit
+    condition the module docstring names for #391, reached for this one
+    ladder. What stays guarded is the regression: the block must call the
+    resolver and must not start reading stop_config keys of its own again.
+    (The risk_parity FRACTION ladder is untouched -- #381-D.)"""
     tree = ast.parse(SRC.read_text(encoding="utf-8"))
-    frac = _ladder_keys(tree, "risk_parity")
     pts = _ladder_keys(tree, "risk_pct_capped")
-    if frac is None or pts is None:
-        pytest.skip("ladder shape changed -- see #391; retire this test with it")
-    assert frac == pts, (
-        "stop_config keys diverge between the two long-entry stop-distance "
-        "ladders. Honoured only by risk_parity: %s. Only by risk_pct_capped: %s. "
-        "One ladder is blind to a stop parameter the other honours; the sizer "
-        "and the stop will disagree on every trade that sets it."
-        % (sorted(frac - pts) or "none", sorted(pts - frac) or "none"))
+    assert pts is not None, "no `if sizing_method == \"risk_pct_capped\":` block found"
+    assert pts == set(), (
+        "risk_pct_capped reads stop_config keys %s directly again -- a second "
+        "stop-distance ladder is back; take the distance from "
+        "_initial_long_stop instead (#550)" % sorted(pts))
+    block = next(n for n in ast.walk(tree)
+                 if isinstance(n, ast.If) and isinstance(n.test, ast.Compare)
+                 and isinstance(n.test.left, ast.Name)
+                 and n.test.left.id == "sizing_method"
+                 and isinstance(n.test.comparators[0], ast.Constant)
+                 and n.test.comparators[0].value == "risk_pct_capped")
+    calls = {c.func.id for c in ast.walk(block)
+             if isinstance(c, ast.Call) and isinstance(c.func, ast.Name)}
+    assert "_initial_long_stop" in calls
 
 
 def test_the_check_can_actually_fail():
