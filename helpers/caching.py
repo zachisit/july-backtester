@@ -80,6 +80,10 @@ def get_cached_data(symbol: str, start: str, end: str, timeframe: str, multiplie
                         )
                 except Exception:
                     pass  # visibility only — never fail a cache read on this
+                # When these prices were fetched: an adjusted series is on the
+                # split basis of that moment. #509 matches the split history
+                # to it (services.polygon_service.price_basis_day).
+                df.attrs["cache_mtime"] = os.path.getmtime(filepath)
                 return df
             except Exception as e:
                 logger.warning(f"Could not read cache file '{filepath}'. Will re-fetch. Error: {e}")

@@ -7,6 +7,7 @@ import pandas as pd
 import orjson
 import logging
 import re
+import time as _time
 from requests.adapters import HTTPAdapter
 from urllib3.util import Retry
 from datetime import datetime, timedelta
@@ -123,11 +124,18 @@ def get_price_data(symbol, start_date, end_date, config):
         raise ValueError(f"Invalid timeframe '{timeframe_code}' in config. Must be one of {list(timespan_map.keys())}")
     # --- END: New Dynamic Timeframe Logic ---
 
+    is_index = polygon_symbol.upper().startswith("I:")
+    _adjusted = (not is_index) and config.get("price_adjustment") == "total_return"
+
     cached_df = get_cached_data(polygon_symbol, start_date, end_date, timespan, multiplier)
     if cached_df is not None:
+        if _adjusted:
+            _note_price_basis(polygon_symbol, cached_df.attrs.get("cache_mtime"))
+        # Read once, here: kept in attrs it would ride every derived frame.
+        cached_df.attrs.pop("cache_mtime", None)
         return cached_df
+    _fetch_epoch = _time.time()
 
-    is_index = polygon_symbol.upper().startswith("I:")
     is_adjusted = "false" if is_index else ("true" if config.get("price_adjustment") == "total_return" else "false")
 
     # The URL is now built dynamically using the timespan and multiplier.
@@ -190,6 +198,8 @@ def get_price_data(symbol, start_date, end_date, config):
     if config.get("timeframe", "D").upper() == "D":
         df.index = df.index.normalize()
 
+    if _adjusted:
+        _note_price_basis(polygon_symbol, _fetch_epoch)
     if not complete:
         logger.warning(f"Incomplete Polygon data for '{symbol}' (pagination aborted); returning {len(df)} bars without caching.")
     elif not df.empty:
@@ -243,3 +253,126 @@ def get_last_n_bars(symbol, n_bars, config):
     except requests.exceptions.RequestException as e:
         logger.error(f"Polygon HTTP ERROR for last N bars on '{symbol}': {_redact(e)}")
         return None
+
+# --- Split history (#509) ----------------------------------------------------
+SPLITS_CACHE_SUBDIR = "splits"
+
+# The split basis of the adjusted prices loaded in this process, per Polygon
+# symbol: the exchange (New York) date they were fetched -- the cache file's
+# mtime on a cache hit. Polygon rebases its adjusted bars for every split
+# executed by then and no later one, so a split history used with these
+# prices must stop at the same day (a 24h-old cache does not have today's split).
+_PRICE_BASIS_DAY: dict = {}
+
+
+def _ny_day(epoch):
+    from zoneinfo import ZoneInfo
+    return datetime.fromtimestamp(epoch, ZoneInfo("America/New_York")).strftime("%Y-%m-%d")
+
+
+def _note_price_basis(polygon_symbol, epoch):
+    _PRICE_BASIS_DAY[polygon_symbol] = None if epoch is None else _ny_day(epoch)
+
+
+def price_basis_day(symbol):
+    """``YYYY-MM-DD``: the New York date whose split basis the adjusted prices
+    loaded for ``symbol`` (by :func:`get_price_data`, in this process) are on,
+    or ``None`` when none were loaded or the date is unknown."""
+    return _PRICE_BASIS_DAY.get(normalize_ticker(symbol, "polygon"))
+
+
+def _splits_cache_dir():
+    from helpers.caching import CACHE_DIR
+    return os.path.join(CACHE_DIR, SPLITS_CACHE_SUBDIR)
+
+
+def _splits_cache_path(symbol):
+    """Where a split list is WRITTEN (the guarded spelling)."""
+    from helpers.filename_utils import sanitize_symbol_for_filename
+    return os.path.join(_splits_cache_dir(), f"{sanitize_symbol_for_filename(symbol)}.json")
+
+
+def _dedupe_splits(pairs):
+    """Sorted ``(ex, ratio)`` with identical same-day events counted once
+    (Polygon repeats some splits; the data repo's writer does the same)."""
+    return sorted({(str(ex)[:10], float(r)) for ex, r in pairs})
+
+
+def _executed(pairs, today, symbol):
+    """The splits executed by ``today`` (the earlier of the exchange date and
+    the loaded prices' basis day), or ``None`` when one of those days
+    carries two different ratios: they cannot both be right, so the history
+    is unknown. A conflict on an announced, not yet executed split does not
+    count (QA session 19): it is in no stored price."""
+    out = [e for e in pairs if e[0] <= today]
+    days = [ex for ex, _ in out]
+    if len(days) != len(set(days)):
+        logger.warning("split history for %s lists different ratios on one day; not used", symbol)
+        return None
+    return out
+
+
+def get_splits(symbol, config=None, fresh_since=None):
+    """``[(ex_date, ratio), ...]`` for ``symbol`` from Polygon's
+    ``/v3/reference/splits`` (``ratio = split_to / split_from``, the shape
+    ``helpers.corporate_actions.split_adjustment_factor`` takes), or ``None``
+    when the lookup failed -- unknown, which is not the same as "never split".
+
+    Cached as JSON under ``data_cache/splits/`` with the price cache's TTL
+    (``helpers.caching.CACHE_TTL_HOURS``); a failed lookup is not cached.
+    ``fresh_since`` (``YYYY-MM-DD``, New York): a cached list written on an
+    earlier day is re-fetched, so it is never older than the prices it is
+    used with (a split announced and executed after it was cached).
+    """
+    from zoneinfo import ZoneInfo
+
+    from helpers.caching import CACHE_TTL_HOURS
+    from helpers.filename_utils import resolve_existing
+
+    # The reference also lists ANNOUNCED splits; one not executed by today's
+    # exchange date is in no stored price. Filtered on every read, so a list
+    # cached before a split day still returns it once it executes.
+    today = datetime.now(ZoneInfo("America/New_York")).strftime("%Y-%m-%d")
+    # The splits in the prices: up to the price basis day when known (a split
+    # after it is in no stored price, so a conflict there does not count).
+    upto = min(today, fresh_since) if fresh_since else today
+
+    # READ through resolve_existing, the one read-path entry point (every
+    # spelling, CON / PRN included).
+    cached = resolve_existing(_splits_cache_dir(), symbol, template="{name}.json")
+    try:
+        if (cached and datetime.now() - datetime.fromtimestamp(os.path.getmtime(cached)) < timedelta(hours=CACHE_TTL_HOURS)
+                and (fresh_since is None or _ny_day(os.path.getmtime(cached)) >= fresh_since)):
+            with open(cached, "rb") as fh:
+                pairs = _dedupe_splits(orjson.loads(fh.read()))
+            return _executed(pairs, upto, symbol)
+    except (OSError, ValueError, TypeError):
+        pass
+    api_key = os.environ.get("POLYGON_API_KEY")
+    if not api_key:
+        logger.warning("POLYGON_API_KEY not set: no split history for %s", symbol)
+        return None
+    ticker = normalize_ticker(symbol, "polygon")
+    url, params, out = f"{_BASE_URL}/v3/reference/splits", {"ticker": ticker, "limit": 1000}, []
+    try:
+        while url:
+            resp = SESSION.get(url, params={**(params or {}), "apiKey": api_key}, timeout=30)
+            resp.raise_for_status()
+            body = resp.json()
+            for s in body.get("results") or []:
+                f, t = float(s["split_from"]), float(s["split_to"])
+                if f > 0 and t > 0:
+                    out.append((str(s["execution_date"])[:10], t / f))
+            url, params = body.get("next_url"), None
+    except (requests.exceptions.RequestException, ValueError, KeyError, TypeError) as err:
+        logger.warning("split history lookup failed for %s: %s", symbol, _redact(err))
+        return None
+    out = _dedupe_splits(out)
+    try:
+        dest = _splits_cache_path(symbol)
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        with open(dest, "wb") as fh:
+            fh.write(orjson.dumps(out))
+    except OSError:
+        pass
+    return _executed(out, upto, symbol)

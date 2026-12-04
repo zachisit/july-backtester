@@ -131,6 +131,16 @@ def _fixed_risk(equity: float, price: float, config: dict, **kwargs) -> float:
     ``max_position_pct`` caps one position's notional as a fraction of equity
     (default 1.0 = no cap beyond the cash clamp). Gross exposure stays bounded
     by cash because equities pay full notional at entry.
+
+    Whole shares are whole AS-TRADED shares (#509). The engine prices on the
+    split-adjusted series, where a name that later reverse-splits 900:1 shows
+    a $27,000 bar on a day it traded at $30, so flooring the adjusted count
+    refused trades that really happened. ``unit_scale`` is as-traded shares per
+    adjusted share at the fill (``1 / unsplit factor``); the floor is taken on
+    ``units * unit_scale`` and mapped back. ``None`` means no as-traded price
+    is known: the adjusted floor stays, and a refusal it causes is recorded as
+    ``zero_size_adjusted_scale`` when the engine sets ``flag_adjusted_scale``
+    (a split source was consulted for an equity).
     """
     stop_distance_points = kwargs.get("stop_distance_points")
     point_value = float(kwargs.get("point_value", 1.0) or 1.0)
@@ -145,7 +155,13 @@ def _fixed_risk(equity: float, price: float, config: dict, **kwargs) -> float:
     if cap is not None:
         by_cap = float(cap) * equity / (price * point_value)
         units = min(units, by_cap)
-    return float(max(0.0, np.floor(units + 1e-9)))
+    scale = kwargs.get("unit_scale")
+    if scale is not None and scale > 0 and scale != 1.0:
+        return float(max(0.0, np.floor(units * scale + 1e-9))) / scale
+    floored = float(max(0.0, np.floor(units + 1e-9)))
+    if floored == 0.0 and units > 0 and scale is None and kwargs.get("flag_adjusted_scale"):
+        _record_sizing_diagnostic(kwargs, "zero_size_adjusted_scale")
+    return floored
 
 
 def _fixed_allocation(equity: float, price: float, config: dict, allocation_pct: float | None = None) -> float:
