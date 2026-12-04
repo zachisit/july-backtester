@@ -4,17 +4,31 @@ on:
   release:
     types: [published]
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to (re-)post, e.g. v1.17.0. Leave empty for a placeholder test post."
+        required: false
+        default: ""
 
-permissions: {}
+permissions:
+  contents: read   # gh release view (manual re-post of an existing release)
 
 jobs:
   notify:
     runs-on: ubuntu-latest
 
     steps:
+      - name: Check out the body converter
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/scripts
+          sparse-checkout-cone-mode: false
+
       - name: Post release notice to Discord
         env:
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_RELEASE_WEBHOOK_URL }}
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag }}
           RELEASE_NAME: ${{ github.event.release.name || 'Manual test trigger' }}
           TAG_NAME: ${{ github.event.release.tag_name || 'v0.0.0-test' }}
           RELEASE_BODY: ${{ github.event.release.body || 'No release notes provided.' }}
@@ -23,9 +37,24 @@ jobs:
           IS_PRERELEASE: ${{ github.event.release.prerelease || 'false' }}
           REPO_NAME: ${{ github.repository }}
         run: |
+          set -euo pipefail
           if [ -z "$DISCORD_WEBHOOK_URL" ]; then
             echo "::error::DISCORD_RELEASE_WEBHOOK_URL secret is not set. Run: gh secret set DISCORD_RELEASE_WEBHOOK_URL --repo $REPO_NAME"
             exit 1
+          fi
+
+          # Manual re-post of a real release (#543): read it instead of the placeholder.
+          if [ -n "$INPUT_TAG" ]; then
+            rel=$(gh release view "$INPUT_TAG" --repo "$REPO_NAME" \
+                    --json name,tagName,body,url,author,isPrerelease)
+            # `//` only falls back on null/false, and gh returns "" for an unset
+            # name or body, so treat empty strings as missing too.
+            RELEASE_NAME=$(jq -r '(.name | select(. != "")) // .tagName' <<<"$rel")
+            TAG_NAME=$(jq -r '.tagName' <<<"$rel")
+            RELEASE_BODY=$(jq -r '(.body | select(. != "")) // "No release notes provided."' <<<"$rel")
+            RELEASE_URL=$(jq -r '.url' <<<"$rel")
+            RELEASE_AUTHOR=$(jq -r '.author.login' <<<"$rel")
+            IS_PRERELEASE=$(jq -r '.isPrerelease' <<<"$rel")
           fi
 
           if [ "$IS_PRERELEASE" = "true" ]; then
@@ -36,26 +65,37 @@ jobs:
             COLOR=3066993
           fi
 
-          # Truncate long release notes inside jq so the cut is codepoint-safe
-          # (never splits a multibyte char) — Discord embed descriptions cap at 4096.
+          # Discord embeds don't render Markdown tables: rewrite them as bullets,
+          # then truncate codepoint-safely to fit the 4096-char description (#543).
+          body=$(printf '%s' "$RELEASE_BODY" | python3 .github/scripts/discord_release_body.py)
+
           payload=$(jq -n \
             --arg title "$TITLE_PREFIX — $REPO_NAME" \
             --arg release_name "$RELEASE_NAME" \
             --arg tag "$TAG_NAME" \
             --arg author "$RELEASE_AUTHOR" \
-            --arg body "$RELEASE_BODY" \
+            --arg body "$body" \
             --arg url "$RELEASE_URL" \
             --argjson color "$COLOR" \
-            '($body | if (. | length) > 3500
-                      then .[:3500] + "\n\n_(truncated — see full notes on GitHub)_"
-                      else . end) as $b
-             | {
+            '{
                 embeds: [{
                   title: $title,
-                  description: ("**" + $release_name + "** (`" + $tag + "`)\nby " + $author + "\n\n" + $b),
+                  description: ("**" + $release_name + "** (`" + $tag + "`)\nby " + $author + "\n\n" + $body),
                   url: $url,
                   color: $color
                 }]
               }')
 
-          curl -sf --max-time 30 -H "Content-Type: application/json" -d "$payload" "$DISCORD_WEBHOOK_URL"
+          # wait=true returns the created message, so its ID can be used to edit
+          # or delete the post through the webhook later (#543). Append it with
+          # `&` if the URL already has a query (e.g. ?thread_id=...).
+          case "$DISCORD_WEBHOOK_URL" in *\?*) qs_sep='&' ;; *) qs_sep='?' ;; esac
+          resp=$(curl -sf --max-time 30 -H "Content-Type: application/json" \
+                   -d "$payload" "${DISCORD_WEBHOOK_URL}${qs_sep}wait=true")
+          msg_id=$(jq -r '.id // empty' <<<"$resp")
+          echo "Discord message id: ${msg_id:-unknown}"
+          {
+            echo "### Discord release notice"
+            echo "- Release: \`$TAG_NAME\`"
+            echo "- Message id: \`${msg_id:-unknown}\` (edit/delete via the webhook with this id)"
+          } >> "$GITHUB_STEP_SUMMARY"
