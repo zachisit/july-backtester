@@ -50,6 +50,7 @@ KNOWN_KEYS: set[str] = {
     "csv_data_dir",
     # --- Rule-based point-in-time universe (zachisit/july-backtester-private-strategies#70) ---
     "universe_min_price",
+    "universe_price_basis",   # "adjusted" (default) | "split_unadjusted" (#508)
     "universe_min_dollar_volume",
     "universe_min_bars",
     "universe_top_n",
@@ -60,6 +61,7 @@ KNOWN_KEYS: set[str] = {
     "universe_rebase",        # "annual" (default) | "quarterly" | "monthly" | "none"
     "universe_span_cache",
     "parquet_data_dir",
+    "parquet_bare_index_files",  # True = I:VIX may read a bare VIX.parquet as the index (#521)
     "merged_data_root",
     # SECTION 2: Backtest Period & Capital
     "start_date",
@@ -261,6 +263,46 @@ def validate_config(config: dict) -> list[str]:
             warnings.append(msg)
             logger.warning(msg)
 
+    # Value-level check for universe_price_basis (#508). resolve_universe
+    # raises ValueError on a bad value, which main.py turns into one ERROR line
+    # and a DROPPED rule: portfolio -- the same trap as universe_rebase above.
+    # The split-unadjusted basis also needs the corpus's _splits.json once the
+    # screen is on; a missing file raises at resolve time, so say so up front.
+    upb = config.get("universe_price_basis")
+    if upb is not None:
+        import os
+        from helpers.rule_based_universe import (
+            PRICE_BASES, PRICE_BASIS_SPLIT_UNADJUSTED, SPLITS_FILE, resolve_parquet_dir)
+        if upb not in PRICE_BASES:
+            options = "', '".join(PRICE_BASES)
+            msg = (f"WARNING: universe_price_basis {upb!r} is not a known basis "
+                   f"(expected one of '{options}') -- any rule: portfolio will "
+                   f"be DROPPED at run time with a single ERROR line")
+            warnings.append(msg)
+            logger.warning(msg)
+        elif upb == PRICE_BASIS_SPLIT_UNADJUSTED:
+            mp = config.get("universe_min_price")
+            if isinstance(mp, (int, float)) and not isinstance(mp, bool) and mp > 0:
+                split_path = os.path.join(resolve_parquet_dir(config), SPLITS_FILE)
+                if not os.path.exists(split_path):
+                    msg = (f"WARNING: universe_price_basis='split_unadjusted' with "
+                           f"universe_min_price={mp} needs split history at "
+                           f"'{split_path}', which does not exist -- any rule: "
+                           f"portfolio will be DROPPED at run time with a single ERROR line")
+                    warnings.append(msg)
+                    logger.warning(msg)
+
+    # Rotation sub-keys (#491 review item 6). KNOWN_KEYS covers only the top-level
+    # "rotation" key, so a typo such as "rebalance_shedule" silently ran the 21-bar
+    # stride. Unknown sub-keys and a rebalance_schedule that can never be valid are
+    # reported here, at config load (also under --dry-run).
+    rot = config.get("rotation")
+    if isinstance(rot, dict):
+        from helpers.rotation import validate_rotation_config
+        for msg in validate_rotation_config(rot):
+            warnings.append(msg)
+            logger.warning(msg)
+
     # Value-level checks for the position-sizing numerics (#385). These four
     # are read via CONFIG.get(key, default) deep inside the entry loop in
     # helpers/position_sizing.py, so a bad value does not surface as a config
@@ -315,17 +357,14 @@ def validate_config(config: dict) -> list[str]:
             warnings.append(msg)
             logger.warning(msg)
 
-    # The max_portfolio_heat == risk_pct_per_trade cliff (#385). The heat gate
-    # is shown notional(SLIPPED entry) x stop_fraction(RAW entry), so it
-    # evaluates (1 + slippage_pct) times the risk actually taken: a position
-    # risking exactly 1.000% of equity presents as 1.0005% and a 1% cap
-    # rejects it. Measured -- `risk_pct_per_trade: 0.02` with
-    # `max_portfolio_heat: 0.02` takes zero trades on both percentage and ATR
-    # stops, with no error. Pre-existing, but newly REACHABLE: gating the
-    # contract cap is what lets an equity position grow enough to reach the
-    # gate, and #385 is also what promoted both keys to documented dials, so
-    # setting them to the same round number is now a supported path into a
-    # silent zero-trade run. The drift itself is #381-D's.
+    # The max_portfolio_heat == risk_pct_per_trade knife-edge (#385, #550).
+    # Until #550 this was a systematic cliff: the heat gate was shown
+    # notional(SLIPPED entry) x stop_fraction(RAW entry), so a position risking
+    # exactly 1.000% presented as 1.0005% and a 1% cap rejected every one.
+    # #550 measures sizing and heat from the same slipped fill, so the
+    # presented risk now equals the sized risk -- which is exactly the cap, so
+    # admission is decided by float rounding. Still no headroom, still worth a
+    # warning; the `(1 + slippage_pct)` margin is kept as a conservative band.
     _rp = config.get("risk_pct_per_trade")
     _heat = config.get("max_portfolio_heat")
     _slip = config.get("slippage_pct", 0.0)
@@ -336,8 +375,9 @@ def validate_config(config: dict) -> list[str]:
             and _heat <= _rp * (1.0 + _slip)):
         msg = ("WARNING: max_portfolio_heat "
                f"({_heat}) <= risk_pct_per_trade ({_rp}) x (1 + slippage_pct) "
-               f"-- risk_pct_capped will size every equity position to just "
-               f"over the heat cap and take ZERO trades, silently")
+               f"-- no headroom: risk_pct_capped sizes each equity position to "
+               f"the heat cap itself, so float rounding decides whether it is "
+               f"admitted and entries can be rejected silently")
         warnings.append(msg)
         logger.warning(msg)
 

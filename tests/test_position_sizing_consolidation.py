@@ -282,11 +282,18 @@ class TestRiskPctCappedHasTwoOutputs:
     def test_heat_rejects_when_the_real_fraction_is_larger(self):
         """The other direction: dropping the side output does not merely
         over-reject, it also ADMITS trades the real fraction excludes."""
+        # Heat 0.0075, not 0.01 (#550). The position risks a genuine 1.00% of
+        # equity; the 2% proxy presents it as ~0.48%. A 1% cap used to reject
+        # it only because sizing measured the ATR distance without the
+        # signal-close -> fill gap and the heat fraction divided by the raw
+        # price, so it presented as just over 1%. Sized from the real distance
+        # it presents at exactly 1% and a 1% cap admits it, so the cap has to
+        # sit between the two readings to tell them apart.
         res = _run("AAA", "risk_pct_capped", {"type": "atr", "multiplier": 2.0},
-                   price=5000.0, max_portfolio_heat=0.01, max_pct_adv=0.05)
+                   price=5000.0, max_portfolio_heat=0.0075, max_pct_adv=0.05)
         assert res is None or not res.get("trade_log"), (
-            "a ~4% real stop fraction exceeds the 1% heat cap; with the 2% "
-            "proxy it is admitted")
+            "the real 1.00% risk exceeds the 0.75% heat cap; with the 2% "
+            "proxy it reads as ~0.48% and is admitted")
 
 
 class TestSizeMultStaysAtTheCallSite:
@@ -976,26 +983,29 @@ class TestTheCeilingOffSwitchIsNoneNotZero:
 
 
 class TestHeatEqualToRiskPctIsACliff:
-    """`max_portfolio_heat == risk_pct_per_trade` takes ZERO trades, silently.
+    """`max_portfolio_heat == risk_pct_per_trade` leaves no headroom.
 
-    The heat gate is shown `notional(SLIPPED entry) x stop_fraction(RAW entry)`,
-    so it evaluates `(1 + slippage_pct)` times the risk actually taken: a
-    position risking exactly 1.000000% presents as 1.000500% and a 1% cap
-    rejects it. Not a boundary tie — `max_portfolio_heat = 0.010001` still
-    rejects, and the same cell flips to admit at `slippage_pct = 0.0`.
+    Before #550 this was a systematic cliff: the heat gate was shown
+    `notional(SLIPPED entry) x stop_fraction(RAW entry)`, so a position sized
+    to 1.000000% presented as 1.000500% and a 1% cap rejected it -- even
+    `max_portfolio_heat = 0.010001` rejected. #550 measures both the sizing
+    distance and the heat fraction from the slipped fill, so the presented risk
+    IS the sized risk and this cell is admitted.
 
-    Pre-existing at the call site, but newly REACHABLE: gating the contract cap
-    is what lets an equity position grow enough to reach the gate, and #385 is
-    what promoted both keys to documented dials. The drift itself is #381-D's.
-    (@shardul0701 on #390 — the PR body's original explanation of this was
-    wrong; a genuine 1.0% under a 1.0% cap is admitted.)
+    What remains is a knife-edge, not a drift: the presented risk equals the
+    cap to the last float bit, so admission at exactly equal values is decided
+    by rounding (both directions, with or without slippage). The validator
+    still warns about it for that reason. (@shardul0701 on #390 found the
+    original cliff.)
     """
 
-    def test_equal_values_take_no_trade(self):
+    def test_equal_values_no_longer_reject_on_the_anchor_drift(self):
         res = _run("AAA", "risk_pct_capped",
                    {"type": "percentage", "value": 0.05}, price=1000.0,
-                   max_portfolio_heat=0.01, max_pct_adv=0.0)
-        assert res is None or not res.get("trade_log")
+                   max_portfolio_heat=0.010001, max_pct_adv=0.0)
+        assert res is not None and res["trade_log"], (
+            "a 1.000% position under a 1.0001% cap must be admitted; it was "
+            "rejected while heat read the raw-anchored fraction (#550)")
 
     def test_zero_slippage_makes_the_same_config_trade(self):
         """Pins the CAUSE, not just the symptom."""
@@ -1013,7 +1023,7 @@ class TestHeatEqualToRiskPctIsACliff:
                                 "risk_pct_per_trade": 0.01,
                                 "max_portfolio_heat": 0.01,
                                 "slippage_pct": 0.0005})
-        assert any("ZERO trades" in m for m in msgs), msgs
+        assert any("no headroom" in m for m in msgs), msgs
 
     def test_no_warning_when_there_is_headroom(self):
         from helpers.config_validator import validate_config
@@ -1021,4 +1031,4 @@ class TestHeatEqualToRiskPctIsACliff:
                                 "risk_pct_per_trade": 0.01,
                                 "max_portfolio_heat": 0.05,
                                 "slippage_pct": 0.0005})
-        assert not any("ZERO trades" in m for m in msgs), msgs
+        assert not any("no headroom" in m for m in msgs), msgs

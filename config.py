@@ -385,10 +385,12 @@ CONFIG = {
     # --- "fixed_risk" method (issue #501) ---------------------------------
     # shares = floor(min(risk_per_trade * equity / (entry - stop),
     #                    max_position_pct * equity / entry))
-    # The stop is the one the position actually gets (same resolver), so this
-    # needs a stop type that yields a level: percentage, points, atr, signal_bar,
-    # signal_bar_low, signal_column (#548: the strategy's own StopPrice column),
-    # trailing_atr. No stop / stop at or above entry -> no trade.
+    # The stop is the one the position actually gets (same resolver), and
+    # entry - stop is measured from the slipped fill, on both sides (#550), but
+    # BEFORE volume market impact. This needs a stop type that yields a level:
+    # percentage, points, atr, signal_bar, signal_bar_low, signal_column (#548:
+    # the strategy's own StopPrice column), trailing_atr. No stop / stop at or
+    # above entry -> no trade.
     # max_position_pct (SECTION 30) is shared with rotation: a per-position
     # notional cap as a fraction of equity. Default 1.0 = no cap beyond cash.
     "risk_per_trade": 0.005,
@@ -401,9 +403,12 @@ CONFIG = {
     # the same resolver that sets the position's stop, as for fixed_risk.
 
     # Fraction of CURRENT equity to risk per trade, measured through the
-    # actual stop distance. Unlike target_risk_per_trade (used by vol_parity /
+    # actual stop distance: from the slipped fill the trade records to the stop
+    # level it is given (#550), the same resolver fixed_risk uses. Measured
+    # BEFORE volume market impact (volume_impact_coeff), which moves the fill
+    # after sizing. Unlike target_risk_per_trade (used by vol_parity /
     # risk_parity, which derive their own distance), this budget is subject to
-    # the ceiling and fill-price/stop-anchor drift described below.
+    # the ceiling described below.
     "risk_pct_per_trade": 0.01,
 
     # Hard ceiling on the CONTRACT count. Applies to MARGINED instruments
@@ -430,12 +435,10 @@ CONFIG = {
     # or when unrealized short losses leave cash above equity.
     "risk_pct_capped_max_notional_pct": 1.0,
 
-    # NOTE: setting max_portfolio_heat == risk_pct_per_trade takes ZERO trades
-    # on equities. The heat gate is shown notional(SLIPPED entry) x
-    # stop_fraction(RAW entry), so it evaluates (1 + slippage_pct) times the
-    # risk actually taken -- a position risking exactly 1.000% presents as
-    # 1.0005% and a 1% cap rejects it. The config validator warns; the
-    # underlying raw-vs-slipped drift is tracked on #381-D.
+    # NOTE: max_portfolio_heat == risk_pct_per_trade leaves no headroom. Since
+    # #550 the heat gate sees exactly the risk the position is sized to, which
+    # then equals the cap, so float rounding decides admission. Leave a margin
+    # (e.g. heat 0.011 for a 1% budget). The config validator warns.
 
     # Constant contract count for position_sizing_method="fixed_contracts".
     "fixed_contracts_per_trade": 1,
@@ -597,12 +600,33 @@ CONFIG = {
         "enabled": False,          # master switch for the rotation capability
         "rank_strategy": None,     # name of a @register_rotation plugin to run
         "top_n": 5,                # number of names held at once
-        "rebalance_days": 21,      # forced rebalance interval (trading days)
+        "rebalance_days": 21,      # forced rebalance interval (trading days); read only
+                                   #   when rebalance_schedule is None
+        "rebalance_schedule": None,  # None = every rebalance_days bars (default) |
+                                   #   "month_end" | "quarter_end" (last trading day of
+                                   #   Mar/Jun/Sep/Dec) | explicit list of signal dates
+                                   #   (a date with no time = that whole day: snaps to the
+                                   #   day's last bar, also on intraday data).
+                                   #   Non-default schedules hold CASH until the first
+                                   #   scheduled fill. See helpers/rotation.build_rebalance_dates
         "weighting": "equal",      # "equal" (1/top_n) | "fixed_alloc" (allocation_per_trade)
         "sell_buffer_rank": 0,     # hysteresis: keep a holding while its rank
                                    #   <= top_n + sell_buffer_rank (reduces churn)
         "drift_trim_pct": 0.0,     # trim a position only when its weight drifts
                                    #   more than this fraction above target (0 = always)
+        "gate_cadence": None,      # when the regime gate is evaluated: None = signal dates
+                                   #   only (default, unchanged) | "daily" = every bar,
+                                   #   acting only on a change: off -> liquidate at the next
+                                   #   Open; back on -> re-rank that bar, re-form at the next
+                                   #   Open. No change = no trades. No hysteresis:
+                                   #   the gate should debounce itself if it can flap.
+                                   #   See run_rotation(regime_gate)
+        # Idle cash return (#516) — mutually exclusive, both off by default:
+        "cash_rate_annual": 0.0,   # fixed annual rate on idle cash, compounded per
+                                   #   trading day as (1+annual)**(1/252)-1
+        "cash_sweep_symbol": None, # idle cash follows this instrument's close-to-close
+                                   #   return; its frame must be in data and it is
+                                   #   removed from the tradeable universe
     },
 
     # Scale-invariant RELATIVE position cap (issue #293): the largest fraction of

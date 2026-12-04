@@ -472,7 +472,7 @@ class TestReport:
 def test_main_cli_end_to_end(tmp_path):
     """python main.py --portfolio-strategy ... with the parquet provider, then report.py --all."""
     uni = synthetic_universe()
-    names = {"I:VIX": "VIX", "I:VIX3M": "VIX3M"}
+    names = {"I:VIX": "$VIX", "I:VIX3M": "$VIX3M"}  # Norgate spelling (#521)
     for sym, df in uni.items():
         df.index.name = "Datetime"
         df.to_parquet(tmp_path / f"{names.get(sym, sym)}.parquet")
@@ -1076,6 +1076,38 @@ class TestReviewNits:
         (tmp_path / "a.csv").write_bytes(b"tampered\r\n")
         with pytest.raises(SystemExit, match="Checksum mismatch"):
             st.verify_checksums(tmp_path, ["a.csv"])
+
+    def test_staged_indices_resolve_for_the_plugins_default_symbols(self, tmp_path):
+        """PR #522 review: the staged folder must serve I:VIX / I:VIX3M through the
+        parquet reader, which never reads a bare VIX.parquet as the index (#521)."""
+        import hashlib
+        sys.path.insert(0, os.path.join(PROJECT_ROOT, "scripts"))
+        import vix_evrp_stage_frozen_inputs as st
+        from services.parquet_service import get_price_data
+        study, out = tmp_path / "study", tmp_path / "staged"
+        dates = pd.bdate_range("2021-01-04", periods=30)
+        level = {"SPY": 380.0, "$VIX": 22.0, "$VIX3M": 25.0, "VIXY": 12.0}
+        panel = pd.DataFrame({f"{c}_{f}": level[c] + np.arange(30) * 0.1
+                              for c in st.PANEL_SYMBOLS for f in ("Open", "Close")}, index=dates)
+        panel.index.name = "Date"
+        files = {st.PANEL: panel}
+        for rel, px in ((st.SVXY, 50.0), (st.SGOV, 100.0)):
+            files[rel] = pd.DataFrame({"Open": px, "Close": px}, index=dates).rename_axis("Date")
+        sums = []
+        for rel, df in files.items():
+            path = study / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            df.to_csv(path)
+            sums.append(f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {rel}")
+        (study / "SHA256SUMS").write_text("\n".join(sums) + "\n")
+        st.stage(study, out)
+        cfg = {"parquet_data_dir": str(out)}  # the CLI path: no parquet_bare_index_files
+        for sym, col in (("I:VIX", "$VIX"), ("I:VIX3M", "$VIX3M")):
+            df = get_price_data(sym, "2021-01-01", "2021-12-31", cfg)
+            assert df is not None and len(df) == 30, sym
+            assert df["Close"].iloc[0] == pytest.approx(panel[f"{col}_Close"].iloc[0]), sym
+        for sym in ("SPY", "VIXY", "SVXY", "SGOV"):
+            assert get_price_data(sym, "2021-01-01", "2021-12-31", cfg) is not None, sym
 
 
 # ---------------------------------------------------------------------------

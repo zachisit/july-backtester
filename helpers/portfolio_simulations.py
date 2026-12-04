@@ -27,6 +27,23 @@ def _hold_duration_days(entry_dt, exit_dt):
     return int(total_days) if float(total_days).is_integer() else round(total_days, 4)
 
 
+def _whole_units(inst, sizing_method):
+    """True when a cash clamp must land on whole units (#507).
+
+    Mirrors how the sized path decides it: integer-unit instruments go
+    through ``round_units`` and ``fixed_risk`` floors in the sizer (#501).
+    Every other equity method returns a fractional count by design.
+    """
+    return bool(inst.integer_units) or sizing_method == "fixed_risk"
+
+
+def _clamp_units(units, whole):
+    """Floor a cash-clamped count to whole units when ``whole``. The 1e-9
+    matches ``_fixed_risk``'s tolerance so ``3 * p / p`` stays 3; any float
+    overshoot is removed by the caller's one-unit step-down."""
+    return float(max(0.0, np.floor(units + 1e-9))) if whole else units
+
+
 def _equity_contribution(inst, pos, close, side="long"):
     """A position's contribution to account equity, honouring its margin mode.
 
@@ -677,19 +694,6 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
     # instrument reproduces the engine's prior arithmetic byte-for-byte (see
     # helpers/instruments.py); futures branch on margin_mode / integer_units.
     instruments = {sym: _inst.resolve_instrument(sym, CONFIG) for sym in portfolio_data}
-    # cash_full LONGS price point_value on entry, exits and marks. The cash_full
-    # SHORT entry still budgets and reserves collateral as shares * price with
-    # no multiplier, so point_value != 1 shorts stay rejected (#510 W2, #525 C1).
-    _bad_pv_short = sorted(
-        s for s, i in instruments.items()
-        if i.margin_mode == _inst.CASH_FULL and i.point_value != 1.0
-        and s in signals and (signals[s] == -2).any())
-    if _bad_pv_short:
-        raise ValueError(
-            "point_value != 1 is not supported for cash_full (cash-funded) "
-            f"SHORT entries: {', '.join(_bad_pv_short)}. Longs are supported; "
-            "use an initial_margin (futures) instrument to short a multiplier.")
-
     cash = initial_capital
     reserved_margin = 0.0  # initial margin reserved by open futures positions (buying-power)
     # Collateral reserved by open EQUITY shorts (#430): a constraint on new entries,
@@ -1917,7 +1921,17 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                         and not _s_gap_exit_now):
                     _reject_signal_column_entry(symbol, "short", sig_date, df)
                     continue
-                _s_ir = float(_s_stop - ep) if (pd.notna(_s_stop) and _s_stop > ep) else None
+                # #550: risk is measured from the fill the short records, not the
+                # raw `ep`. The stop LEVEL stays anchored where it was set above;
+                # only the sizing/InitialRisk distance moves to the slipped fill.
+                # The guard stays on the RAW `ep`, so which entries are taken is
+                # unchanged: a stop at or below `ep` (gapped through, under
+                # "ignore"/"exit_at_open") still yields no distance, even when
+                # the lower slipped fill sits under it. `_s_stop > ep` implies
+                # `_s_stop > _s_entry_fill`, so the distance is always positive.
+                _s_entry_fill = _inst.apply_slippage(inst_se, ep, "sell")
+                _s_ir = (float(_s_stop - _s_entry_fill)
+                         if (pd.notna(_s_stop) and _s_stop > ep) else None)
 
                 # --- CAPTURE FEATURES AT ENTRY (mirror of the long entry block) ---
                 # Read from the SIGNAL bar (sig_date), not the fill bar (issue
@@ -1956,11 +1970,19 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                 # stop BEFORE sizing, which is why it is handed the REALISED
                 # distance rather than predicting one. See #391.
                 _s_eq_sizing_method = CONFIG.get('position_sizing_method', 'fixed')
+                # #550: the two risk-BUDGETED methods size from the fill-based
+                # `_s_ir`. risk_parity keeps the raw-open distance it had, so
+                # its long/short legs stay matched until #381-D unifies the long
+                # leg's fraction; only its InitialRisk moves to the fill basis.
+                _s_budgeted = _s_eq_sizing_method in ("fixed_risk", "risk_pct_capped")
+                _s_size_ir = (_s_ir if _s_budgeted else
+                              (float(_s_stop - ep) if (pd.notna(_s_stop) and _s_stop > ep)
+                               else None))
                 df_se = portfolio_data[symbol]
                 _s_sizing_kwargs_base = {
                     "diagnostics": _sizing_diag, "diagnostic_symbol": symbol,
                     "stop_type": stop_config.get("type", "none"),
-                    "stop_distance_points": _s_ir,
+                    "stop_distance_points": _s_size_ir,
                     "point_value": inst_se.point_value,
                     "margined": inst_se.margin_mode == _inst.INITIAL_MARGIN,
                 }
@@ -1984,9 +2006,9 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                 # This equity-specific fraction does not control either
                 # futures gate.
                 _s_heat_frac = (
-                    _s_ir / ep
+                    (_s_ir / _s_entry_fill if _s_budgeted else _s_size_ir / ep)
                     if (_s_eq_sizing_method in ("risk_parity", "risk_pct_capped")
-                        and _s_ir and _s_ir > 0 and ep and ep > 0)
+                        and _s_size_ir and _s_size_ir > 0 and _s_entry_fill > 0)
                     else CONFIG.get("target_risk_per_trade", 0.02))
                 # NOTE: no `stop_distance_pct` here. It would be DEAD --
                 # `_risk_parity` prefers `stop_distance_points` when both are
@@ -2011,7 +2033,7 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                     # slippage above. `ep` stays the RAW anchor for the stop/target levels
                     # already computed from it (_s_stop/_s_target); this slipped price is
                     # only the realized fill used for margin/notional/P&L accounting.
-                    _s_entry_fill = _inst.apply_slippage(inst_se, ep, "sell")
+                    # `_s_entry_fill` is computed above, before `_s_ir` (#550).
                     _free = cash - reserved_margin
                     _s_sizing_method = _s_eq_sizing_method
                     # ALL SIX methods, not the two-name list this used to
@@ -2063,7 +2085,7 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                             :(sig_date if pd.notna(sig_date) else date)],
                         config=CONFIG,
                         allocation_pct=allocation_pct,
-                        stop_distance_points=_s_ir,
+                        stop_distance_points=_s_size_ir,
                         point_value=inst_se.point_value,
                         # Always True here -- this block is inside the
                         # INITIAL_MARGIN branch -- but written as the
@@ -2236,7 +2258,7 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                     # `ep` stays the RAW anchor for the stop/target levels already
                     # computed from it above; the slipped/impacted price is only
                     # the realized fill used for notional / P&L accounting.
-                    _s_entry_fill = _inst.apply_slippage(inst_se, ep, "sell")
+                    # `_s_entry_fill` is computed above, before `_s_ir` (#550).
                     # Equity buying power is cash net of existing short collateral.
                     # The configured method chooses units below; the final clamp
                     # accounts for this entry's collateral and commission.
@@ -2330,8 +2352,9 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                     # entry commission. Keep this after the heat check, like
                     # the long leg's affordability clamp.
                     # A positive requirement reserves a fraction of notional;
-                    # zero retains the legacy per-entry full-cash clamp.
-                    _s_budget_price = _s_entry_fill * (
+                    # zero retains the legacy per-entry full-cash clamp. Per-unit
+                    # notional carries point_value (== fill at pv 1, #528).
+                    _s_budget_price = _inst.notional(inst_se, 1.0, _s_entry_fill) * (
                         _short_margin_req if _short_margin_req > 0 else 1.0)
                     _s_unit_budget = _s_budget_price + _inst.commission(inst_se, 1.0)
                     if _s_unit_budget <= 0:
@@ -2339,9 +2362,17 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                         continue
                     if _s_bp / _s_unit_budget < shares:
                         _sizing_diag.record("clamped_by_cash", symbol)
-                    shares = min(shares, _s_bp / _s_unit_budget)
-                    while shares * _s_budget_price + _inst.commission(inst_se, shares) > _s_bp:
-                        shares = float(np.nextafter(shares, 0.0))
+                    # #507: a clamped count keeps the method's unit rule
+                    # (whole shares under fixed_risk), as on the long leg.
+                    _s_whole = _whole_units(inst_se, _s_eq_sizing_method)
+                    _s_cash_whole = False   # cash bound under the whole-unit rule
+                    if _s_bp / _s_unit_budget < shares:
+                        shares = _clamp_units(_s_bp / _s_unit_budget, _s_whole)
+                        _s_cash_whole = _s_whole
+                    while (shares > 0 and shares * _s_budget_price
+                           + _inst.commission(inst_se, shares) > _s_bp):
+                        shares = ((shares - 1.0) if _s_whole
+                                  else float(np.nextafter(shares, 0.0)))
                     if shares <= 0:
                         _cand(symbol, "short", sig_date, False,
                               "zero_size" if _s_sized_zero else "cash")
@@ -2359,6 +2390,14 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                                 continue
                             if _s_max_shares < shares:
                                 _sizing_diag.record("clamped_by_adv", symbol)
+                                # #507 review: keep a cash-bound whole-unit
+                                # count whole through the ADV cut; 0 whole
+                                # units is an ADV refusal (mirror of long).
+                                if _s_cash_whole:
+                                    _s_max_shares = _clamp_units(_s_max_shares, True)
+                                    if _s_max_shares <= 0:
+                                        _cand(symbol, "short", sig_date, False, "adv")
+                                        continue
                             shares = min(shares, _s_max_shares)
 
                     # Market impact: a short SALE fills LOWER as size grows
@@ -2373,13 +2412,18 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                             _s_entry_fill = _s_entry_fill * (1 - _s_impact_add)
                             _s_entry_impact_bps = round(_s_impact_add * 10000, 1)
 
+                    # Whole-unit instruments are floored here, after the cash
+                    # clamp and ADV cap, as the long path rounds after its cap
+                    # (#525). Flooring only shrinks the size, so it still fits;
+                    # identity for fractional units (QA on #530).
+                    shares = _inst.round_units(inst_se, shares)
                     # Match the cash-long minimum meaningful equity size.
                     if shares <= 0.001:
                         _cand(symbol, "short", sig_date, False,
                               "zero_size" if _s_sized_zero else "cash")
                         continue
                     # --- PER-BAR ENTRY LIMITS (#500) ---
-                    _s_bar_risk = (shares * (_s_stop - _s_entry_fill)
+                    _s_bar_risk = (shares * inst_se.point_value * (_s_stop - _s_entry_fill)
                                    if pd.notna(_s_stop) and _s_stop > _s_entry_fill
                                    else _inst.notional(inst_se, shares, _s_entry_fill) * _s_stop_dist)
                     _blr = _bar_limit_reason(_s_bar_risk, total_equity)
@@ -2390,15 +2434,17 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                     _cand(symbol, "short", sig_date, True, shares=shares, fill=_s_entry_fill)
                     commission = _inst.commission(inst_se, shares)
                     cash -= commission   # proceeds and collateral cancel; only commission is a real cash cost
-                    # Reserve collateral off the FINAL (post-ADV-cap) notional (#430).
-                    _s_collateral = shares * _s_entry_fill * _short_margin_req
+                    # Reserve collateral off the FINAL (post-ADV-cap) notional (#430),
+                    # point_value included (#528).
+                    _s_notional = _inst.notional(inst_se, shares, _s_entry_fill)
+                    _s_collateral = _s_notional * _short_margin_req
                     reserved_short_collateral += _s_collateral
                     # Recompute registered heat risk from the FINAL post-ADV-cap
                     # share count (#317), mirroring the long path.
                     _s_new_risk = _inst.notional(inst_se, shares, _s_entry_fill) * _s_stop_dist
                     short_positions[symbol] = {
                         'entry_date': date, 'entry_price': _s_entry_fill, 'raw_entry_price': ep,
-                        'shares': shares, 'notional': shares * _s_entry_fill, 'total_borrow_cost': 0.0,
+                        'shares': shares, 'notional': _s_notional, 'total_borrow_cost': 0.0,
                         'margin': 0.0, 'collateral': _s_collateral,
                         'stop_loss_level': _s_stop, 'initial_stop_loss_level': _s_stop,
                         'trail_target': _s_target, 'atr_locked': _s_atr,
@@ -2692,123 +2738,22 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                 inst = instruments[symbol]
                 if sizing_method == "risk_pct_capped":
                     # Resolve the stop distance IN POINTS and hand it to
-                    # position_sizing._risk_pct_capped, which owns the arithmetic
-                    # (#384). Only the resolution stays here: it reads the ATR at
-                    # the signal bar and the live stop_config, neither of which the
-                    # sizing module has.
-                    _rp_stop_dist_pts = None
-                    _stype_sz = stop_config.get("type", "none")
-                    if _stype_sz == "trailing_atr":
-                        # Signal bar, not prev(fill bar) -- see the `atr` stop
-                        # anchor below. Wrong under execution_time="close", and
-                        # here it sets the SHARE COUNT.
-                        _dbe_sz = signal_date
-                        if pd.notna(_dbe_sz) and _dbe_sz in df.index:
-                            _atr_sz = df.loc[_dbe_sz].get('ATR_14')
-                            if pd.notna(_atr_sz):
-                                _eff_sz = float(_atr_sz) * stop_config.get("stop_mult", 1.0)
-                                _pc_sz = stop_config.get("point_cap")
-                                if _pc_sz is not None and _pc_sz > 0:
-                                    _eff_sz = min(_eff_sz, _pc_sz)
-                                _rp_stop_dist_pts = _eff_sz
-                    elif _stype_sz == "percentage":
-                        # Use the RAW pre-slippage price for consistency with the
-                        # stop-level anchor computed later in this function for
-                        # the same stop type -- using the slipped entry_price here
-                        # would size against a slightly different (shrunk) stop
-                        # distance than the one the position is actually stopped at.
-                        _rp_stop_dist_pts = stop_config.get("value", 0.05) * raw_entry_price
-                    elif _stype_sz == "atr":
-                        # Signal bar, not prev(fill bar) -- as above.
-                        _dbe_sz = signal_date
-                        if pd.notna(_dbe_sz) and _dbe_sz in df.index:
-                            _atr_sz = df.loc[_dbe_sz].get('ATR_14')
-                            if pd.notna(_atr_sz):
-                                _eff_sz = float(_atr_sz) * stop_config.get("multiplier", 3.0)
-                                _pc_sz = stop_config.get("point_cap")
-                                if _pc_sz is not None and _pc_sz > 0:
-                                    _eff_sz = min(_eff_sz, _pc_sz)
-                                _rp_stop_dist_pts = _eff_sz
-                    elif _stype_sz == "points":
-                        # THE one stop type whose distance is natively expressed
-                        # in the unit this ladder asks for -- and the one it could
-                        # not get (#385; @shardul0701's "second ladder" on #388).
-                        #
-                        # The engine resolves the same physical quantity twice in
-                        # this entry block, ~90 lines apart, with different
-                        # coverage: the risk_parity FRACTION ladder above handles
-                        # five stop types, this POINTS ladder handled three. The
-                        # fraction ladder even reads stop_config["value"] and
-                        # DIVIDES it by raw_entry_price to manufacture a fraction
-                        # -- out of the number this branch needed verbatim.
-                        #
-                        # `points` + risk_pct_capped is the futures-native pairing
-                        # and long-only it took ZERO trades for a whole backtest,
-                        # silently. Matched pair differing only in side (MES,
-                        # points stop, price 1000): long None, short 20 contracts.
-                        # The short leg is right because it is handed the REALISED
-                        # initial risk instead of re-deriving a subset of it.
-                        _pv_sz = stop_config.get("value")
-                        if _pv_sz is not None and _pv_sz > 0:
-                            _rp_stop_dist_pts = float(_pv_sz)
-                    elif _stype_sz == "signal_bar":
-                        # Same gap, same fix. The level is the signal bar's own
-                        # extreme, known before entry -- signal_bar_stop_level is
-                        # what the stop path itself calls, so deriving it here
-                        # keeps sizing and the stop on the SAME number.
-                        #
-                        # `bars_back` MUST be walked, exactly as the fraction
-                        # ladder does ~100 lines up and as the stop path does at
-                        # :1732. The first version of this branch anchored to
-                        # `signal_date` directly and pinned the share count at
-                        # 100.00 regardless of bars_back -- insensitivity to the
-                        # parameter being the signature. The resulting error is
-                        # UNBOUNDED in the gap between the trigger low and the
-                        # walked-back low (2x at lead_low=80, 5x at 50) and it is
-                        # OVER-risk, which #384's cap never was. The heat gate
-                        # cannot catch it either: :1468 hands it
-                        # `_rp_stop_dist_pts / raw_entry_price`, so the sizer and
-                        # the guard that exists to check the sizer read the same
-                        # wrong number. Measured admitting a 5.005% position under
-                        # a 1.1% cap. (@shardul0701 on #390.)
-                        #
-                        # This is the SECOND parameter of the stop this ladder
-                        # omitted -- stop type first, anchor bar now, and `buffer`
-                        # survives only because it happened to be carried. The
-                        # root is that the long path sizes ~250 lines BEFORE it
-                        # sets the stop, so it has to predict it; the short leg
-                        # cannot have this class of bug because it is handed the
-                        # REALISED distance. Hoisting the stop resolution above
-                        # the sizing call deletes both ladders instead of
-                        # synchronising them -- tracked separately, not here.
-                        _sb_sz = _walk_back(prev_trading_dates[symbol],
-                                            signal_date,
-                                            stop_config.get("bars_back", 0))
-                        if pd.notna(_sb_sz) and _sb_sz in df.index:
-                            _sb_bar = df.loc[_sb_sz]
-                            _sb_lvl = _inst.signal_bar_stop_level(
-                                _sb_bar.get('High'), _sb_bar.get('Low'),
-                                stop_config.get("buffer", 0.0), "long")
-                            if _sb_lvl is not None and _sb_lvl < raw_entry_price:
-                                # Protective side only: a next-open that gaps
-                                # through the extreme leaves the level ABOVE the
-                                # fill, so raw - lvl is negative.
-                                #
-                                # REDUNDANT for the share count and kept anyway.
-                                # `_risk_pct_capped` rejects `<= 0` itself, so
-                                # both paths reach zero units -- removing this
-                                # guard passes every test, which is how I found
-                                # out rather than by reasoning. What it does
-                                # change is what leaves this block: without it a
-                                # NEGATIVE distance is written into
-                                # sizing_kwargs, where the next reader of that
-                                # key has no way to tell it from a real one. The
-                                # stop path guards the same way at :1520; the two
-                                # sites agreeing is worth more than the line.
-                                _rp_stop_dist_pts = float(raw_entry_price - _sb_lvl)
-
-                    if _stype_sz in ("signal_bar_low", "signal_column"):
-                        _rp_stop_dist_pts = sizing_kwargs.get("stop_distance_points")
+                    # position_sizing._risk_pct_capped, which owns the arithmetic (#384).
+                    #
+                    # #550: the distance is `entry_price - stop`, from the SAME resolver
+                    # that sets the position's stop (as fixed_risk does), measured from
+                    # the slipped fill the trade records. The per-stop-type ladder this
+                    # replaces measured from the RAW price (percentage, points,
+                    # signal_bar) or as a bare ATR multiple (atr), so it under-measured
+                    # the real risk by the entry slippage -- and, for `atr` under
+                    # execution_time="open", by the gap between the signal-bar close the
+                    # level hangs off and the next open (+33% over budget on a 2-point
+                    # gap with zero slippage). Stop LEVELS are unchanged.
+                    _rp_stop = _initial_long_stop(symbol, df, signal_date,
+                                                  raw_entry_price, entry_price)[0]
+                    _rp_stop_dist_pts = (float(entry_price - _rp_stop)
+                                         if pd.notna(_rp_stop) and _rp_stop < entry_price
+                                         else None)
                     sizing_kwargs["stop_distance_points"] = _rp_stop_dist_pts
                     sizing_kwargs["point_value"] = inst.point_value
                     # #385: the integer floor and max_contracts_cap are contract-
@@ -2831,10 +2776,10 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                         # observed), so check_portfolio_heat() spuriously rejects
                         # already-correctly-risk-capped trades once notional grows
                         # large relative to equity. Populate the real fraction so the
-                        # heat check evaluates the position's actual risk. Divide by
-                        # raw_entry_price (not the slipped entry_price) to match the
-                        # anchor _rp_stop_dist_pts was computed against above.
-                        sizing_kwargs["stop_distance_pct"] = _rp_stop_dist_pts / raw_entry_price
+                        # heat check evaluates the position's actual risk. Divided by
+                        # the slipped entry_price, the fill the distance is measured
+                        # from (#550), so notional x fraction == units x distance.
+                        sizing_kwargs["stop_distance_pct"] = _rp_stop_dist_pts / entry_price
 
                 shares = calculate_position_size(
                     method=sizing_method,
@@ -2860,6 +2805,7 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                 shares = shares * _size_mult
                 _sized_zero = not (shares > 0)   # sizing itself declined (e.g. no stop distance)
                 _adv_cut = False                  # the ADV cap reduced this order
+                _cash_whole = False               # cash bound under the whole-unit rule (#507)
 
                 # risk_pct_capped and fixed_contracts already answer in UNITS
                 # (contracts/shares); the other four return equity-equivalent
@@ -2926,7 +2872,10 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                     capital_needed = _inst.margin_required(inst, shares, entry_price)
                     if capital_needed > _bp:
                         # Per-unit cost carries point_value (== entry_price at pv 1).
-                        shares = _bp / _inst.margin_required(inst, 1, entry_price)
+                        # #507: keep the method's unit rule through the clamp.
+                        _cash_whole = _whole_units(inst, sizing_method)
+                        shares = _clamp_units(
+                            _bp / _inst.margin_required(inst, 1, entry_price), _cash_whole)
                         _sizing_diag.record("clamped_by_cash", symbol)
 
                 # --- VOLUME-BASED LIQUIDITY FILTER ---
@@ -2942,6 +2891,16 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                         if max_shares_allowed < shares:
                             _sizing_diag.record("clamped_by_adv", symbol)
                             _adv_cut = True
+                            # #507 review: once cash has bound a whole-unit
+                            # count, the ADV cut must not hand back a fraction
+                            # (1 share -> 0.5). Floor it; 0 whole units is an
+                            # ADV refusal. ADV-only cuts keep their size.
+                            if _cash_whole:
+                                max_shares_allowed = _clamp_units(
+                                    max_shares_allowed, True)
+                                if max_shares_allowed <= 0:
+                                    _cand(symbol, "long", signal_date, False, "adv")
+                                    continue
                         shares = min(shares, max_shares_allowed)
 
                 # --- VOLUME-BASED MARKET IMPACT ---
@@ -3005,29 +2964,33 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                     total_cost = _entry_cost(shares)
                     if total_cost > _bp:
                         _sizing_diag.record("clamped_by_cash", symbol)
-                        # Largest size the cash covers, from the per-unit cost.
+                        # Largest size the cash covers, from the per-unit cost
+                        # (#496 instrument cost helpers).
                         _unit_cost = _entry_cost(1.0)
-                        # Re-apply the instrument's rounding rule to the clamped
-                        # size: round_units ran above on the pre-clamp size, so
-                        # an integer_units override was left fractional here
-                        # (999.50025 shares at $100 + $0.05). Identity for
-                        # fractional-unit equities.
-                        shares = (_inst.round_units(inst, _bp / _unit_cost)
+                        # Whole units when the instrument is integer-unit (#510
+                        # review W1) or the method is (fixed_risk, #507), so the
+                        # clamp cannot hand back a fractional size and leftover
+                        # cash can still fund a cheaper later candidate on this
+                        # bar. Identity for fractional-unit methods.
+                        _whole = _whole_units(inst, sizing_method)
+                        shares = (_clamp_units(_bp / _unit_cost, _whole)
                                   if _unit_cost > 0 else 0.0)
-                        if shares <= 0:  # Cannot afford even a fraction of a share
+                        if shares <= 0:  # Cannot afford even a fraction (or one whole unit)
                             _cand(symbol, "long", signal_date, False, "cash")
                             continue
                         total_cost = _entry_cost(shares)
                         # Division followed by separate notional/fee products can
                         # round a fully affordable trade a few ULPs above cash
                         # (#488). Step down to a representable size that really
-                        # fits, rather than rejecting the entire entry or overdrawing.
-                        # Whole-unit instruments step down one unit, as the
-                        # futures branch does, so the size stays whole.
-                        while total_cost > _bp:
-                            shares = (shares - 1.0 if inst.integer_units
+                        # fits (one whole unit at a time under the whole-unit
+                        # rule), rather than rejecting the entire entry or overdrawing.
+                        while total_cost > _bp and shares > 0:
+                            shares = (shares - 1.0 if _whole
                                       else float(np.nextafter(shares, 0.0)))
                             total_cost = _entry_cost(shares)
+                        if shares <= 0:
+                            _cand(symbol, "long", signal_date, False, "cash")
+                            continue
                     can_afford = _bp >= total_cost and shares > 0.001
 
                 # Final check: Ensure we can afford the trade and it's a meaningful size
