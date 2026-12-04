@@ -2028,7 +2028,17 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                         _cand(symbol, "short", sig_date, False, "gap_below_stop")
                         continue
                     _s_gap_exit_now = True
-                _s_ir = float(_s_stop - ep) if (pd.notna(_s_stop) and _s_stop > ep) else None
+                # #550: risk is measured from the fill the short records, not the
+                # raw `ep`. The stop LEVEL stays anchored where it was set above;
+                # only the sizing/InitialRisk distance moves to the slipped fill.
+                # The guard stays on the RAW `ep`, so which entries are taken is
+                # unchanged: a stop at or below `ep` (gapped through, under
+                # "ignore"/"exit_at_open") still yields no distance, even when
+                # the lower slipped fill sits under it. `_s_stop > ep` implies
+                # `_s_stop > _s_entry_fill`, so the distance is always positive.
+                _s_entry_fill = _inst.apply_slippage(inst_se, ep, "sell")
+                _s_ir = (float(_s_stop - _s_entry_fill)
+                         if (pd.notna(_s_stop) and _s_stop > ep) else None)
 
                 # --- CAPTURE FEATURES AT ENTRY (mirror of the long entry block) ---
                 # Read from the SIGNAL bar (sig_date), not the fill bar (issue
@@ -2067,11 +2077,19 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                 # stop BEFORE sizing, which is why it is handed the REALISED
                 # distance rather than predicting one. See #391.
                 _s_eq_sizing_method = CONFIG.get('position_sizing_method', 'fixed')
+                # #550: the two risk-BUDGETED methods size from the fill-based
+                # `_s_ir`. risk_parity keeps the raw-open distance it had, so
+                # its long/short legs stay matched until #381-D unifies the long
+                # leg's fraction; only its InitialRisk moves to the fill basis.
+                _s_budgeted = _s_eq_sizing_method in ("fixed_risk", "risk_pct_capped")
+                _s_size_ir = (_s_ir if _s_budgeted else
+                              (float(_s_stop - ep) if (pd.notna(_s_stop) and _s_stop > ep)
+                               else None))
                 df_se = portfolio_data[symbol]
                 _s_sizing_kwargs_base = {
                     "diagnostics": _sizing_diag, "diagnostic_symbol": symbol,
                     "stop_type": stop_config.get("type", "none"),
-                    "stop_distance_points": _s_ir,
+                    "stop_distance_points": _s_size_ir,
                     "point_value": inst_se.point_value,
                     "margined": inst_se.margin_mode == _inst.INITIAL_MARGIN,
                 }
@@ -2103,9 +2121,9 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                 # This equity-specific fraction does not control either
                 # futures gate.
                 _s_heat_frac = (
-                    _s_ir / ep
+                    (_s_ir / _s_entry_fill if _s_budgeted else _s_size_ir / ep)
                     if (_s_eq_sizing_method in ("risk_parity", "risk_pct_capped")
-                        and _s_ir and _s_ir > 0 and ep and ep > 0)
+                        and _s_size_ir and _s_size_ir > 0 and _s_entry_fill > 0)
                     else CONFIG.get("target_risk_per_trade", 0.02))
                 # NOTE: no `stop_distance_pct` here. It would be DEAD --
                 # `_risk_parity` prefers `stop_distance_points` when both are
@@ -2130,7 +2148,7 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                     # slippage above. `ep` stays the RAW anchor for the stop/target levels
                     # already computed from it (_s_stop/_s_target); this slipped price is
                     # only the realized fill used for margin/notional/P&L accounting.
-                    _s_entry_fill = _inst.apply_slippage(inst_se, ep, "sell")
+                    # `_s_entry_fill` is computed above, before `_s_ir` (#550).
                     _free = cash - reserved_margin
                     _s_sizing_method = _s_eq_sizing_method
                     # ALL SIX methods, not the two-name list this used to
@@ -2182,7 +2200,7 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                             :(sig_date if pd.notna(sig_date) else date)],
                         config=CONFIG,
                         allocation_pct=allocation_pct,
-                        stop_distance_points=_s_ir,
+                        stop_distance_points=_s_size_ir,
                         point_value=inst_se.point_value,
                         # Always True here -- this block is inside the
                         # INITIAL_MARGIN branch -- but written as the
@@ -2355,7 +2373,7 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                     # `ep` stays the RAW anchor for the stop/target levels already
                     # computed from it above; the slipped/impacted price is only
                     # the realized fill used for notional / P&L accounting.
-                    _s_entry_fill = _inst.apply_slippage(inst_se, ep, "sell")
+                    # `_s_entry_fill` is computed above, before `_s_ir` (#550).
                     # Equity buying power is cash net of existing short collateral.
                     # The configured method chooses units below; the final clamp
                     # accounts for this entry's collateral and commission.
@@ -2847,123 +2865,22 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                 inst = instruments[symbol]
                 if sizing_method == "risk_pct_capped":
                     # Resolve the stop distance IN POINTS and hand it to
-                    # position_sizing._risk_pct_capped, which owns the arithmetic
-                    # (#384). Only the resolution stays here: it reads the ATR at
-                    # the signal bar and the live stop_config, neither of which the
-                    # sizing module has.
-                    _rp_stop_dist_pts = None
-                    _stype_sz = stop_config.get("type", "none")
-                    if _stype_sz == "trailing_atr":
-                        # Signal bar, not prev(fill bar) -- see the `atr` stop
-                        # anchor below. Wrong under execution_time="close", and
-                        # here it sets the SHARE COUNT.
-                        _dbe_sz = signal_date
-                        if pd.notna(_dbe_sz) and _dbe_sz in df.index:
-                            _atr_sz = df.loc[_dbe_sz].get('ATR_14')
-                            if pd.notna(_atr_sz):
-                                _eff_sz = float(_atr_sz) * stop_config.get("stop_mult", 1.0)
-                                _pc_sz = stop_config.get("point_cap")
-                                if _pc_sz is not None and _pc_sz > 0:
-                                    _eff_sz = min(_eff_sz, _pc_sz)
-                                _rp_stop_dist_pts = _eff_sz
-                    elif _stype_sz == "percentage":
-                        # Use the RAW pre-slippage price for consistency with the
-                        # stop-level anchor computed later in this function for
-                        # the same stop type -- using the slipped entry_price here
-                        # would size against a slightly different (shrunk) stop
-                        # distance than the one the position is actually stopped at.
-                        _rp_stop_dist_pts = stop_config.get("value", 0.05) * raw_entry_price
-                    elif _stype_sz == "atr":
-                        # Signal bar, not prev(fill bar) -- as above.
-                        _dbe_sz = signal_date
-                        if pd.notna(_dbe_sz) and _dbe_sz in df.index:
-                            _atr_sz = df.loc[_dbe_sz].get('ATR_14')
-                            if pd.notna(_atr_sz):
-                                _eff_sz = float(_atr_sz) * stop_config.get("multiplier", 3.0)
-                                _pc_sz = stop_config.get("point_cap")
-                                if _pc_sz is not None and _pc_sz > 0:
-                                    _eff_sz = min(_eff_sz, _pc_sz)
-                                _rp_stop_dist_pts = _eff_sz
-                    elif _stype_sz == "points":
-                        # THE one stop type whose distance is natively expressed
-                        # in the unit this ladder asks for -- and the one it could
-                        # not get (#385; @shardul0701's "second ladder" on #388).
-                        #
-                        # The engine resolves the same physical quantity twice in
-                        # this entry block, ~90 lines apart, with different
-                        # coverage: the risk_parity FRACTION ladder above handles
-                        # five stop types, this POINTS ladder handled three. The
-                        # fraction ladder even reads stop_config["value"] and
-                        # DIVIDES it by raw_entry_price to manufacture a fraction
-                        # -- out of the number this branch needed verbatim.
-                        #
-                        # `points` + risk_pct_capped is the futures-native pairing
-                        # and long-only it took ZERO trades for a whole backtest,
-                        # silently. Matched pair differing only in side (MES,
-                        # points stop, price 1000): long None, short 20 contracts.
-                        # The short leg is right because it is handed the REALISED
-                        # initial risk instead of re-deriving a subset of it.
-                        _pv_sz = stop_config.get("value")
-                        if _pv_sz is not None and _pv_sz > 0:
-                            _rp_stop_dist_pts = float(_pv_sz)
-                    elif _stype_sz == "signal_bar":
-                        # Same gap, same fix. The level is the signal bar's own
-                        # extreme, known before entry -- signal_bar_stop_level is
-                        # what the stop path itself calls, so deriving it here
-                        # keeps sizing and the stop on the SAME number.
-                        #
-                        # `bars_back` MUST be walked, exactly as the fraction
-                        # ladder does ~100 lines up and as the stop path does at
-                        # :1732. The first version of this branch anchored to
-                        # `signal_date` directly and pinned the share count at
-                        # 100.00 regardless of bars_back -- insensitivity to the
-                        # parameter being the signature. The resulting error is
-                        # UNBOUNDED in the gap between the trigger low and the
-                        # walked-back low (2x at lead_low=80, 5x at 50) and it is
-                        # OVER-risk, which #384's cap never was. The heat gate
-                        # cannot catch it either: :1468 hands it
-                        # `_rp_stop_dist_pts / raw_entry_price`, so the sizer and
-                        # the guard that exists to check the sizer read the same
-                        # wrong number. Measured admitting a 5.005% position under
-                        # a 1.1% cap. (@shardul0701 on #390.)
-                        #
-                        # This is the SECOND parameter of the stop this ladder
-                        # omitted -- stop type first, anchor bar now, and `buffer`
-                        # survives only because it happened to be carried. The
-                        # root is that the long path sizes ~250 lines BEFORE it
-                        # sets the stop, so it has to predict it; the short leg
-                        # cannot have this class of bug because it is handed the
-                        # REALISED distance. Hoisting the stop resolution above
-                        # the sizing call deletes both ladders instead of
-                        # synchronising them -- tracked separately, not here.
-                        _sb_sz = _walk_back(prev_trading_dates[symbol],
-                                            signal_date,
-                                            stop_config.get("bars_back", 0))
-                        if pd.notna(_sb_sz) and _sb_sz in df.index:
-                            _sb_bar = df.loc[_sb_sz]
-                            _sb_lvl = _inst.signal_bar_stop_level(
-                                _sb_bar.get('High'), _sb_bar.get('Low'),
-                                stop_config.get("buffer", 0.0), "long")
-                            if _sb_lvl is not None and _sb_lvl < raw_entry_price:
-                                # Protective side only: a next-open that gaps
-                                # through the extreme leaves the level ABOVE the
-                                # fill, so raw - lvl is negative.
-                                #
-                                # REDUNDANT for the share count and kept anyway.
-                                # `_risk_pct_capped` rejects `<= 0` itself, so
-                                # both paths reach zero units -- removing this
-                                # guard passes every test, which is how I found
-                                # out rather than by reasoning. What it does
-                                # change is what leaves this block: without it a
-                                # NEGATIVE distance is written into
-                                # sizing_kwargs, where the next reader of that
-                                # key has no way to tell it from a real one. The
-                                # stop path guards the same way at :1520; the two
-                                # sites agreeing is worth more than the line.
-                                _rp_stop_dist_pts = float(raw_entry_price - _sb_lvl)
-
-                    if _stype_sz == "signal_bar_low":
-                        _rp_stop_dist_pts = sizing_kwargs.get("stop_distance_points")
+                    # position_sizing._risk_pct_capped, which owns the arithmetic (#384).
+                    #
+                    # #550: the distance is `entry_price - stop`, from the SAME resolver
+                    # that sets the position's stop (as fixed_risk does), measured from
+                    # the slipped fill the trade records. The per-stop-type ladder this
+                    # replaces measured from the RAW price (percentage, points,
+                    # signal_bar) or as a bare ATR multiple (atr), so it under-measured
+                    # the real risk by the entry slippage -- and, for `atr` under
+                    # execution_time="open", by the gap between the signal-bar close the
+                    # level hangs off and the next open (+33% over budget on a 2-point
+                    # gap with zero slippage). Stop LEVELS are unchanged.
+                    _rp_stop = _initial_long_stop(symbol, df, signal_date,
+                                                  raw_entry_price, entry_price)[0]
+                    _rp_stop_dist_pts = (float(entry_price - _rp_stop)
+                                         if pd.notna(_rp_stop) and _rp_stop < entry_price
+                                         else None)
                     sizing_kwargs["stop_distance_points"] = _rp_stop_dist_pts
                     sizing_kwargs["point_value"] = inst.point_value
                     # #385: the integer floor and max_contracts_cap are contract-
@@ -2986,10 +2903,10 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                         # observed), so check_portfolio_heat() spuriously rejects
                         # already-correctly-risk-capped trades once notional grows
                         # large relative to equity. Populate the real fraction so the
-                        # heat check evaluates the position's actual risk. Divide by
-                        # raw_entry_price (not the slipped entry_price) to match the
-                        # anchor _rp_stop_dist_pts was computed against above.
-                        sizing_kwargs["stop_distance_pct"] = _rp_stop_dist_pts / raw_entry_price
+                        # heat check evaluates the position's actual risk. Divided by
+                        # the slipped entry_price, the fill the distance is measured
+                        # from (#550), so notional x fraction == units x distance.
+                        sizing_kwargs["stop_distance_pct"] = _rp_stop_dist_pts / entry_price
 
                 shares = calculate_position_size(
                     method=sizing_method,
