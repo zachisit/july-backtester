@@ -1428,6 +1428,17 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                            if _initial_risk_per_share > 0 and pos['shares'] > 0 else None)
             _pct = net_pnl / _pos_value if _pos_value > 0 else -1.0
 
+        # The assumption price can sit outside every bar (zero), so it counts
+        # toward the excursion along with the held bars.
+        _ep = pos['entry_price']
+        _held = portfolio_data[symbol].loc[pos['entry_date']:delisting_ts]
+        _lo = min(_held['Low'].min(), exit_price) if not _held.empty else exit_price
+        _hi = max(_held['High'].max(), exit_price) if not _held.empty else exit_price
+        if side == "short":
+            mae_pct, mfe_pct = (_hi - _ep) / _ep, (_ep - _lo) / _ep
+        else:
+            mae_pct, mfe_pct = (_lo - _ep) / _ep, (_hi - _ep) / _ep
+
         trade_counter += 1
         trade_log.append({
             'Symbol': symbol, 'Trade': f"{'Short' if side == 'short' else 'Long'} {trade_counter}",
@@ -1437,7 +1448,7 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
             'Shares': pos['shares'], 'PosSizeMult': pos.get('size_mult', 1.0),
             'is_win': 1 if net_pnl > 0 else 0,
             'HoldDuration': _hold_duration_days(pos['entry_date'], delisting_ts),
-            'MAE_pct': 0.0, 'MFE_pct': 0.0, 'ExitReason': "Delisting",
+            'MAE_pct': mae_pct, 'MFE_pct': mfe_pct, 'ExitReason': "Delisting",
             'InitialRisk': _initial_risk_per_share, 'RMultiple': _r_multiple,
             **pos.get('features', {}),
         })
