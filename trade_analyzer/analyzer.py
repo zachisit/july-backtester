@@ -304,17 +304,6 @@ def _run_analysis(trades_df_raw: pd.DataFrame, output_dir: str, report_name: str
         )
 
         daily_equity, daily_returns = data_handler.calculate_daily_returns(trades_df, initial_equity)
-        benchmark_df = data_handler.download_benchmark_data(benchmark_ticker, start_dt, end_dt)
-        if benchmark_df is not None and not benchmark_df.empty:
-            benchmark_daily_ret_raw = benchmark_df['Benchmark_Price'].pct_change()
-            if not daily_returns.empty:
-                benchmark_returns = benchmark_daily_ret_raw.reindex(daily_returns.index).dropna()
-                if benchmark_returns.empty:
-                    benchmark_returns = pd.Series(dtype=float)
-            else:
-                benchmark_returns = pd.Series(dtype=float)
-        else:
-            benchmark_returns = pd.Series(dtype=float)
 
         # Resolve equity series — prefer the backtester's daily MTM portfolio_timeline
         # (passed via PORTFOLIO_TIMELINE) so that CAGR duration, Sharpe, Sortino, and
@@ -333,6 +322,15 @@ def _run_analysis(trades_df_raw: pd.DataFrame, output_dir: str, report_name: str
             if (isinstance(_portfolio_timeline.index, pd.DatetimeIndex)
                     and not _portfolio_timeline.index.is_monotonic_increasing):
                 _portfolio_timeline = _portfolio_timeline.sort_index()
+            # Wall-time dates, like the trades (data_handler.clean_trades_data)
+            # and the benchmark. An engine-written _equity.csv is UTC-stamped
+            # for every provider but Norgate, and a tz-aware index shares no
+            # dates with the tz-naive benchmark: SPY return, beta and alpha
+            # all came out N/A. The charts and metrics_v3 already do this.
+            if (isinstance(_portfolio_timeline.index, pd.DatetimeIndex)
+                    and _portfolio_timeline.index.tz is not None):
+                _portfolio_timeline = _portfolio_timeline.copy()
+                _portfolio_timeline.index = _portfolio_timeline.index.tz_localize(None)
             _vals = pd.to_numeric(_portfolio_timeline, errors='coerce')
             _finite = np.isfinite(_vals)
             if not _finite.all():
@@ -359,6 +357,30 @@ def _run_analysis(trades_df_raw: pd.DataFrame, output_dir: str, report_name: str
             equity_for_dd_calc = daily_equity
         else:
             equity_for_dd_calc = pd.Series(dtype=float)
+
+        # Benchmark over the same period and dates as the strategy figures:
+        # the equity curve's span when there is one (it starts at the run's
+        # start_date, before the first trade), else the trade span. Aligned to
+        # the FINAL daily_returns, after the curve has replaced the trade-built
+        # series above.
+        if (_headline_curve is not None
+                and isinstance(_headline_curve.index, pd.DatetimeIndex)):
+            bench_start, bench_end = _headline_curve.index[0], _headline_curve.index[-1]
+        else:
+            bench_start, bench_end = start_dt, end_dt
+        benchmark_df = data_handler.download_benchmark_data(benchmark_ticker, bench_start, bench_end)
+        benchmark_returns = pd.Series(dtype=float)
+        if benchmark_df is not None and not benchmark_df.empty and not daily_returns.empty:
+            # Prices onto the strategy's dates first, THEN returns, so each
+            # benchmark return spans the same interval as the strategy return
+            # it is paired with (a date one side lacks drops out, rather than
+            # pairing a two-session return with a one-session one).
+            benchmark_returns = (benchmark_df['Benchmark_Price']
+                                 .reindex(daily_equity.index)
+                                 .pct_change(fill_method=None)
+                                 .reindex(daily_returns.index).dropna())
+            if benchmark_returns.empty:
+                benchmark_returns = pd.Series(dtype=float)
 
         print("\n--- Generating Report Sections ---")
         title, summary = report_generator.generate_overall_metrics_summary(
