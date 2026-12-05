@@ -32,6 +32,7 @@ from helpers.filename_utils import (
     sanitize_symbol_for_filename as _sanitize_filename,
 )
 from helpers.ticker_normalizer import _extract_canonical_name, normalize_ticker
+from ._date_range import on_or_before_end
 
 logger = logging.getLogger(__name__)
 
@@ -427,8 +428,7 @@ def get_price_data(symbol: str, start_date: str, end_date: str, config: dict):
 
     # Filter by date range
     start = pd.Timestamp(start_date, tz="UTC")
-    end = pd.Timestamp(end_date, tz="UTC")
-    df = df.loc[(df.index >= start) & (df.index <= end)]
+    df = df.loc[(df.index >= start) & on_or_before_end(df.index, end_date)]
 
     if df.empty:
         logger.warning(
