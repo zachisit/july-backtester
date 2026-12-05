@@ -416,7 +416,7 @@ Pass any of these to override `config.py` for a single run:
 **Period & Capital**
 ```
 --start <YYYY-MM-DD>      Backtest start date
---end   <YYYY-MM-DD>      Backtest end date
+--end   <YYYY-MM-DD>      Backtest end date (local CSV and Parquet include the full UTC day)
 --capital <float>         Starting equity in USD
 ```
 
