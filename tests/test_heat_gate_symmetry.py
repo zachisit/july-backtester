@@ -119,10 +119,13 @@ class TestEveryEntryPathGatesAgainstTheMergedBook:
                 f"heat gate at line {call.lineno} passes {rendered!r}, not a "
                 f"merged dict - it can only see half the book"
             )
-            keys = [k for k in first.keys if k is None]   # ** unpacking
-            assert len(keys) == 2, (
-                f"heat gate at line {call.lineno} unpacks {len(keys)} dict(s), "
-                f"expected both positions and short_positions: {rendered!r}"
+            # ** unpacking. #495 adds `_late_heat`: positions closed later in
+            # the bar were still held at the open, so every gate must see them.
+            unpacked = sorted(ast.unparse(v) for k, v in zip(first.keys, first.values)
+                              if k is None)
+            assert unpacked == ["_late_heat", "positions", "short_positions"], (
+                f"heat gate at line {call.lineno} unpacks {unpacked}, expected "
+                f"positions, short_positions and _late_heat (#495): {rendered!r}"
             )
             assert "positions" in rendered and "short_positions" in rendered, (
                 f"heat gate at line {call.lineno} does not merge both books: "
