@@ -121,6 +121,29 @@ def _load_risk_free_rate(run_dir: Path) -> float | None:
     return None
 
 
+def _load_price_basis(run_dir: Path) -> "tuple[str, str] | None":
+    """The run's price basis, ``(basis, description)``, from config_snapshot.json.
+
+    Classified by ``helpers.target_weight_runner.price_basis`` from the run's
+    ``data_provider`` and ``price_adjustment``, so the report's benchmark is
+    taken on the same basis as the prices the run traded on: total return for
+    Norgate/Yahoo, split-adjusted price only for Polygon. None when there is no
+    readable snapshot.
+    """
+    snapshot_path = run_dir / "config_snapshot.json"
+    if not snapshot_path.is_file():
+        return None
+    try:
+        with open(snapshot_path, "r", encoding="utf-8") as fh:
+            snapshot = json.load(fh)
+    except (json.JSONDecodeError, ValueError, TypeError, OSError):
+        return None
+    if not isinstance(snapshot, dict):
+        return None
+    from helpers.target_weight_runner import price_basis
+    return price_basis(snapshot)
+
+
 def _load_initial_capital(run_dir: Path) -> float | None:
     """Read initial_capital from config_snapshot.json in a run directory.
 
@@ -679,6 +702,10 @@ def main():
             config_params['RISK_FREE_RATE'] = risk_free_rate
         if initial_capital is not None:
             config_params['INITIAL_EQUITY'] = initial_capital
+        _price_basis = _load_price_basis(run_dir)
+        if _price_basis is not None:
+            print(f"Price basis loaded from config_snapshot.json: {_price_basis[0]}")
+        config_params['BENCHMARK_PRICE_BASIS'] = _price_basis
         _strategy_verdicts = _load_strategy_verdicts(run_dir)
         if _strategy_verdicts:
             print(f"Loaded {len(_strategy_verdicts)} strategy verdicts from llm_verdict.json")
@@ -808,6 +835,10 @@ def main():
             config_params['RISK_FREE_RATE'] = risk_free_rate
         if initial_capital is not None:
             config_params['INITIAL_EQUITY'] = initial_capital
+        _price_basis = _load_price_basis(_run_dir) if _run_dir is not None else None
+        if _price_basis is not None:
+            print(f"Price basis loaded from config_snapshot.json: {_price_basis[0]}")
+        config_params['BENCHMARK_PRICE_BASIS'] = _price_basis
         generate_trade_report(trades_df, output_dir, report_name, config_params)
 
 

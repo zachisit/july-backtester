@@ -55,6 +55,10 @@ def generate_overall_metrics_summary(
     trades_df, daily_returns, benchmark_returns, benchmark_df, daily_equity,
     benchmark_ticker, initial_equity, risk_free_rate, trading_days_per_year,
     portfolio_timeline=None,
+    benchmark_strategy_returns=None,
+    benchmark_prices=None,
+    benchmark_basis_label=None,
+    benchmark_notes=None,
 ):
     """
     Generates the text summary for overall performance metrics,
@@ -65,6 +69,13 @@ def generate_overall_metrics_summary(
     / Calmar come from its last value against ``initial_equity`` and any part
     of that not in the trade log is printed as its own line. When None, the
     headline is ``initial_equity + sum(Profit)`` as before.
+
+    Benchmark inputs from ``analyzer._benchmark_inputs``: beta/alpha pair
+    ``benchmark_returns`` with ``benchmark_strategy_returns`` (the daily-close
+    returns of an intraday curve; ``daily_returns`` when None), buy-and-hold is
+    taken over ``benchmark_prices`` (the benchmark on the strategy's dates) when
+    given, ``benchmark_basis_label`` names the price basis in the buy-and-hold
+    line, and each of ``benchmark_notes`` is printed under the block.
     """
     title = "Overall Performance Metrics"
     summary_lines = [] # Use a list to build the summary
@@ -126,10 +137,11 @@ def generate_overall_metrics_summary(
 
         # --- Alpha / Beta ---
         alpha, beta = np.nan, np.nan
-        if daily_returns is not None and benchmark_returns is not None and not daily_returns.empty and not benchmark_returns.empty:
-             common_index = daily_returns.index.intersection(benchmark_returns.index)
+        _strat_rets = daily_returns if benchmark_strategy_returns is None else benchmark_strategy_returns
+        if _strat_rets is not None and benchmark_returns is not None and not _strat_rets.empty and not benchmark_returns.empty:
+             common_index = _strat_rets.index.intersection(benchmark_returns.index)
              if len(common_index) > 1:
-                  aligned_strategy = daily_returns.loc[common_index]
+                  aligned_strategy = _strat_rets.loc[common_index]
                   aligned_benchmark = benchmark_returns.loc[common_index]
                   alpha, beta = calculations.calculate_alpha_beta(aligned_strategy, aligned_benchmark, risk_free_rate, trading_days_per_year)
 
@@ -139,7 +151,12 @@ def generate_overall_metrics_summary(
 
         # --- Benchmark Return ---
         benchmark_total_return = np.nan
-        if benchmark_df is not None and not benchmark_df.empty:
+        if benchmark_prices is not None:
+            if len(benchmark_prices) > 1:
+                start_price, end_price = benchmark_prices.iloc[0], benchmark_prices.iloc[-1]
+                if pd.notna(start_price) and start_price > 0 and pd.notna(end_price):
+                    benchmark_total_return = (end_price / start_price) - 1
+        elif benchmark_df is not None and not benchmark_df.empty:
             common_dates_idx = trades_df['Ex. date'] if daily_equity.empty else daily_equity.index
             common_dates = benchmark_df.index.intersection(common_dates_idx)
             if len(common_dates) > 1:
@@ -269,9 +286,12 @@ def generate_overall_metrics_summary(
         summary_lines.append("")
         # --- Benchmark Comparison ---
         summary_lines.append("Benchmark Comparison (" + benchmark_ticker + "):" + "\n" + "-"*50)
-        add_line(f"{benchmark_ticker} Buy & Hold Return (period):", benchmark_total_return, is_pct=True)
+        _bh_label = "period" if not benchmark_basis_label else f"period, {benchmark_basis_label}"
+        add_line(f"{benchmark_ticker} Buy & Hold Return ({_bh_label}):", benchmark_total_return, is_pct=True)
         add_line(f"Beta vs {benchmark_ticker}:", beta, fmt_spec="{:.2f}")
         add_line(f"Alpha vs {benchmark_ticker} (Ann., Rf={risk_free_rate*100:.1f}%):", alpha, is_pct=True)
+        for _note in (benchmark_notes or []):
+            summary_lines.append(_note)
 
         summary_text = "\n".join(summary_lines)
 

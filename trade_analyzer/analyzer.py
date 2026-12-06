@@ -220,6 +220,107 @@ def _compute_wfa(raw_trades, trades_df, start_dt, end_dt, initial_equity,
         return None, {}
 
 
+#: Sessions the benchmark's data may start after, or end before, the equity
+#: curve before the report warns that it covers only part of the period.
+_BENCHMARK_COVERAGE_TOL_SESSIONS = 3
+
+
+def _sessions_between(earlier, later) -> int:
+    """Business days after ``earlier`` up to and including ``later`` (0 if not later)."""
+    if later <= earlier:
+        return 0
+    return len(pd.bdate_range(earlier, later)) - 1
+
+
+def _benchmark_inputs(benchmark_ticker, daily_equity, daily_returns, headline_curve,
+                      start_dt, end_dt, price_basis):
+    """Benchmark data and the series it is compared on.
+
+    Returns ``(benchmark_df, benchmark_returns, strategy_returns, prices,
+    basis_label, notes)``:
+
+    * Price basis: ``price_basis`` is the run's ``(basis, description)`` from
+      config_snapshot.json (report.py). A price-only run (Polygon's split-only
+      ``adjusted=true`` bars, or ``price_adjustment != "total_return"``) is
+      compared with the benchmark's split-adjusted price without dividends;
+      every other run with its total return. Anything but a known
+      total-return run adds a WARNING note, printed and shown in the report.
+    * Daily closes: an intraday curve (bars with a time of day) is compared on
+      each day's last bar, since the benchmark is daily. ``strategy_returns``
+      are then that daily curve's returns, used for beta and alpha only.
+    * Period and dates: the curve's span (it starts at the run's start_date,
+      before the first trade), else the trade span. Benchmark prices are put
+      on the strategy's dates, forward-filling a date the benchmark lacks
+      (e.g. a weekend bar) and never past its last date, then turned into
+      returns, so each benchmark return spans the same interval as the
+      strategy return it is paired with.
+    * Coverage: a WARNING note when the benchmark's data starts or ends more
+      than _BENCHMARK_COVERAGE_TOL_SESSIONS sessions inside the curve, naming
+      the window the figures actually cover.
+    """
+    notes = []
+    empty = pd.Series(dtype=float)
+
+    basis, basis_desc = price_basis if price_basis else (None, None)
+    price_only = basis == "price_only"
+    if price_only:
+        basis_label = "price only, no dividends"
+        notes.append(f"WARNING: this run traded on price-only data ({basis_desc}). "
+                     f"{benchmark_ticker} is compared on the same basis: split-adjusted "
+                     f"price, dividends excluded on both sides.")
+    else:
+        basis_label = "total return"
+        if basis is None:
+            notes.append(f"WARNING: the run's price basis is unknown (no config_snapshot.json); "
+                         f"{benchmark_ticker} is compared on total return.")
+        elif basis != "total_return":
+            notes.append(f"WARNING: the run's prices are {basis_desc}. {benchmark_ticker} is "
+                         f"compared on total return, which may not be the run's basis.")
+
+    bench_equity = daily_equity
+    strategy_returns = daily_returns
+    is_dated = isinstance(bench_equity.index, pd.DatetimeIndex) and len(bench_equity) > 0
+    if is_dated:
+        days = bench_equity.index.normalize()
+        if not (bench_equity.index == days).all():
+            bench_equity = bench_equity.groupby(days).last()
+            strategy_returns = bench_equity.pct_change().dropna()
+            notes.append(f"Intraday equity curve: {benchmark_ticker} is compared on the "
+                         f"curve's daily closes (last bar of each day).")
+
+    if headline_curve is not None and is_dated:
+        bench_start, bench_end = bench_equity.index[0], bench_equity.index[-1]
+    else:
+        bench_start, bench_end = start_dt, end_dt
+    benchmark_df = data_handler.download_benchmark_data(
+        benchmark_ticker, bench_start, bench_end, price_only=price_only)
+
+    benchmark_returns, prices = empty, None
+    if (benchmark_df is not None and not benchmark_df.empty and is_dated
+            and not strategy_returns.empty):
+        px = benchmark_df['Benchmark_Price'].sort_index()
+        px_first, px_last = px.index[0], px.index[-1]
+        curve_first, curve_last = bench_equity.index[0], bench_equity.index[-1]
+        if (_sessions_between(curve_first, px_first) > _BENCHMARK_COVERAGE_TOL_SESSIONS
+                or _sessions_between(px_last, curve_last) > _BENCHMARK_COVERAGE_TOL_SESSIONS):
+            notes.append(
+                f"WARNING: {benchmark_ticker} data covers only {px_first:%Y-%m-%d} to "
+                f"{px_last:%Y-%m-%d}, but the equity curve runs {curve_first:%Y-%m-%d} to "
+                f"{curve_last:%Y-%m-%d}. The benchmark figures cover the overlap only.")
+        aligned = px.reindex(bench_equity.index).ffill()
+        aligned = aligned[aligned.index <= px_last].dropna()
+        if len(aligned) > 1:
+            prices = aligned
+            benchmark_returns = (aligned.pct_change()
+                                 .reindex(strategy_returns.index).dropna())
+            if benchmark_returns.empty:
+                benchmark_returns = empty
+
+    for note in notes:
+        print(note)
+    return benchmark_df, benchmark_returns, strategy_returns, prices, basis_label, notes
+
+
 def _run_analysis(trades_df_raw: pd.DataFrame, output_dir: str, report_name: str, config_params: dict):
     """Internal analysis runner — assumes config has already been patched."""
 
@@ -358,35 +459,22 @@ def _run_analysis(trades_df_raw: pd.DataFrame, output_dir: str, report_name: str
         else:
             equity_for_dd_calc = pd.Series(dtype=float)
 
-        # Benchmark over the same period and dates as the strategy figures:
-        # the equity curve's span when there is one (it starts at the run's
-        # start_date, before the first trade), else the trade span. Aligned to
-        # the FINAL daily_returns, after the curve has replaced the trade-built
-        # series above.
-        if (_headline_curve is not None
-                and isinstance(_headline_curve.index, pd.DatetimeIndex)):
-            bench_start, bench_end = _headline_curve.index[0], _headline_curve.index[-1]
-        else:
-            bench_start, bench_end = start_dt, end_dt
-        benchmark_df = data_handler.download_benchmark_data(benchmark_ticker, bench_start, bench_end)
-        benchmark_returns = pd.Series(dtype=float)
-        if benchmark_df is not None and not benchmark_df.empty and not daily_returns.empty:
-            # Prices onto the strategy's dates first, THEN returns, so each
-            # benchmark return spans the same interval as the strategy return
-            # it is paired with (a date one side lacks drops out, rather than
-            # pairing a two-session return with a one-session one).
-            benchmark_returns = (benchmark_df['Benchmark_Price']
-                                 .reindex(daily_equity.index)
-                                 .pct_change(fill_method=None)
-                                 .reindex(daily_returns.index).dropna())
-            if benchmark_returns.empty:
-                benchmark_returns = pd.Series(dtype=float)
+        # Benchmark over the same period, dates and price basis as the
+        # strategy figures (see _benchmark_inputs).
+        (benchmark_df, benchmark_returns, bench_strategy_returns,
+         bench_prices, bench_label, bench_notes) = _benchmark_inputs(
+            benchmark_ticker, daily_equity, daily_returns, _headline_curve,
+            start_dt, end_dt, config_params.get('BENCHMARK_PRICE_BASIS'))
 
         print("\n--- Generating Report Sections ---")
         title, summary = report_generator.generate_overall_metrics_summary(
             trades_df, daily_returns, benchmark_returns, benchmark_df, equity_for_dd_calc,
             benchmark_ticker, initial_equity, risk_free_rate, trading_days,
             portfolio_timeline=_headline_curve,
+            benchmark_strategy_returns=bench_strategy_returns,
+            benchmark_prices=bench_prices,
+            benchmark_basis_label=bench_label,
+            benchmark_notes=bench_notes,
         )
         report_sections.append({'type': 'text', 'title': title, 'data': summary})
 
