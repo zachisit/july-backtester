@@ -56,6 +56,11 @@ REASONS = {
         "signal_bar_low stop built on the adjusted Low (no raw low supplied), "
         "so the offset and rounding are in adjusted dollars -- return raw_low "
         "from the strategy, or add a Low_raw column (#511)"),
+    "no_signal_column_stop": (
+        NO_STOP,
+        "signal_column stop: the strategy's stop column was missing, NaN, "
+        "non-positive or on the wrong side of the signal-bar Close on an entry "
+        "bar, so no trade was taken (#548)"),
     "clamped_by_contract_cap": (
         OVERRIDDEN,
         "reduced by max_contracts_cap before the requested risk budget was reached"),
