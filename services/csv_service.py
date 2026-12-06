@@ -24,6 +24,7 @@ Configuration key:
 
 import logging
 import os
+from datetime import date
 
 import pandas as pd
 
@@ -157,7 +158,7 @@ def _to_utc_index(df: pd.DataFrame, filepath: str) -> pd.DataFrame | None:
     return df
 
 
-def get_price_data(symbol: str, start_date: str, end_date: str, config: dict):
+def get_price_data(symbol: str, start_date: str, end_date: str | date | None, config: dict):
     """
     Load OHLCV history for *symbol* from a local CSV file.
 
@@ -165,7 +166,7 @@ def get_price_data(symbol: str, start_date: str, end_date: str, config: dict):
     ----------
     symbol     : ticker string — looked up as ``{csv_data_dir}/{SYMBOL}.csv``
     start_date : ISO date string "YYYY-MM-DD" (inclusive filter)
-    end_date   : ISO date string "YYYY-MM-DD" (inclusive filter)
+    end_date   : inclusive UTC calendar date, or None for all available later bars
     config     : CONFIG dict from config.py
 
     Returns

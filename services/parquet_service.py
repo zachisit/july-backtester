@@ -24,6 +24,7 @@ Configuration key:
 import logging
 import os
 import re
+from datetime import date
 
 import pandas as pd
 
@@ -338,7 +339,7 @@ def loaded_split_stamp(path: str):
     return False, None
 
 
-def get_price_data(symbol: str, start_date: str, end_date: str, config: dict):
+def get_price_data(symbol: str, start_date: str, end_date: str | date | None, config: dict):
     """
     Load OHLCV history for *symbol* from a local Parquet file.
 
@@ -346,7 +347,7 @@ def get_price_data(symbol: str, start_date: str, end_date: str, config: dict):
     ----------
     symbol     : ticker string — looked up as ``{parquet_data_dir}/{SYMBOL}.parquet``
     start_date : ISO date string "YYYY-MM-DD" (inclusive filter)
-    end_date   : ISO date string "YYYY-MM-DD" (inclusive filter)
+    end_date   : inclusive UTC calendar date, or None for all available later bars
     config     : CONFIG dict from config.py
 
     Returns
