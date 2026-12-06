@@ -121,14 +121,29 @@ def _load_risk_free_rate(run_dir: Path) -> float | None:
     return None
 
 
+#: Providers whose fetchers never read ``price_adjustment`` (services/csv_service.py,
+#: services/parquet_service.py, src/data/unified_market_data_provider.py): their
+#: files are used as supplied, so the key cannot make such a run price-only.
+_AS_SUPPLIED_PROVIDERS = frozenset({"csv", "parquet", "merged"})
+
+#: Yahoo sends no adjusted close for intraday intervals, so yfinance's
+#: ``auto_adjust=True`` leaves dividends out of H and MIN bars (on 2025-06-02
+#: SPY's last hourly close is 592.62 against a raw daily close of 592.71 and an
+#: adjusted one of 583.04): such a run trades on price-only data.
+_YAHOO_INTRADAY_TIMEFRAMES = frozenset({"H", "MIN"})
+
+
 def _load_price_basis(run_dir: Path) -> "tuple[str, str] | None":
     """The run's price basis, ``(basis, description)``, from config_snapshot.json.
 
     Classified by ``helpers.target_weight_runner.price_basis`` from the run's
     ``data_provider`` and ``price_adjustment``, so the report's benchmark is
     taken on the same basis as the prices the run traded on: total return for
-    Norgate/Yahoo, split-adjusted price only for Polygon. None when there is no
-    readable snapshot.
+    Norgate/Yahoo, split-adjusted price only for Polygon. A csv, parquet or
+    merged run is as supplied whatever ``price_adjustment`` says, since those
+    providers never read it (PR #563 review D). A Yahoo intraday run is price
+    only, since Yahoo sends no dividend-adjusted close for intraday bars. None
+    when there is no readable snapshot.
     """
     snapshot_path = run_dir / "config_snapshot.json"
     if not snapshot_path.is_file():
@@ -140,8 +155,35 @@ def _load_price_basis(run_dir: Path) -> "tuple[str, str] | None":
         return None
     if not isinstance(snapshot, dict):
         return None
-    from helpers.target_weight_runner import price_basis
+    from helpers.target_weight_runner import PRICE_ONLY, price_basis
+    provider = str(snapshot.get("data_provider") or "").lower()
+    if provider in _AS_SUPPLIED_PROVIDERS:
+        snapshot = {**snapshot, "price_adjustment": "total_return"}
+    elif (provider == "yahoo"
+          and str(snapshot.get("timeframe") or "D").upper() in _YAHOO_INTRADAY_TIMEFRAMES):
+        return PRICE_ONLY, ("Yahoo Finance intraday bars are not adjusted for dividends: Yahoo "
+                            "sends no adjusted close for intraday intervals, so dividends are "
+                            "excluded")
     return price_basis(snapshot)
+
+
+def _load_end_date(run_dir: Path) -> "pd.Timestamp | None":
+    """The run's ``end_date`` from config_snapshot.json, or None.
+
+    The benchmark is priced at the end of each bar of a weekly or monthly
+    curve, and a run that stops mid-week stops its last bar there, so this
+    caps that price (PR #563 review B). None when there is no readable
+    snapshot or ``end_date`` (None means the run went to its last bar).
+    """
+    snapshot_path = run_dir / "config_snapshot.json"
+    if not snapshot_path.is_file():
+        return None
+    try:
+        with open(snapshot_path, "r", encoding="utf-8") as fh:
+            value = json.load(fh).get("end_date")
+        return pd.Timestamp(value).normalize() if value else None
+    except (json.JSONDecodeError, ValueError, TypeError, AttributeError, OSError):
+        return None
 
 
 def _load_initial_capital(run_dir: Path) -> float | None:
@@ -706,6 +748,7 @@ def main():
         if _price_basis is not None:
             print(f"Price basis loaded from config_snapshot.json: {_price_basis[0]}")
         config_params['BENCHMARK_PRICE_BASIS'] = _price_basis
+        config_params['RUN_END_DATE'] = _load_end_date(run_dir)
         _strategy_verdicts = _load_strategy_verdicts(run_dir)
         if _strategy_verdicts:
             print(f"Loaded {len(_strategy_verdicts)} strategy verdicts from llm_verdict.json")
@@ -839,6 +882,7 @@ def main():
         if _price_basis is not None:
             print(f"Price basis loaded from config_snapshot.json: {_price_basis[0]}")
         config_params['BENCHMARK_PRICE_BASIS'] = _price_basis
+        config_params['RUN_END_DATE'] = _load_end_date(_run_dir) if _run_dir is not None else None
         generate_trade_report(trades_df, output_dir, report_name, config_params)
 
 

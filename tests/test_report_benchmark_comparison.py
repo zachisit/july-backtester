@@ -21,10 +21,22 @@ Comparison" block of every tearsheet wrong or empty:
    Polygon runs (``adjusted=true`` is split-only), taken from the run's
    ``config_snapshot.json``.
 
-And from the PR #563 review: an intraday curve is compared on its daily
-closes; a benchmark that covers only part of the curve is reported; a curve
-date the benchmark lacks (a weekend bar) is forward-filled rather than
-dropping the next session's return.
+And from the PR #563 reviews:
+
+* An intraday curve (told apart by its bar spacing, not its time of day) is
+  compared at each session's 16:00 New York close: the curve's last bar that
+  opens before 16:00, with UTC stamps read in New York time, so extended-hours
+  and 23-hour futures bars after the close are never used. Its beta and alpha
+  are annualised on 252 sessions, not on the run's bars per year.
+* Each point of a daily, weekly or monthly curve is priced with the
+  benchmark's close at the end of its bar, looked up on the benchmark's own
+  dates: a weekend or holiday date takes the last close before it, and a
+  weekly bar stamped Monday (Yahoo) or Sunday (Polygon) takes its week's last
+  close, the one the engine marked the curve at.
+* A benchmark that covers only part of the curve, or that leaves fewer than
+  two closes to compare, is reported in a WARNING instead of a silent N/A.
+* A csv, parquet or merged run is as supplied whatever ``price_adjustment``
+  says, since those providers never read it.
 
 Synthetic data only, no network. The yfinance stand-in builds its frames with
 yfinance's own ``utils.auto_adjust`` / ``utils.back_adjust``, the functions
@@ -119,7 +131,8 @@ def _capture_summary(monkeypatch) -> dict:
     return seen
 
 
-def _run(tmp_path, monkeypatch, curve, bench, trades=None, pass_curve=True, price_basis=None):
+def _run(tmp_path, monkeypatch, curve, bench, trades=None, pass_curve=True, price_basis=None,
+         trading_days=TD):
     """Run the analyzer end to end with a stubbed download that, like the
     real one, returns the benchmark from (start - 7d) to (end + 2d).
     ``pass_curve=False`` runs the trade-log-only path (no PORTFOLIO_TIMELINE)."""
@@ -135,7 +148,7 @@ def _run(tmp_path, monkeypatch, curve, bench, trades=None, pass_curve=True, pric
 
     seen = _capture_summary(monkeypatch)
     monkeypatch.setattr(data_handler, "download_benchmark_data", _fake_download)
-    cfg = {"INITIAL_EQUITY": INIT, "RISK_FREE_RATE": RF, "TRADING_DAYS_PER_YEAR": TD,
+    cfg = {"INITIAL_EQUITY": INIT, "RISK_FREE_RATE": RF, "TRADING_DAYS_PER_YEAR": trading_days,
            "MC_SIMULATIONS": 20, "LAYOUT": "v3", "WFA_SPLIT_RATIO": None,
            "BENCHMARK_PRICE_BASIS": price_basis}
     if pass_curve:
@@ -155,6 +168,35 @@ def _line(text: str, label: str) -> str:
 def _pct(s: str) -> float:
     assert s != "N/A", "benchmark metric was not computed (N/A)"
     return float(s.replace("%", "").replace(",", "")) / 100.0
+
+
+def _beta_alpha(s_ret, b_ret, periods):
+    """Beta and alpha as the report defines them (calculations.calculate_alpha_beta),
+    written out: sample covariance over variance, and each side's geometric mean
+    return per period annualised over ``periods`` periods a year."""
+    s, b = np.asarray(s_ret, dtype=float), np.asarray(b_ret, dtype=float)
+    beta = np.cov(s, b)[0, 1] / np.var(b, ddof=1)
+    ann_s = np.prod(1 + s) ** (periods / len(s)) - 1
+    ann_b = np.prod(1 + b) ** (periods / len(b)) - 1
+    return beta, ann_s - RF - beta * (ann_b - RF)
+
+
+def _few_trades(curve: pd.Series, n: int = 4) -> pd.DataFrame:
+    """``n`` analyzer-format trades spread over a short curve (weekly, monthly)."""
+    dates = curve.index.tz_localize(None) if curve.index.tz is not None else curve.index
+    dates = dates.normalize()
+    rows = []
+    for k in range(n):
+        i = 1 + k * (len(dates) - 3) // n
+        profit = 200.0 if k % 2 else -80.0
+        rows.append({
+            "Symbol": "AAA", "Date": dates[i], "Ex. date": dates[i + 1],
+            "Price": 100.0, "Ex. Price": 100.0 + profit / 100.0,
+            "Profit": profit, "% Profit": profit / 10_000.0 * 100.0,
+            "Shares": 100.0, "Win": int(profit > 0), "# bars": 1.0,
+            "MAE": -1.0, "MFE": 1.0,
+        })
+    return pd.DataFrame(rows)
 
 
 def _expected(curve: pd.Series, bench: pd.Series):
@@ -242,40 +284,49 @@ def test_curve_gap_pairs_returns_over_the_same_interval(tmp_path, monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# Review: dates the benchmark lacks, partial coverage, intraday curves
+# Review: dates the benchmark lacks, bar ends, coverage, intraday curves
 # ---------------------------------------------------------------------------
 
-def test_curve_dates_the_benchmark_lacks_are_forward_filled(tmp_path, monkeypatch):
-    """A curve with weekend bars (7-day calendar) against a business-day
-    benchmark. The benchmark is forward-filled over the weekend, so Monday's
-    return is Friday -> Monday and is paired, instead of every Monday dropping
-    out because Sunday has no benchmark price.
+_NY = "America/New_York"
 
-    The strategy moves only on Mondays (BETA x the weekend's benchmark move),
-    so dropping Mondays leaves beta 0.00; pairing them gives the beta of the
-    forward-filled series, computed here by the report's own formula."""
+
+def test_curve_dates_the_benchmark_lacks_are_forward_filled(tmp_path, monkeypatch):
+    """A curve with weekend bars (7-day calendar, as crypto feeds give) against
+    a business-day benchmark. Each weekend date takes the benchmark's last
+    close before it, so the strategy's weekend moves are paired with a 0%
+    benchmark return, and Monday's return is Friday -> Monday on both sides.
+
+    The strategy moves at weekends too (+0.3% Saturdays, -0.2% Sundays), so
+    leaving the weekend dates out of the comparison, which is what the
+    unfilled lookup does, gives a different alpha (review E)."""
     bench = _bench_full()
     days = pd.date_range(bench.index[PAD], bench.index[PAD + N_BARS - 1], freq="D")
-    b7 = bench.reindex(days).ffill()
+    b7 = bench.reindex(days).ffill()            # last close on or before each day
     b7_ret = b7.pct_change().fillna(0.0)
-    s_ret = pd.Series(np.where(days.dayofweek == 0, BETA * b7_ret, 0.0), index=days)
+    weekend = np.select([days.dayofweek == 5, days.dayofweek == 6], [0.003, -0.002], np.nan)
+    s_ret = pd.Series(np.where(np.isnan(weekend), BETA * b7_ret, weekend), index=days)
+    s_ret.iloc[0] = 0.0
     curve = pd.Series(INIT * np.cumprod(1.0 + s_ret.values), index=days.tz_localize("UTC"),
                       name="Equity")
 
     text, _ = _run(tmp_path, monkeypatch, curve, bench)
 
-    _, exp_beta = calculations.calculate_alpha_beta(
-        s_ret.iloc[1:], b7_ret.iloc[1:], RF, TD)
-    assert exp_beta > 0.05          # the fixture separates the two behaviours
+    exp_beta, exp_alpha = _beta_alpha(s_ret.iloc[1:], b7_ret.iloc[1:], TD)
+    weekdays = days[1:].dayofweek < 5
+    _, alpha_weekdays_only = _beta_alpha(s_ret.iloc[1:][weekdays], b7_ret.iloc[1:][weekdays], TD)
+    assert abs(exp_alpha - alpha_weekdays_only) > 0.01    # the fixture separates the two
     assert float(_line(text, BETA_LINE)) == pytest.approx(exp_beta, abs=0.006)
+    assert _pct(_line(text, ALPHA_LINE)) == pytest.approx(exp_alpha, abs=5e-5)
     assert _pct(_line(text, BH)) == pytest.approx(b7.iloc[-1] / b7.iloc[0] - 1, abs=5e-5)
 
 
 @pytest.mark.parametrize("side", ["starts_late", "ends_early"])
 def test_partial_benchmark_coverage_warns(tmp_path, monkeypatch, side):
     """Benchmark data that starts after, or ends before, the curve is named in
-    a WARNING with the window it actually covers, and the figures cover the
-    overlap (never a price carried flat past the benchmark's last date)."""
+    a WARNING with the window it actually covers, and every figure covers the
+    overlap. A price carried flat past the benchmark's last date would pair the
+    curve's later moves with 0% benchmark returns: B&H and beta barely move,
+    alpha does, so alpha is checked too (review E)."""
     bench = _bench_full()
     curve = _curve(bench, "UTC")
     partial = bench.iloc[PAD + 60:] if side == "starts_late" else bench.iloc[:PAD + N_BARS - 60]
@@ -292,6 +343,9 @@ def test_partial_benchmark_coverage_warns(tmp_path, monkeypatch, side):
     assert f"{naive[0]:%Y-%m-%d} to {naive[-1]:%Y-%m-%d}" in warning[0]
     assert _pct(_line(text, BH)) == pytest.approx(overlap.iloc[-1] / overlap.iloc[0] - 1, abs=5e-5)
     assert float(_line(text, BETA_LINE)) == pytest.approx(BETA, abs=0.005)
+    s = curve.set_axis(naive).loc[overlap.index]
+    _, exp_alpha = _beta_alpha(s.pct_change().iloc[1:], overlap.pct_change().iloc[1:], TD)
+    assert _pct(_line(text, ALPHA_LINE)) == pytest.approx(exp_alpha, abs=5e-5)
 
 
 def test_full_coverage_does_not_warn(tmp_path, monkeypatch):
@@ -300,29 +354,236 @@ def test_full_coverage_does_not_warn(tmp_path, monkeypatch):
     assert "covers only" not in text
 
 
-def test_intraday_curve_compared_on_daily_closes(tmp_path, monkeypatch):
-    """An hourly UTC curve (14:30-20:30, as the engine writes H bars) has no
-    bar at the daily benchmark's midnight dates. The comparison uses each
-    day's last bar: the daily closes are exactly BETA x the benchmark, so beta
-    is BETA, and the bars in between (which wander) do not enter it."""
+@pytest.mark.parametrize("case", ["one_close", "no_data"])
+def test_too_few_benchmark_closes_warns(tmp_path, monkeypatch, case):
+    """When the benchmark leaves fewer than two closes to compare, the lines
+    are N/A and a WARNING says why, instead of a silent N/A (review B)."""
     bench = _bench_full()
-    daily = _curve(bench, None)
+    curve = _curve(bench, "UTC")
+    day = curve.index.tz_localize(None)[100]
+    sparse = bench.loc[day:day] if case == "one_close" else bench.iloc[:0]
+
+    text, _ = _run(tmp_path, monkeypatch, curve, sparse)
+
+    assert _line(text, BH) == "N/A" and _line(text, BETA_LINE) == "N/A"
+    reason = "fewer than two SPY closes line up" if case == "one_close" else "no SPY data for"
+    assert any(ln.startswith("WARNING:") and reason in ln for ln in text.splitlines()), text
+
+
+#: NYSE holidays inside the fixtures below, so the benchmark lacks those dates.
+_HOLIDAYS = pd.to_datetime(["2020-05-25", "2020-07-03", "2020-09-07", "2020-11-26",
+                            "2020-12-25", "2021-01-01", "2021-01-18", "2021-02-15",
+                            "2021-04-02"])
+
+
+def _bench_sessions() -> pd.Series:
+    """Daily closes on NYSE sessions (business days less the holidays above),
+    moving enough that a close a week early or late is visibly different."""
+    idx = pd.bdate_range("2020-03-02", "2021-04-30").difference(_HOLIDAYS)
+    i = np.arange(len(idx))
+    r = 0.0004 + 0.012 * np.sin(i / 2.3) + 0.004 * np.cos(i / 7.0)
+    r[0] = 0.0
+    return pd.Series(300.0 * np.cumprod(1.0 + r), index=idx, name="Benchmark_Price")
+
+
+def _last_close_before(bench: pd.Series, days, period) -> pd.Series:
+    """By hand: the benchmark's last close in [day, day + period) for each bar."""
+    return pd.Series([bench.loc[:d + period - pd.Timedelta(days=1)].iloc[-1] for d in days],
+                     index=days)
+
+
+@pytest.mark.parametrize(
+    "freq, first, last, period",
+    [
+        ("W-MON", "2020-06-01", "2021-02-15", pd.DateOffset(weeks=1)),
+        ("W-SUN", "2020-05-31", "2021-02-14", pd.DateOffset(weeks=1)),
+        ("MS", "2020-04-01", "2021-02-01", pd.DateOffset(months=1)),
+    ],
+    ids=["yahoo_weekly_monday", "polygon_weekly_sunday", "monthly_first"],
+)
+def test_bars_priced_at_the_benchmarks_close_for_their_period(tmp_path, monkeypatch, freq,
+                                                              first, last, period):
+    """Weekly and monthly bars, stamped at the start of their period the way
+    the providers stamp them (yfinance: Monday 00:00 New York, the 1st for a
+    month; Polygon: Sunday) and stored in UTC (Monday 04:00/05:00), as an
+    engine run writes them. The engine marks the curve at each bar's close, the
+    period's last session, so each point is priced with the benchmark's last
+    close before the next period starts, looked up on the benchmark's own
+    dates (review B). The Monday curve skips four sessions each week and ends
+    on Presidents' Day 2021-02-15, a date the benchmark lacks; the monthly
+    curve has a bar stamped 2021-01-01.
+
+    Pricing at the stamps instead (the close on or before each Monday, Sunday
+    or 1st) pairs every strategy period with the period before
+    it: B&H and beta both move. The stamps also carry a time of day, which
+    the previous code took for intraday bars."""
+    bench = _bench_sessions()
+    stamps = pd.date_range(first, last, freq=freq)
+    closes = _last_close_before(bench, stamps, period)        # c_k: close the bar is marked at
+    s_ret = (BETA * closes.pct_change()).fillna(0.0)
+    curve = pd.Series(INIT * np.cumprod(1.0 + s_ret.values),
+                      index=stamps.tz_localize(_NY).tz_convert("UTC"), name="Equity")
+
+    text, _ = _run(tmp_path, monkeypatch, curve, bench, trades=_few_trades(curve))
+
+    at_stamps = pd.Series([bench.loc[:d].iloc[-1] for d in stamps], index=stamps)
+    exp_bh = closes.iloc[-1] / closes.iloc[0] - 1
+    assert abs(exp_bh - (at_stamps.iloc[-1] / at_stamps.iloc[0] - 1)) > 0.003   # separates
+    _, exp_alpha = _beta_alpha(s_ret.iloc[1:], closes.pct_change().iloc[1:], TD)
+    assert _pct(_line(text, BH)) == pytest.approx(exp_bh, abs=5e-5)
+    assert float(_line(text, BETA_LINE)) == pytest.approx(BETA, abs=0.005)
+    assert _pct(_line(text, ALPHA_LINE)) == pytest.approx(exp_alpha, abs=5e-5)
+    assert "Intraday" not in text
+
+
+def test_last_weekly_bar_priced_at_the_runs_end_date(tmp_path, monkeypatch):
+    """A run that ends mid-week stops its last weekly bar there, so the last
+    point is priced at the end_date's close, not the week's Friday: through
+    report.py --all with the run's config_snapshot.json. On a live weekly
+    Yahoo run (AAPL/MSFT/NVDA, 2015-2024) this is what makes the report's SPY
+    buy-and-hold equal the terminal's (241.54% on both)."""
+    bench = _bench_sessions()
+    end = pd.Timestamp("2021-02-17")                      # a Wednesday
+    stamps = pd.date_range("2020-06-01", "2021-02-15", freq="W-MON")
+    ends = [min(d + pd.Timedelta(days=6), end) for d in stamps]
+    closes = pd.Series([bench.loc[:e].iloc[-1] for e in ends], index=stamps)
+    s_ret = (BETA * closes.pct_change()).fillna(0.0)
+    curve = pd.Series(INIT * np.cumprod(1.0 + s_ret.values),
+                      index=stamps.tz_localize(_NY).tz_convert("UTC"), name="Equity")
+    snapshot = {"data_provider": "yahoo", "price_adjustment": "total_return",
+                "end_date": f"{end:%Y-%m-%d}"}
+
+    text, _, _ = _report_run(tmp_path, monkeypatch, curve, bench, snapshot,
+                             trades=_few_trades(curve))
+
+    friday = bench.loc[:pd.Timestamp("2021-02-19")].iloc[-1]
+    assert abs(friday / closes.iloc[0] - closes.iloc[-1] / closes.iloc[0]) > 0.003  # separates
+    assert _pct(_line(text, BH)) == pytest.approx(closes.iloc[-1] / closes.iloc[0] - 1, abs=5e-5)
+    assert float(_line(text, BETA_LINE)) == pytest.approx(BETA, abs=0.005)
+
+
+def _rth_hourly(daily: pd.Series) -> pd.Series:
+    """An engine-written hourly curve on regular hours: Yahoo bars opening at
+    09:30-15:30 New York time (the last one runs 15:30-16:00), stored in UTC
+    across the DST changes. The engine marks each bar at its close, so the
+    15:30 bar carries the day's closing equity (``daily``); the others wander."""
     stamps, values = [], []
     prev = INIT
     for day, close in daily.items():
-        for k, hhmm in enumerate(["14:30", "15:30", "16:30", "17:30", "18:30", "19:30", "20:30"]):
-            stamps.append(pd.Timestamp(f"{day:%Y-%m-%d} {hhmm}", tz="UTC"))
-            values.append(close if hhmm == "20:30" else prev * (1 + 0.004 * np.sin(k + len(stamps))))
+        for k, hhmm in enumerate(["09:30", "10:30", "11:30", "12:30", "13:30", "14:30", "15:30"]):
+            stamps.append(pd.Timestamp(f"{day:%Y-%m-%d} {hhmm}", tz=_NY).tz_convert("UTC"))
+            values.append(close if hhmm == "15:30" else prev * (1 + 0.004 * np.sin(k + len(stamps))))
         prev = close
-    hourly = pd.Series(values, index=pd.DatetimeIndex(stamps), name="Equity")
+    return pd.Series(values, index=pd.DatetimeIndex(stamps), name="Equity")
 
-    text, calls = _run(tmp_path, monkeypatch, hourly, bench, trades=_trades(daily))
+
+def test_intraday_curve_compared_at_the_session_close(tmp_path, monkeypatch):
+    """report.py --all on an "H" run, where TRADING_DAYS_PER_YEAR is the run's
+    1,638 bars per year. Beta and alpha come from the session closes, so they
+    are annualised on 252 sessions, not on 1,638 bars (review A): that put
+    alpha at a large wrong figure for this curve, whose closes are exactly
+    BETA x the benchmark."""
+    from helpers.timeframe_utils import get_bars_per_year
+
+    bench = _bench_full()
+    daily = _curve(bench, None)
+    # csv: an as-supplied run is compared on total return, the series the
+    # curve is BETA x of. (A Yahoo H run is price-only: see the next test.)
+    snapshot = {"data_provider": "csv", "price_adjustment": "total_return",
+                "timeframe": "H", "timeframe_multiplier": 1}
+
+    text, _, _ = _report_run(tmp_path, monkeypatch, _rth_hourly(daily), bench, snapshot,
+                             trades=_trades(daily))
 
     bh, alpha, _ = _expected(daily, bench)
+    assert get_bars_per_year(snapshot) == 1638
+    s_ret = daily.pct_change().iloc[1:]
+    b_ret = bench.loc[daily.index].pct_change().iloc[1:]
+    assert abs(_beta_alpha(s_ret, b_ret, 1638)[1] - alpha) > 0.2      # separates
     assert _pct(_line(text, BH)) == pytest.approx(bh, abs=5e-5)
     assert float(_line(text, BETA_LINE)) == pytest.approx(BETA, abs=0.005)
     assert _pct(_line(text, ALPHA_LINE)) == pytest.approx(alpha, abs=5e-5)
-    assert "compared on the curve's daily closes" in text
+    assert "16:00 New York close" in text and "252 sessions" in text
+
+
+@pytest.mark.parametrize("timeframe", ["H", "MIN"])
+def test_yahoo_intraday_run_is_price_only(tmp_path, monkeypatch, timeframe):
+    """Yahoo sends no adjusted close for intraday bars, so a Yahoo H/MIN run
+    trades on price-only data even with price_adjustment "total_return", and
+    the terminal's SPY B&H (from the run's own SPY bars) is price-only too.
+    The report compares on that basis: SPY's split-adjusted close without
+    dividends, at the session closes, with the price-only WARNING."""
+    bench = _bench_full()
+    daily = _curve(bench, None)
+    snapshot = {"data_provider": "yahoo", "price_adjustment": "total_return",
+                "timeframe": timeframe, "timeframe_multiplier": 1 if timeframe == "H" else 30}
+
+    text, yf_calls, raw = _report_run(tmp_path, monkeypatch, _rth_hourly(daily), bench,
+                                      snapshot, trades=_trades(daily))
+
+    assert yf_calls and all(c["auto_adjust"] is False for c in yf_calls)
+    close = raw.loc[daily.index, "Close"]
+    assert _pct(_line(text, BH_PRICE_ONLY)) == pytest.approx(
+        close.iloc[-1] / close.iloc[0] - 1, abs=5e-5)
+    warnings = [ln for ln in text.splitlines() if ln.startswith("WARNING:")]
+    assert len(warnings) == 1 and "intraday bars are not adjusted for dividends" in warnings[0]
+
+
+def _bench_random() -> pd.Series:
+    """Like ``_bench_full``, but with independent daily returns (seeded), as a
+    real index has: a sample that holds part of the next session's move then
+    cannot pass for the session's own close."""
+    idx = pd.bdate_range("2020-12-01", periods=N_BARS + 2 * PAD)
+    r = np.random.default_rng(563).normal(0.0003, 0.01, len(idx))
+    r[0] = 0.0
+    return pd.Series(300.0 * np.cumprod(1.0 + r), index=idx, name="Benchmark_Price")
+
+
+def _session_hours_curve(daily: pd.Series) -> pd.Series:
+    """A 23-hour futures-style hourly curve, stored in UTC as the engine writes
+    it. Between two session closes there are 23 hourly bars: the one opening
+    at 16:00 New York time (closing 17:00), then 18:00 the evening before the
+    next session through 15:00 (closing at its 16:00 close). The curve makes
+    an equal share of each close-to-close move in every bar, so part of the
+    move happens in the evening, as it does for futures. The bar opening at
+    15:00 carries the session's closing equity (``daily``). The last bars of
+    the UTC day, 16:00 and 18:00 New York time (19:00 in summer), already hold
+    part of the next session's move."""
+    stamps, values = [], []
+    dates = daily.index
+    for j, day in enumerate(dates):
+        start = daily.iloc[j - 1] if j else daily.iloc[0]
+        growth = daily.iloc[j] / start
+        opens = ([dates[j - 1] + pd.Timedelta(hours=16)] if j else []) + list(
+            pd.date_range(day - pd.Timedelta(hours=6), day + pd.Timedelta(hours=15), freq="h"))
+        for m, t in enumerate(opens, start=1):
+            stamps.append(t.tz_localize(_NY).tz_convert("UTC"))
+            values.append(start * growth ** (m / len(opens)))
+    return pd.Series(values, index=pd.DatetimeIndex(stamps), name="Equity")
+
+
+def test_extended_hours_curve_sampled_at_the_new_york_close(tmp_path, monkeypatch):
+    """A 23-hour curve (bars every hour from 18:00 to 16:00 New York time) is
+    read in New York time and taken at the bar that closes at SPY's 16:00
+    close, not at the UTC calendar day's last bar, which is an evening bar of
+    the next session (review C). Run with the run's 1,638 bars per year, as an
+    H report gets them."""
+    bench = _bench_random()
+    daily = _curve(bench, None)
+    hourly = _session_hours_curve(daily)
+
+    text, calls = _run(tmp_path, monkeypatch, hourly, bench, trades=_trades(daily),
+                       trading_days=1638)
+
+    bh, alpha, _ = _expected(daily, bench)
+    utc_day_last = hourly.groupby(hourly.index.tz_localize(None).normalize()).last()
+    utc_day_last = utc_day_last.loc[utc_day_last.index.intersection(daily.index)]
+    old_beta, _ = _beta_alpha(utc_day_last.pct_change().iloc[1:],
+                              bench.loc[utc_day_last.index].pct_change().iloc[1:], TD)
+    assert abs(old_beta - BETA) > 0.02                                  # separates
+    assert float(_line(text, BETA_LINE)) == pytest.approx(BETA, abs=0.005)
+    assert _pct(_line(text, ALPHA_LINE)) == pytest.approx(alpha, abs=5e-5)
+    assert _pct(_line(text, BH)) == pytest.approx(bh, abs=5e-5)
     assert calls[0] == (daily.index[0], daily.index[-1])
 
 
@@ -425,6 +686,33 @@ def test_benchmark_index_is_tz_naive(monkeypatch):
     assert out.index[0] == pd.Timestamp("2023-01-03")
 
 
+def _report_run(tmp_path, monkeypatch, curve, bench, snapshot, trades=None, mode="all"):
+    """``report.py`` end to end on a run folder: ``analyzer_csvs/Port/Strat.csv``
+    and its ``Strat_equity.csv`` beside a ``config_snapshot.json`` built from
+    ``snapshot``. yfinance is the stand-in above, serving ``bench`` as the
+    total-return (Adj Close) side of a raw frame with dividends. ``mode`` is
+    ``"all"`` (``report.py --all <run>``) or ``"single"`` (``report.py <csv>``).
+    Returns the overall-metrics text, the yfinance calls and the raw frame."""
+    import report as report_cli
+
+    raw = _yf_raw_frame(bench)
+    run_dir = tmp_path / "run"
+    csv_dir = run_dir / "analyzer_csvs" / "Port"
+    csv_dir.mkdir(parents=True)
+    (run_dir / "config_snapshot.json").write_text(json.dumps(
+        {"initial_capital": INIT, "risk_free_rate": RF, **snapshot}))
+    (_trades(curve) if trades is None else trades).to_csv(csv_dir / "Strat.csv", index=False)
+    curve.rename_axis("Date").to_csv(csv_dir / "Strat_equity.csv")
+
+    yf_calls = []
+    monkeypatch.setattr(data_handler.yf, "download", _fake_yf_download(raw, yf_calls))
+    seen = _capture_summary(monkeypatch)
+    target = ["--all", str(run_dir)] if mode == "all" else [str(csv_dir / "Strat.csv")]
+    monkeypatch.setattr(sys, "argv", ["report.py", *target])
+    report_cli.main()
+    return seen["text"], yf_calls, raw
+
+
 @pytest.mark.parametrize(
     "provider, adjustment, price_only, basis_warning",
     [
@@ -433,37 +721,24 @@ def test_benchmark_index_is_tz_naive(monkeypatch):
         ("norgate", "total_return", False, None),
         ("yahoo", "none", True, "price-only data"),
         ("csv", "total_return", False, "may not be the run's basis"),
+        ("parquet", "none", False, "may not be the run's basis"),
     ],
-    ids=["polygon", "yahoo", "norgate", "price_adjustment_none", "csv_as_supplied"],
+    ids=["polygon", "yahoo", "norgate", "price_adjustment_none", "csv_as_supplied",
+         "parquet_none_as_supplied"],
 )
 def test_benchmark_basis_follows_the_runs_snapshot(tmp_path, monkeypatch, provider,
                                                    adjustment, price_only, basis_warning):
     """End to end through ``report.py --all`` on a run folder: the run's
     config_snapshot.json picks the benchmark's price basis. A Polygon run
     (split-only ``adjusted=true`` bars) is compared with SPY's price return,
-    a Yahoo/Norgate run with its total return, and the line says which."""
-    import report as report_cli
-
-    bench = _bench_full()                       # total-return (Adj Close) path
-    raw = _yf_raw_frame(bench)
+    a Yahoo/Norgate run with its total return, and the line says which. A
+    csv/parquet run is as supplied even with ``price_adjustment: "none"``,
+    which those providers never read (review D)."""
+    bench = _bench_full()
     curve = _curve(bench, "UTC")
 
-    run_dir = tmp_path / "run"
-    csv_dir = run_dir / "analyzer_csvs" / "Port"
-    csv_dir.mkdir(parents=True)
-    (run_dir / "config_snapshot.json").write_text(json.dumps({
-        "data_provider": provider, "price_adjustment": adjustment,
-        "initial_capital": INIT, "risk_free_rate": RF,
-    }))
-    _trades(curve).to_csv(csv_dir / "Strat.csv", index=False)
-    curve.rename_axis("Date").to_csv(csv_dir / "Strat_equity.csv")
-
-    yf_calls = []
-    monkeypatch.setattr(data_handler.yf, "download", _fake_yf_download(raw, yf_calls))
-    seen = _capture_summary(monkeypatch)
-    monkeypatch.setattr(sys, "argv", ["report.py", "--all", str(run_dir)])
-    report_cli.main()
-    text = seen["text"]
+    text, yf_calls, raw = _report_run(tmp_path, monkeypatch, curve, bench,
+                                      {"data_provider": provider, "price_adjustment": adjustment})
 
     assert yf_calls and all(c["auto_adjust"] is (not price_only) for c in yf_calls)
     naive = curve.index.tz_localize(None)
@@ -482,8 +757,32 @@ def test_benchmark_basis_follows_the_runs_snapshot(tmp_path, monkeypatch, provid
         assert len(basis_lines) == 1 and basis_warning in basis_lines[0]
 
 
+def test_single_file_mode_reads_the_runs_basis(tmp_path, monkeypatch):
+    """``report.py <csv>`` on a CSV inside a run folder takes the price basis
+    from that run's snapshot, as ``--all`` does (review F)."""
+    bench = _bench_full()
+    curve = _curve(bench, "UTC")
+
+    text, yf_calls, raw = _report_run(tmp_path, monkeypatch, curve, bench,
+                                      {"data_provider": "polygon",
+                                       "price_adjustment": "total_return"},
+                                      mode="single")
+
+    assert yf_calls and all(c["auto_adjust"] is False for c in yf_calls)
+    prices = raw.loc[curve.index.tz_localize(None), "Close"]
+    assert _pct(_line(text, BH_PRICE_ONLY)) == pytest.approx(
+        prices.iloc[-1] / prices.iloc[0] - 1, abs=5e-5)
+    assert any(ln.startswith("WARNING:") and "price-only data" in ln for ln in text.splitlines())
+
+
 def test_no_snapshot_says_basis_is_unknown(tmp_path, monkeypatch):
+    """No config_snapshot.json, or one that cannot be read, leaves the basis
+    unknown: total return, with a WARNING that says so (review G)."""
+    import report as report_cli
+
     bench = _bench_full()
     text, _ = _run(tmp_path, monkeypatch, _curve(bench, "UTC"), bench)
-    assert "price basis is unknown" in text
+    assert "price basis is unknown (no readable config_snapshot.json)" in text
     assert _line(text, BH) != "N/A"
+    (tmp_path / "config_snapshot.json").write_text("{not json")
+    assert report_cli._load_price_basis(tmp_path) is None

@@ -224,39 +224,124 @@ def _compute_wfa(raw_trades, trades_df, start_dt, end_dt, initial_equity,
 #: curve before the report warns that it covers only part of the period.
 _BENCHMARK_COVERAGE_TOL_SESSIONS = 3
 
+#: The benchmark is a daily series of regular-session closes: 16:00 New York
+#: time, about 252 sessions a year. An intraday curve is taken at that close,
+#: and its beta and alpha are annualised on those sessions, not on the run's
+#: bars per year (PR #563 review, A and C).
+_BENCHMARK_TZ = "America/New_York"
+_BENCHMARK_CLOSE = pd.Timedelta(hours=16)
+_BENCHMARK_SESSIONS_PER_YEAR = 252
+
 
 def _sessions_between(earlier, later) -> int:
     """Business days after ``earlier`` up to and including ``later`` (0 if not later)."""
+    earlier, later = pd.Timestamp(earlier).normalize(), pd.Timestamp(later).normalize()
     if later <= earlier:
         return 0
     return len(pd.bdate_range(earlier, later)) - 1
 
 
+def _bar_period(index):
+    """How long one bar of the curve lasts, from the median spacing of its bars.
+
+    ``None`` for an intraday curve (bars less than 20 hours apart); otherwise
+    a ``pd.DateOffset`` of a day, a week or a month (or a multiple of one, as
+    the spacing shows). Read from the spacing, never from the time of day: a
+    Yahoo weekly bar is stamped Monday 04:00/05:00 UTC and is not intraday
+    (PR #563 review B).
+    """
+    gaps = pd.Series(index).diff().dropna()
+    gaps = gaps[gaps > pd.Timedelta(0)]
+    if gaps.empty:
+        return pd.DateOffset(days=1)
+    days = gaps.median() / pd.Timedelta(days=1)
+    if days < 20 / 24:
+        return None
+    if days < 4.5:
+        return pd.DateOffset(days=1)
+    if days < 20:
+        return pd.DateOffset(weeks=max(1, round(days / 7)))
+    return pd.DateOffset(months=max(1, round(days / 30.44)))
+
+
+def _at_bar_ends(px, stamps, period, run_end=None):
+    """The benchmark's close at the end of each bar (PR #563 review B).
+
+    Providers stamp a bar at the start of its period (yfinance: Monday for a
+    weekly bar, the 1st for a monthly one; Polygon: Sunday), and the engine
+    marks the curve at the bar's close. A bar stamped T is therefore priced
+    with the benchmark's last close before T + ``period``: the stamp's own
+    date for a daily bar, the week's or month's last session for a longer
+    one. ``run_end`` (the run's end_date) caps that, since a run that ends
+    mid-week stops its last weekly bar there. The lookup runs on the
+    benchmark's own dates, so a curve date it lacks (a weekend or holiday
+    bar) takes its last close before that date, never the previous curve
+    date's price. A bar stamped after the benchmark's last date, or ending
+    before its first, is left out.
+    """
+    days = stamps.normalize()
+    ends = days + period
+    if run_end is not None:
+        cap = pd.Timestamp(run_end).normalize() + pd.Timedelta(days=1)
+        ends = ends.where(ends <= cap, cap)
+    pos = px.index.searchsorted(ends, side="left") - 1
+    keep = (pos >= 0) & (days <= px.index[-1])
+    return pd.Series(px.to_numpy()[pos[keep]], index=stamps[keep])
+
+
+def _session_closes(curve, curve_tz):
+    """The curve's value at each New York session's 16:00 close (PR #563 review C).
+
+    Bars are stamped at their open (Polygon's aggregate ``t``, the yfinance
+    index) and the engine marks each one at its close, so the value at 16:00
+    is the last bar that opens before 16:00: 15:00 for hourly bars, 15:30 for
+    Yahoo's last (half-hour) bar, 15:55 for 5-minute bars. The stamps are read
+    in New York time (``curve_tz`` is the zone the curve was stamped in; a
+    tz-naive curve is taken to be in New York time already), so the later bars
+    of the same UTC day (extended hours, a 23-hour futures session) are never
+    taken as its close. A day with no bar before 16:00, such as the Sunday
+    evening open of a futures week, has no close.
+    """
+    idx = curve.index
+    if curve_tz is not None:
+        idx = (idx.tz_localize(curve_tz, ambiguous="NaT", nonexistent="NaT")
+               .tz_convert(_BENCHMARK_TZ).tz_localize(None))
+    ny = pd.Series(curve.to_numpy(), index=idx)
+    ny = ny[ny.index.notna()]
+    ny = ny[(ny.index - ny.index.normalize()) < _BENCHMARK_CLOSE]
+    return ny.groupby(ny.index.normalize()).last()
+
+
 def _benchmark_inputs(benchmark_ticker, daily_equity, daily_returns, headline_curve,
-                      start_dt, end_dt, price_basis):
+                      start_dt, end_dt, price_basis, curve_tz=None, periods_per_year=None,
+                      run_end=None):
     """Benchmark data and the series it is compared on.
 
     Returns ``(benchmark_df, benchmark_returns, strategy_returns, prices,
-    basis_label, notes)``:
+    basis_label, notes, periods_per_year)``:
 
     * Price basis: ``price_basis`` is the run's ``(basis, description)`` from
       config_snapshot.json (report.py). A price-only run (Polygon's split-only
-      ``adjusted=true`` bars, or ``price_adjustment != "total_return"``) is
-      compared with the benchmark's split-adjusted price without dividends;
-      every other run with its total return. Anything but a known
-      total-return run adds a WARNING note, printed and shown in the report.
-    * Daily closes: an intraday curve (bars with a time of day) is compared on
-      each day's last bar, since the benchmark is daily. ``strategy_returns``
-      are then that daily curve's returns, used for beta and alpha only.
-    * Period and dates: the curve's span (it starts at the run's start_date,
-      before the first trade), else the trade span. Benchmark prices are put
-      on the strategy's dates, forward-filling a date the benchmark lacks
-      (e.g. a weekend bar) and never past its last date, then turned into
-      returns, so each benchmark return spans the same interval as the
-      strategy return it is paired with.
-    * Coverage: a WARNING note when the benchmark's data starts or ends more
-      than _BENCHMARK_COVERAGE_TOL_SESSIONS sessions inside the curve, naming
-      the window the figures actually cover.
+      ``adjusted=true`` bars, or a ``price_adjustment`` other than
+      ``"total_return"`` on a provider that reads it) is compared with the
+      benchmark's split-adjusted price without dividends; every other run with
+      its total return. Anything but a known total-return run adds a WARNING
+      note, printed and shown in the report.
+    * Daily, weekly and monthly curves: each point is priced with the
+      benchmark's close at the end of its bar (``_at_bar_ends``, capped at
+      ``run_end``, the run's end_date), so each benchmark return spans the
+      same interval as the strategy return it is paired with.
+      ``periods_per_year`` (the run's bars per year) is returned unchanged.
+    * Intraday curves (told apart by their bar spacing, ``_bar_period``): the
+      curve is taken at each benchmark session's 16:00 New York close
+      (``_session_closes``). ``strategy_returns`` are those session-close
+      returns, and ``periods_per_year`` is 252 sessions, for beta and alpha.
+    * Period: the curve's span (it starts at the run's start_date, before the
+      first trade), else the trade span.
+    * WARNING notes when the benchmark's data starts or ends more than
+      _BENCHMARK_COVERAGE_TOL_SESSIONS sessions inside the curve (naming the
+      window the figures cover), and when there is no benchmark data or fewer
+      than two of its closes line up with the curve, so the lines are N/A.
     """
     notes = []
     empty = pd.Series(dtype=float)
@@ -271,54 +356,78 @@ def _benchmark_inputs(benchmark_ticker, daily_equity, daily_returns, headline_cu
     else:
         basis_label = "total return"
         if basis is None:
-            notes.append(f"WARNING: the run's price basis is unknown (no config_snapshot.json); "
-                         f"{benchmark_ticker} is compared on total return.")
+            notes.append(f"WARNING: the run's price basis is unknown (no readable "
+                         f"config_snapshot.json); {benchmark_ticker} is compared on total return.")
         elif basis != "total_return":
             notes.append(f"WARNING: the run's prices are {basis_desc}. {benchmark_ticker} is "
                          f"compared on total return, which may not be the run's basis.")
 
-    bench_equity = daily_equity
-    strategy_returns = daily_returns
-    is_dated = isinstance(bench_equity.index, pd.DatetimeIndex) and len(bench_equity) > 0
-    if is_dated:
-        days = bench_equity.index.normalize()
-        if not (bench_equity.index == days).all():
-            bench_equity = bench_equity.groupby(days).last()
-            strategy_returns = bench_equity.pct_change().dropna()
-            notes.append(f"Intraday equity curve: {benchmark_ticker} is compared on the "
-                         f"curve's daily closes (last bar of each day).")
+    curve, strategy_returns = daily_equity, daily_returns
+    is_dated = isinstance(curve.index, pd.DatetimeIndex) and len(curve) > 1
+    period = _bar_period(curve.index) if is_dated else None
+    intraday = is_dated and period is None
+    if intraday:
+        curve = _session_closes(curve, curve_tz)
+        strategy_returns = curve.pct_change().dropna()
+        periods_per_year = _BENCHMARK_SESSIONS_PER_YEAR
+        notes.append(f"Intraday equity curve: compared at each session's 16:00 New York close "
+                     f"(the curve's last bar that opens before 16:00), against "
+                     f"{benchmark_ticker}'s daily closes. Beta and alpha are annualised on "
+                     f"{_BENCHMARK_SESSIONS_PER_YEAR} sessions a year.")
 
-    if headline_curve is not None and is_dated:
-        bench_start, bench_end = bench_equity.index[0], bench_equity.index[-1]
+    days = curve.index.normalize() if is_dated and not curve.empty else None
+    if headline_curve is not None and days is not None:
+        bench_start = days[0]
+        bench_end = days[-1] if intraday else days[-1] + period - pd.Timedelta(days=1)
+        if run_end is not None:
+            bench_end = max(days[-1], min(bench_end, pd.Timestamp(run_end).normalize()))
     else:
         bench_start, bench_end = start_dt, end_dt
     benchmark_df = data_handler.download_benchmark_data(
         benchmark_ticker, bench_start, bench_end, price_only=price_only)
 
     benchmark_returns, prices = empty, None
-    if (benchmark_df is not None and not benchmark_df.empty and is_dated
-            and not strategy_returns.empty):
-        px = benchmark_df['Benchmark_Price'].sort_index()
+    px = (benchmark_df['Benchmark_Price'].dropna().sort_index()
+          if benchmark_df is not None and not benchmark_df.empty else empty)
+    if days is None:
+        if intraday:
+            notes.append(f"WARNING: no bar of the intraday equity curve opens before 16:00 "
+                         f"New York time; the {benchmark_ticker} comparison is N/A.")
+    elif px.empty:
+        notes.append(f"WARNING: no {benchmark_ticker} data for {bench_start:%Y-%m-%d} to "
+                     f"{bench_end:%Y-%m-%d}; the {benchmark_ticker} comparison is N/A.")
+    else:
         px_first, px_last = px.index[0], px.index[-1]
-        curve_first, curve_last = bench_equity.index[0], bench_equity.index[-1]
+        curve_first, curve_last = days[0], days[-1]
         if (_sessions_between(curve_first, px_first) > _BENCHMARK_COVERAGE_TOL_SESSIONS
                 or _sessions_between(px_last, curve_last) > _BENCHMARK_COVERAGE_TOL_SESSIONS):
             notes.append(
                 f"WARNING: {benchmark_ticker} data covers only {px_first:%Y-%m-%d} to "
                 f"{px_last:%Y-%m-%d}, but the equity curve runs {curve_first:%Y-%m-%d} to "
                 f"{curve_last:%Y-%m-%d}. The benchmark figures cover the overlap only.")
-        aligned = px.reindex(bench_equity.index).ffill()
-        aligned = aligned[aligned.index <= px_last].dropna()
+        if intraday:
+            sessions = curve.index.intersection(px.index)
+            aligned = px.loc[sessions]
+            strategy_returns = curve.loc[sessions].pct_change().dropna()
+        else:
+            aligned = _at_bar_ends(px, curve.index, period, run_end)
         if len(aligned) > 1:
             prices = aligned
             benchmark_returns = (aligned.pct_change()
                                  .reindex(strategy_returns.index).dropna())
             if benchmark_returns.empty:
                 benchmark_returns = empty
+        else:
+            notes.append(
+                f"WARNING: fewer than two {benchmark_ticker} closes line up with the equity "
+                f"curve ({curve_first:%Y-%m-%d} to {curve_last:%Y-%m-%d}; {benchmark_ticker} "
+                f"data {px_first:%Y-%m-%d} to {px_last:%Y-%m-%d}); the {benchmark_ticker} "
+                f"comparison is N/A.")
 
     for note in notes:
         print(note)
-    return benchmark_df, benchmark_returns, strategy_returns, prices, basis_label, notes
+    return (benchmark_df, benchmark_returns, strategy_returns, prices, basis_label, notes,
+            periods_per_year)
 
 
 def _run_analysis(trades_df_raw: pd.DataFrame, output_dir: str, report_name: str, config_params: dict):
@@ -415,6 +524,7 @@ def _run_analysis(trades_df_raw: pd.DataFrame, output_dir: str, report_name: str
         # than the configured start_date, and drawdown misses intra-trade mark-to-market.
         _portfolio_timeline = config_params.get('PORTFOLIO_TIMELINE')
         _headline_curve = None
+        _curve_tz = None   # the zone the curve was stamped in, for intraday session closes
         if _portfolio_timeline is not None and not _portfolio_timeline.empty:
             # One clean curve for the headline, the span and the PDF period
             # (#519 review): date order, and no non-finite points, so the
@@ -430,6 +540,7 @@ def _run_analysis(trades_df_raw: pd.DataFrame, output_dir: str, report_name: str
             # all came out N/A. The charts and metrics_v3 already do this.
             if (isinstance(_portfolio_timeline.index, pd.DatetimeIndex)
                     and _portfolio_timeline.index.tz is not None):
+                _curve_tz = _portfolio_timeline.index.tz
                 _portfolio_timeline = _portfolio_timeline.copy()
                 _portfolio_timeline.index = _portfolio_timeline.index.tz_localize(None)
             _vals = pd.to_numeric(_portfolio_timeline, errors='coerce')
@@ -462,9 +573,11 @@ def _run_analysis(trades_df_raw: pd.DataFrame, output_dir: str, report_name: str
         # Benchmark over the same period, dates and price basis as the
         # strategy figures (see _benchmark_inputs).
         (benchmark_df, benchmark_returns, bench_strategy_returns,
-         bench_prices, bench_label, bench_notes) = _benchmark_inputs(
+         bench_prices, bench_label, bench_notes, bench_periods) = _benchmark_inputs(
             benchmark_ticker, daily_equity, daily_returns, _headline_curve,
-            start_dt, end_dt, config_params.get('BENCHMARK_PRICE_BASIS'))
+            start_dt, end_dt, config_params.get('BENCHMARK_PRICE_BASIS'),
+            curve_tz=_curve_tz, periods_per_year=trading_days,
+            run_end=config_params.get('RUN_END_DATE'))
 
         print("\n--- Generating Report Sections ---")
         title, summary = report_generator.generate_overall_metrics_summary(
@@ -475,6 +588,7 @@ def _run_analysis(trades_df_raw: pd.DataFrame, output_dir: str, report_name: str
             benchmark_prices=bench_prices,
             benchmark_basis_label=bench_label,
             benchmark_notes=bench_notes,
+            benchmark_periods_per_year=bench_periods,
         )
         report_sections.append({'type': 'text', 'title': title, 'data': summary})
 

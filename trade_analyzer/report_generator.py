@@ -59,6 +59,7 @@ def generate_overall_metrics_summary(
     benchmark_prices=None,
     benchmark_basis_label=None,
     benchmark_notes=None,
+    benchmark_periods_per_year=None,
 ):
     """
     Generates the text summary for overall performance metrics,
@@ -76,6 +77,9 @@ def generate_overall_metrics_summary(
     taken over ``benchmark_prices`` (the benchmark on the strategy's dates) when
     given, ``benchmark_basis_label`` names the price basis in the buy-and-hold
     line, and each of ``benchmark_notes`` is printed under the block.
+    ``benchmark_periods_per_year`` annualises alpha: 252 sessions when an
+    intraday curve is compared at session closes, whatever the run's bars per
+    year (``trading_days_per_year`` when None).
     """
     title = "Overall Performance Metrics"
     summary_lines = [] # Use a list to build the summary
@@ -143,7 +147,9 @@ def generate_overall_metrics_summary(
              if len(common_index) > 1:
                   aligned_strategy = _strat_rets.loc[common_index]
                   aligned_benchmark = benchmark_returns.loc[common_index]
-                  alpha, beta = calculations.calculate_alpha_beta(aligned_strategy, aligned_benchmark, risk_free_rate, trading_days_per_year)
+                  _bench_periods = (trading_days_per_year if benchmark_periods_per_year is None
+                                    else benchmark_periods_per_year)
+                  alpha, beta = calculations.calculate_alpha_beta(aligned_strategy, aligned_benchmark, risk_free_rate, _bench_periods)
 
         # --- VaR / CVaR (from trade profits) ---
         var_95, cvar_95 = calculations.calculate_var_cvar(trades_df['Profit'], level=0.05)
