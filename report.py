@@ -14,7 +14,9 @@ import argparse
 import json
 import math
 import os
+import re
 import sys
+from datetime import datetime
 from pathlib import Path
 
 import pandas as pd
@@ -167,21 +169,66 @@ def _load_price_basis(run_dir: Path) -> "tuple[str, str] | None":
     return price_basis(snapshot)
 
 
-def _load_end_date(run_dir: Path) -> "pd.Timestamp | None":
-    """The run's ``end_date`` from config_snapshot.json, or None.
+#: main.py names a run folder ``[<name>_]YYYY-MM-DD_HH-MM-SS``, in the local
+#: time the run was made.
+_RUN_FOLDER_STAMP = re.compile(r"\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}$")
 
-    The benchmark is priced at the end of each bar of a weekly or monthly
-    curve, and a run that stops mid-week stops its last bar there, so this
-    caps that price (PR #563 review B). None when there is no readable
-    snapshot or ``end_date`` (None means the run went to its last bar).
+
+def _run_folder_date(run_dir: Path) -> "pd.Timestamp | None":
+    """The New York date a run was made, from its folder's timestamp, or None.
+
+    main.py stamps the folder with the local time of the machine it ran on.
+    The stamp is read in this machine's time zone, which is that zone when the
+    report is made where the run was.
+    """
+    match = _RUN_FOLDER_STAMP.search(Path(run_dir).name)
+    if not match:
+        return None
+    try:
+        made = datetime.strptime(match.group(0), "%Y-%m-%d_%H-%M-%S").astimezone()
+        return pd.Timestamp(made).tz_convert("America/New_York").tz_localize(None).normalize()
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
+def _load_end_date(run_dir: Path) -> "pd.Timestamp | None":
+    """The last day the run's bars can include, or None.
+
+    The earlier of the snapshot's ``end_date`` and the day the run was made
+    (``_run_folder_date``). config.py ships a future ``end_date``, and with
+    ``end_date: None`` the data runs to the day of the run, so a weekly or
+    monthly run's last bar is still in progress, marked at that day's close.
+    The benchmark's price for that bar is capped here (PR #563 review B and I).
+    None when neither date is known.
+    """
+    dates = [_run_folder_date(run_dir)]
+    snapshot_path = run_dir / "config_snapshot.json"
+    if snapshot_path.is_file():
+        try:
+            with open(snapshot_path, "r", encoding="utf-8") as fh:
+                value = json.load(fh).get("end_date")
+            if value:
+                dates.append(pd.Timestamp(value).normalize())
+        except (json.JSONDecodeError, ValueError, TypeError, AttributeError, OSError):
+            pass
+    dates = [d for d in dates if d is not None and not pd.isna(d)]
+    return min(dates) if dates else None
+
+
+def _load_data_provider(run_dir: Path) -> "str | None":
+    """The run's ``data_provider`` from config_snapshot.json, lower case, or None.
+
+    yfinance and Polygon stamp a weekly or monthly bar at the start of its
+    period; for any other provider the report reads the convention from the
+    stamps (PR #563 review H).
     """
     snapshot_path = run_dir / "config_snapshot.json"
     if not snapshot_path.is_file():
         return None
     try:
         with open(snapshot_path, "r", encoding="utf-8") as fh:
-            value = json.load(fh).get("end_date")
-        return pd.Timestamp(value).normalize() if value else None
+            value = json.load(fh).get("data_provider")
+        return str(value).lower() if value else None
     except (json.JSONDecodeError, ValueError, TypeError, AttributeError, OSError):
         return None
 
@@ -749,6 +796,7 @@ def main():
             print(f"Price basis loaded from config_snapshot.json: {_price_basis[0]}")
         config_params['BENCHMARK_PRICE_BASIS'] = _price_basis
         config_params['RUN_END_DATE'] = _load_end_date(run_dir)
+        config_params['RUN_DATA_PROVIDER'] = _load_data_provider(run_dir)
         _strategy_verdicts = _load_strategy_verdicts(run_dir)
         if _strategy_verdicts:
             print(f"Loaded {len(_strategy_verdicts)} strategy verdicts from llm_verdict.json")
@@ -883,6 +931,8 @@ def main():
             print(f"Price basis loaded from config_snapshot.json: {_price_basis[0]}")
         config_params['BENCHMARK_PRICE_BASIS'] = _price_basis
         config_params['RUN_END_DATE'] = _load_end_date(_run_dir) if _run_dir is not None else None
+        config_params['RUN_DATA_PROVIDER'] = (_load_data_provider(_run_dir)
+                                              if _run_dir is not None else None)
         generate_trade_report(trades_df, output_dir, report_name, config_params)
 
 

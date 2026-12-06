@@ -46,6 +46,7 @@ from __future__ import annotations
 
 import json
 import sys
+from datetime import datetime
 
 import matplotlib
 matplotlib.use("Agg")
@@ -132,10 +133,12 @@ def _capture_summary(monkeypatch) -> dict:
 
 
 def _run(tmp_path, monkeypatch, curve, bench, trades=None, pass_curve=True, price_basis=None,
-         trading_days=TD):
+         trading_days=TD, provider=None):
     """Run the analyzer end to end with a stubbed download that, like the
     real one, returns the benchmark from (start - 7d) to (end + 2d).
-    ``pass_curve=False`` runs the trade-log-only path (no PORTFOLIO_TIMELINE)."""
+    ``pass_curve=False`` runs the trade-log-only path (no PORTFOLIO_TIMELINE).
+    ``provider`` is the run's data_provider, as report.py reads it from the
+    snapshot (``RUN_DATA_PROVIDER``)."""
     trades = _trades(curve) if trades is None else trades
     calls = []
 
@@ -150,7 +153,7 @@ def _run(tmp_path, monkeypatch, curve, bench, trades=None, pass_curve=True, pric
     monkeypatch.setattr(data_handler, "download_benchmark_data", _fake_download)
     cfg = {"INITIAL_EQUITY": INIT, "RISK_FREE_RATE": RF, "TRADING_DAYS_PER_YEAR": trading_days,
            "MC_SIMULATIONS": 20, "LAYOUT": "v3", "WFA_SPLIT_RATIO": None,
-           "BENCHMARK_PRICE_BASIS": price_basis}
+           "BENCHMARK_PRICE_BASIS": price_basis, "RUN_DATA_PROVIDER": provider}
     if pass_curve:
         cfg["PORTFOLIO_TIMELINE"] = curve
     analyzer.generate_trade_report(trades, str(tmp_path / "reports"), "Strat", cfg)
@@ -335,8 +338,9 @@ def test_partial_benchmark_coverage_warns(tmp_path, monkeypatch, side):
 
     naive = curve.index.tz_localize(None)
     overlap = partial.loc[naive[0]:naive[-1]]
-    # what the (padded) download returned
-    got = partial.loc[naive[0] - pd.Timedelta(days=7):naive[-1] + pd.Timedelta(days=2)]
+    # what the (padded) download returned: it reaches 6 days past the last
+    # bar, for the close of a bar of several sessions, plus the stub's 2
+    got = partial.loc[naive[0] - pd.Timedelta(days=7):naive[-1] + pd.Timedelta(days=6 + 2)]
     warning = [ln for ln in text.splitlines() if ln.startswith("WARNING: SPY data covers only")]
     assert len(warning) == 1, text
     assert f"{got.index[0]:%Y-%m-%d} to {got.index[-1]:%Y-%m-%d}" in warning[0]
@@ -392,69 +396,192 @@ def _last_close_before(bench: pd.Series, days, period) -> pd.Series:
                      index=days)
 
 
-@pytest.mark.parametrize(
-    "freq, first, last, period",
-    [
-        ("W-MON", "2020-06-01", "2021-02-15", pd.DateOffset(weeks=1)),
-        ("W-SUN", "2020-05-31", "2021-02-14", pd.DateOffset(weeks=1)),
-        ("MS", "2020-04-01", "2021-02-01", pd.DateOffset(months=1)),
-    ],
-    ids=["yahoo_weekly_monday", "polygon_weekly_sunday", "monthly_first"],
-)
-def test_bars_priced_at_the_benchmarks_close_for_their_period(tmp_path, monkeypatch, freq,
-                                                              first, last, period):
-    """Weekly and monthly bars, stamped at the start of their period the way
-    the providers stamp them (yfinance: Monday 00:00 New York, the 1st for a
-    month; Polygon: Sunday) and stored in UTC (Monday 04:00/05:00), as an
-    engine run writes them. The engine marks the curve at each bar's close, the
-    period's last session, so each point is priced with the benchmark's last
-    close before the next period starts, looked up on the benchmark's own
-    dates (review B). The Monday curve skips four sessions each week and ends
-    on Presidents' Day 2021-02-15, a date the benchmark lacks; the monthly
-    curve has a bar stamped 2021-01-01.
+def _close_on_or_before(bench: pd.Series, days) -> pd.Series:
+    """By hand: the benchmark's last close on or before each day."""
+    return pd.Series([bench.loc[:d].iloc[-1] for d in days], index=days)
 
-    Pricing at the stamps instead (the close on or before each Monday, Sunday
-    or 1st) pairs every strategy period with the period before
-    it: B&H and beta both move. The stamps also carry a time of day, which
-    the previous code took for intraday bars."""
-    bench = _bench_sessions()
-    stamps = pd.date_range(first, last, freq=freq)
-    closes = _last_close_before(bench, stamps, period)        # c_k: close the bar is marked at
+
+def _stamped(stamps, provider):
+    """Bar stamps as the run's _equity.csv holds them: yfinance and Polygon at
+    00:00 New York time, stored in UTC (Monday 04:00/05:00); csv files at UTC
+    midnight (services/csv_service.py); Norgate tz-naive."""
+    if provider in ("yahoo", "polygon"):
+        return stamps.tz_localize(_NY).tz_convert("UTC")
+    return stamps.tz_localize("UTC") if provider == "csv" else stamps
+
+
+def _bars_curve(closes: pd.Series, provider) -> pd.Series:
+    """A curve that is exactly BETA x the benchmark at each bar's close."""
     s_ret = (BETA * closes.pct_change()).fillna(0.0)
-    curve = pd.Series(INIT * np.cumprod(1.0 + s_ret.values),
-                      index=stamps.tz_localize(_NY).tz_convert("UTC"), name="Equity")
+    return pd.Series(INIT * np.cumprod(1.0 + s_ret.values),
+                     index=_stamped(closes.index, provider), name="Equity")
 
-    text, _ = _run(tmp_path, monkeypatch, curve, bench, trades=_few_trades(curve))
 
-    at_stamps = pd.Series([bench.loc[:d].iloc[-1] for d in stamps], index=stamps)
+def _check_bars(text, closes, other):
+    """B&H, beta and alpha by hand at ``closes``; ``other`` is the pricing a
+    wrong convention or bar length would give, which must differ."""
     exp_bh = closes.iloc[-1] / closes.iloc[0] - 1
-    assert abs(exp_bh - (at_stamps.iloc[-1] / at_stamps.iloc[0] - 1)) > 0.003   # separates
-    _, exp_alpha = _beta_alpha(s_ret.iloc[1:], closes.pct_change().iloc[1:], TD)
+    assert abs(exp_bh - (other.iloc[-1] / other.iloc[0] - 1)) > 0.003        # separates
+    s_ret = (BETA * closes.pct_change()).iloc[1:]
+    _, exp_alpha = _beta_alpha(s_ret, closes.pct_change().iloc[1:], TD)
     assert _pct(_line(text, BH)) == pytest.approx(exp_bh, abs=5e-5)
     assert float(_line(text, BETA_LINE)) == pytest.approx(BETA, abs=0.005)
     assert _pct(_line(text, ALPHA_LINE)) == pytest.approx(exp_alpha, abs=5e-5)
     assert "Intraday" not in text
 
 
-def test_last_weekly_bar_priced_at_the_runs_end_date(tmp_path, monkeypatch):
-    """A run that ends mid-week stops its last weekly bar there, so the last
-    point is priced at the end_date's close, not the week's Friday: through
-    report.py --all with the run's config_snapshot.json. On a live weekly
-    Yahoo run (AAPL/MSFT/NVDA, 2015-2024) this is what makes the report's SPY
-    buy-and-hold equal the terminal's (241.54% on both)."""
+@pytest.mark.parametrize(
+    "freq, first, last, provider, convention, unclear",
+    [
+        ("W-MON", "2020-06-01", "2021-02-15", "yahoo", "start", False),
+        ("W-SUN", "2020-05-31", "2021-02-14", "polygon", "start", False),
+        ("MS", "2020-04-01", "2021-02-01", "yahoo", "start", False),
+        ("MS", "2020-04-01", "2021-02-01", "csv", "start", False),
+        ("W-FRI", "2020-06-05", "2021-02-19", "csv", "end", False),
+        ("ME", "2020-04-30", "2021-02-28", "norgate", "end", False),
+        ("W-SUN", "2020-05-31", "2021-02-14", "csv", "end", True),
+    ],
+    ids=["yahoo_weekly_monday", "polygon_weekly_sunday", "yahoo_monthly_first",
+         "csv_monthly_first", "csv_weekly_friday", "norgate_month_end",
+         "csv_weekly_sunday_unclear"],
+)
+def test_bars_priced_at_the_benchmarks_close_for_their_period(tmp_path, monkeypatch, freq,
+                                                              first, last, provider,
+                                                              convention, unclear):
+    """Weekly and monthly bars, each priced with the benchmark's close at the
+    end of its bar, looked up on the benchmark's own dates (review B).
+
+    yfinance and Polygon stamp a bar at the start of its period (Monday or
+    Sunday, the 1st), and the engine marks the curve at the bar's close, the
+    period's last session: that close is the next period's start, less a day.
+    For any other provider the stamps decide (review H): a month stamped on
+    the 1st is stamped at its start, a week stamped on Friday (pandas
+    resample("W-FRI")) or a month on its last day (resample("ME")) at its end,
+    priced at the stamp. A Sunday stamp from a csv file could be either
+    (pandas' default resample("W") ends a week on Sunday), so it is priced at
+    the stamp, right for pandas, with a WARNING.
+
+    The Monday curve skips four sessions each week and ends on Presidents'
+    Day 2021-02-15, a date the benchmark lacks; the start-stamped monthly
+    curve has a bar stamped 2021-01-01, the month-end one bars on Sundays.
+    Pricing with the other convention pairs every strategy period with a
+    neighbouring one: B&H and beta move."""
     bench = _bench_sessions()
-    end = pd.Timestamp("2021-02-17")                      # a Wednesday
+    stamps = pd.date_range(first, last, freq=freq)
+    period = pd.DateOffset(months=1) if freq in ("MS", "ME") else pd.DateOffset(weeks=1)
+    at_end = _last_close_before(bench, stamps, period)
+    at_stamp = _close_on_or_before(bench, stamps)
+    closes, other = (at_end, at_stamp) if convention == "start" else (at_stamp, at_end)
+    curve = _bars_curve(closes, provider)
+
+    text, _ = _run(tmp_path, monkeypatch, curve, bench, trades=_few_trades(curve),
+                   provider=provider)
+
+    _check_bars(text, closes, other)
+    note = [ln for ln in text.splitlines() if "can't tell whether" in ln]
+    if unclear:
+        assert len(note) == 1 and note[0].startswith("WARNING:") and "Sundays" in note[0], text
+    else:
+        assert note == [], text
+
+
+@pytest.mark.parametrize("kind", ["two_sessions", "two_weeks", "two_months"])
+def test_multi_period_bars_priced_at_their_last_session(tmp_path, monkeypatch, kind):
+    """Bars of several periods from Polygon (a timeframe_multiplier above 1),
+    stamped at their start: each is priced at the close of its last session,
+    not of its first period (review J). 2-session bars are told from daily
+    ones, and 2-week bars counted, by the benchmark's sessions between
+    stamps; 2-month bars by their calendar spacing."""
+    bench = _bench_sessions()
+    if kind == "two_sessions":
+        sessions = bench.loc["2020-06-01":"2021-02-26"].index
+        sessions = sessions[:len(sessions) // 2 * 2]
+        stamps = sessions[0::2]
+        closes = pd.Series(bench.loc[sessions[1::2]].to_numpy(), index=stamps)
+        other = pd.Series(bench.loc[stamps].to_numpy(), index=stamps)
+    else:
+        freq, single, double = (("2W-SUN", pd.DateOffset(weeks=1), pd.DateOffset(weeks=2))
+                                if kind == "two_weeks"
+                                else ("2MS", pd.DateOffset(months=1), pd.DateOffset(months=2)))
+        stamps = pd.date_range("2020-05-31" if kind == "two_weeks" else "2020-04-01",
+                               "2021-02-14" if kind == "two_weeks" else "2021-01-01", freq=freq)
+        closes = _last_close_before(bench, stamps, double)
+        other = _last_close_before(bench, stamps, single)
+    curve = _bars_curve(closes, "polygon")
+    if kind == "two_sessions":
+        curve.index = stamps.tz_localize("UTC")      # Polygon daily bars: UTC midnight
+
+    text, _ = _run(tmp_path, monkeypatch, curve, bench, trades=_few_trades(curve),
+                   provider="polygon")
+
+    _check_bars(text, closes, other)
+    assert "can't tell whether" not in text
+
+
+@pytest.mark.parametrize("mode", ["all", "single"])
+def test_report_passes_the_runs_data_provider(tmp_path, monkeypatch, mode):
+    """report.py reads data_provider from the run's snapshot and passes it on,
+    in both modes (review H). A Polygon run's Sunday-stamped weeks are then
+    known to be stamped at their start, so each is priced at its week's last
+    close, with no WARNING. Without the provider a Sunday stamp can't be
+    told, and the bar would be priced at its stamp. A Polygon run is
+    compared on price only, so the closes are the raw frame's Close."""
+    bench = _bench_sessions()
+    px = _yf_raw_frame(bench)["Close"]           # the frame _report_run serves
+    stamps = pd.date_range("2020-05-31", "2021-02-14", freq="W-SUN")
+    closes = _last_close_before(px, stamps, pd.DateOffset(weeks=1))
+    at_stamp = _close_on_or_before(px, stamps)
+    curve = _bars_curve(closes, "polygon")
+
+    text, _, _ = _report_run(tmp_path, monkeypatch, curve, bench,
+                             {"data_provider": "polygon", "price_adjustment": "total_return"},
+                             trades=_few_trades(curve), mode=mode)
+
+    exp_bh = closes.iloc[-1] / closes.iloc[0] - 1
+    assert abs(exp_bh - (at_stamp.iloc[-1] / at_stamp.iloc[0] - 1)) > 0.003    # separates
+    assert _pct(_line(text, BH_PRICE_ONLY)) == pytest.approx(exp_bh, abs=5e-5)
+    assert float(_line(text, BETA_LINE)) == pytest.approx(BETA, abs=0.005)
+    assert "can't tell whether" not in text
+
+
+@pytest.mark.parametrize(
+    "end_date, run_made, mode",
+    [
+        ("2021-02-17", None, "all"),
+        ("2026-12-31", "2021-02-17 12:00", "all"),
+        (None, "2021-02-17 12:00", "single"),
+    ],
+    ids=["end_date", "run_date_with_default_end_date", "run_date_single_file"],
+)
+def test_last_bar_priced_where_the_runs_data_stops(tmp_path, monkeypatch, end_date, run_made,
+                                                   mode):
+    """A weekly run whose data stops on a Wednesday has its last bar marked at
+    that day's close, so the last point is priced there, not at the week's
+    Friday: through report.py on the run folder (review B and I).
+
+    The data stops at the earlier of the snapshot's end_date and the day the
+    run was made, which main.py puts in the run folder's name. config.py ships
+    end_date 2026-12-31, and end_date None runs to the day of the run, so for
+    those the folder's date is the cap. main.py stamps the folder with its
+    local time, so the folder is named with the moment the run was made
+    (``run_made``, New York time) in this machine's zone, as main.py would
+    name it here. On a live weekly Yahoo run (AAPL/MSFT/NVDA, 2015-2024) this
+    cap makes the report's SPY buy-and-hold equal the terminal's (241.54%)."""
+    run_name = "run"
+    if run_made is not None:
+        made = datetime.fromtimestamp(pd.Timestamp(run_made, tz=_NY).timestamp())
+        run_name = f"r3_{made:%Y-%m-%d_%H-%M-%S}"
+    bench = _bench_sessions()
+    stop = pd.Timestamp("2021-02-17")                     # a Wednesday
     stamps = pd.date_range("2020-06-01", "2021-02-15", freq="W-MON")
-    ends = [min(d + pd.Timedelta(days=6), end) for d in stamps]
-    closes = pd.Series([bench.loc[:e].iloc[-1] for e in ends], index=stamps)
-    s_ret = (BETA * closes.pct_change()).fillna(0.0)
-    curve = pd.Series(INIT * np.cumprod(1.0 + s_ret.values),
-                      index=stamps.tz_localize(_NY).tz_convert("UTC"), name="Equity")
+    closes = pd.Series([bench.loc[:min(d + pd.Timedelta(days=6), stop)].iloc[-1] for d in stamps],
+                       index=stamps)
+    curve = _bars_curve(closes, "yahoo")
     snapshot = {"data_provider": "yahoo", "price_adjustment": "total_return",
-                "end_date": f"{end:%Y-%m-%d}"}
+                "end_date": end_date}
 
     text, _, _ = _report_run(tmp_path, monkeypatch, curve, bench, snapshot,
-                             trades=_few_trades(curve))
+                             trades=_few_trades(curve), mode=mode, run_name=run_name)
 
     friday = bench.loc[:pd.Timestamp("2021-02-19")].iloc[-1]
     assert abs(friday / closes.iloc[0] - closes.iloc[-1] / closes.iloc[0]) > 0.003  # separates
@@ -462,17 +589,26 @@ def test_last_weekly_bar_priced_at_the_runs_end_date(tmp_path, monkeypatch):
     assert float(_line(text, BETA_LINE)) == pytest.approx(BETA, abs=0.005)
 
 
+#: NYSE early closes (13:00) in the intraday fixtures' window.
+_EARLY_CLOSES = pd.to_datetime(["2020-11-27", "2020-12-24", "2021-11-26", "2022-11-25"])
+
+
 def _rth_hourly(daily: pd.Series) -> pd.Series:
     """An engine-written hourly curve on regular hours: Yahoo bars opening at
-    09:30-15:30 New York time (the last one runs 15:30-16:00), stored in UTC
-    across the DST changes. The engine marks each bar at its close, so the
-    15:30 bar carries the day's closing equity (``daily``); the others wander."""
+    09:30-15:30 New York time (the last one runs 15:30-16:00), or 09:30-12:30
+    on an early-close day, stored in UTC across the DST changes. The engine
+    marks each bar at its close, so the last bar of each day carries the day's
+    closing equity (``daily``); the others wander."""
     stamps, values = [], []
     prev = INIT
     for day, close in daily.items():
-        for k, hhmm in enumerate(["09:30", "10:30", "11:30", "12:30", "13:30", "14:30", "15:30"]):
+        opens = ["09:30", "10:30", "11:30", "12:30"]
+        if day not in _EARLY_CLOSES:
+            opens += ["13:30", "14:30", "15:30"]
+        for k, hhmm in enumerate(opens):
             stamps.append(pd.Timestamp(f"{day:%Y-%m-%d} {hhmm}", tz=_NY).tz_convert("UTC"))
-            values.append(close if hhmm == "15:30" else prev * (1 + 0.004 * np.sin(k + len(stamps))))
+            values.append(close if hhmm == opens[-1]
+                          else prev * (1 + 0.004 * np.sin(k + len(stamps))))
         prev = close
     return pd.Series(values, index=pd.DatetimeIndex(stamps), name="Equity")
 
@@ -503,7 +639,8 @@ def test_intraday_curve_compared_at_the_session_close(tmp_path, monkeypatch):
     assert _pct(_line(text, BH)) == pytest.approx(bh, abs=5e-5)
     assert float(_line(text, BETA_LINE)) == pytest.approx(BETA, abs=0.005)
     assert _pct(_line(text, ALPHA_LINE)) == pytest.approx(alpha, abs=5e-5)
-    assert "16:00 New York close" in text and "252 sessions" in text
+    assert "New York close (16:00, or 13:00 on an early-close day" in text
+    assert "252 sessions" in text
 
 
 @pytest.mark.parametrize("timeframe", ["H", "MIN"])
@@ -541,21 +678,29 @@ def _bench_random() -> pd.Series:
 
 def _session_hours_curve(daily: pd.Series) -> pd.Series:
     """A 23-hour futures-style hourly curve, stored in UTC as the engine writes
-    it. Between two session closes there are 23 hourly bars: the one opening
-    at 16:00 New York time (closing 17:00), then 18:00 the evening before the
-    next session through 15:00 (closing at its 16:00 close). The curve makes
-    an equal share of each close-to-close move in every bar, so part of the
-    move happens in the evening, as it does for futures. The bar opening at
-    15:00 carries the session's closing equity (``daily``). The last bars of
-    the UTC day, 16:00 and 18:00 New York time (19:00 in summer), already hold
-    part of the next session's move."""
+    it. Between two session closes the hourly bars run from the previous
+    close to 16:00 (the 16:00 bar closes at 17:00, CME's daily break), then
+    from 18:00 the evening before the session to the bar that closes at its
+    close (15:00, or 12:00 on an early-close day). The curve makes an equal
+    share of each close-to-close move in every bar, so part of the move
+    happens in the evening, as it does for futures, and the last bar before
+    each close carries the session's closing equity (``daily``). The last
+    bars of the UTC day, 16:00 and 18:00 New York time (19:00 in summer),
+    already hold part of the next session's move."""
     stamps, values = [], []
     dates = daily.index
+
+    def close_hour(day):
+        return 13 if day in _EARLY_CLOSES else 16
+
     for j, day in enumerate(dates):
         start = daily.iloc[j - 1] if j else daily.iloc[0]
         growth = daily.iloc[j] / start
-        opens = ([dates[j - 1] + pd.Timedelta(hours=16)] if j else []) + list(
-            pd.date_range(day - pd.Timedelta(hours=6), day + pd.Timedelta(hours=15), freq="h"))
+        tail = (list(pd.date_range(dates[j - 1] + pd.Timedelta(hours=close_hour(dates[j - 1])),
+                                   dates[j - 1] + pd.Timedelta(hours=16), freq="h"))
+                if j else [])
+        opens = tail + list(pd.date_range(day - pd.Timedelta(hours=6),
+                                          day + pd.Timedelta(hours=close_hour(day) - 1), freq="h"))
         for m, t in enumerate(opens, start=1):
             stamps.append(t.tz_localize(_NY).tz_convert("UTC"))
             values.append(start * growth ** (m / len(opens)))
@@ -564,10 +709,10 @@ def _session_hours_curve(daily: pd.Series) -> pd.Series:
 
 def test_extended_hours_curve_sampled_at_the_new_york_close(tmp_path, monkeypatch):
     """A 23-hour curve (bars every hour from 18:00 to 16:00 New York time) is
-    read in New York time and taken at the bar that closes at SPY's 16:00
-    close, not at the UTC calendar day's last bar, which is an evening bar of
-    the next session (review C). Run with the run's 1,638 bars per year, as an
-    H report gets them."""
+    read in New York time and taken at the bar that closes at SPY's close, not
+    at the UTC calendar day's last bar, which is an evening bar of the next
+    session (review C). Run with the run's 1,638 bars per year, as an H
+    report gets them."""
     bench = _bench_random()
     daily = _curve(bench, None)
     hourly = _session_hours_curve(daily)
@@ -585,6 +730,85 @@ def test_extended_hours_curve_sampled_at_the_new_york_close(tmp_path, monkeypatc
     assert _pct(_line(text, ALPHA_LINE)) == pytest.approx(alpha, abs=5e-5)
     assert _pct(_line(text, BH)) == pytest.approx(bh, abs=5e-5)
     assert calls[0] == (daily.index[0], daily.index[-1])
+
+
+def _extended_hours_curve(daily: pd.Series, after_early_close: float) -> pd.Series:
+    """An extended-hours hourly curve (Polygon's aggregates include pre- and
+    post-market): bars opening 04:00-19:00 New York time, stored in UTC. The
+    bar that closes at the session's close (15:00, or 12:00 on an early-close
+    day) carries the closing equity (``daily``). After an early close the
+    curve moves by ``after_early_close`` until the next session, as a futures
+    position can; other bars wander."""
+    stamps, values = [], []
+    prev = INIT
+    for day, close in daily.items():
+        close_bar = 12 if day in _EARLY_CLOSES else 15
+        for hour in range(4, 20):
+            stamps.append((day + pd.Timedelta(hours=hour)).tz_localize(_NY).tz_convert("UTC"))
+            if hour == close_bar:
+                values.append(close)
+            elif hour > close_bar:
+                values.append(close * (after_early_close if close_bar == 12
+                                       else 1 + 0.003 * np.sin(hour)))
+            else:
+                values.append(prev * (1 + 0.003 * np.cos(hour + len(stamps))))
+        prev = close
+    return pd.Series(values, index=pd.DatetimeIndex(stamps), name="Equity")
+
+
+def test_early_close_sessions_sampled_at_13_00(tmp_path, monkeypatch):
+    """On an NYSE early-close day (2020-12-24, 2021-11-26 here) SPY's daily
+    close is the 13:00 close, so an extended-hours curve is taken at its bar
+    that closes at 13:00, not at the one that closes at 16:00, three hours
+    of after-hours moves later (review K). The closes come from
+    exchange_calendars' XNYS schedule."""
+    bench = _bench_random()
+    daily = _curve(bench, None)
+    assert daily.index.isin(_EARLY_CLOSES).sum() == 2
+    hourly = _extended_hours_curve(daily, after_early_close=1.10)
+
+    text, _ = _run(tmp_path, monkeypatch, hourly, bench, trades=_trades(daily),
+                   trading_days=1638)
+
+    bh, alpha, _ = _expected(daily, bench)
+    ny = hourly.copy()
+    ny.index = ny.index.tz_convert(_NY).tz_localize(None)
+    at_16 = ny[ny.index.hour < 16].groupby(ny[ny.index.hour < 16].index.normalize()).last()
+    at_16 = at_16.loc[daily.index]
+    old_beta, _ = _beta_alpha(at_16.pct_change().iloc[1:],
+                              bench.loc[daily.index].pct_change().iloc[1:], TD)
+    assert abs(old_beta - BETA) > 0.01                                  # separates
+    assert float(_line(text, BETA_LINE)) == pytest.approx(BETA, abs=0.005)
+    assert _pct(_line(text, ALPHA_LINE)) == pytest.approx(alpha, abs=5e-5)
+    assert _pct(_line(text, BH)) == pytest.approx(bh, abs=5e-5)
+
+
+def test_intraday_curve_closes_on_benchmark_holidays_are_left_out(tmp_path, monkeypatch):
+    """CME equity futures trade until 13:00 on some exchange holidays (MLK
+    Day, Presidents' Day), so a futures curve has a close on dates SPY lacks.
+    Both return series are taken on SPY's sessions only, so the strategy's
+    return across a holiday pairs with SPY's (review L). Here the curve moves
+    3% on each holiday and is back on its BETA x SPY path at the next close."""
+    holidays = pd.to_datetime(["2021-01-18", "2021-02-15", "2021-05-31", "2021-07-05",
+                               "2021-09-06"])
+    full = _bench_random()
+    spy = full.drop(holidays)
+    window = full.iloc[PAD:PAD + N_BARS].index
+    sessions = window.difference(holidays)
+    closes = pd.Series(INIT * np.cumprod(1.0 + BETA * spy.loc[sessions].pct_change().fillna(0.0)),
+                       index=sessions)
+    on_days = closes.reindex(window).ffill() * np.where(window.isin(holidays), 1.03, 1.0)
+    hourly = _rth_hourly(pd.Series(on_days.to_numpy(), index=window))
+
+    text, _ = _run(tmp_path, monkeypatch, hourly, spy, trades=_trades(closes))
+
+    s_ret = closes.pct_change().iloc[1:]
+    b_ret = spy.loc[sessions].pct_change().iloc[1:]
+    _, exp_alpha = _beta_alpha(s_ret, b_ret, TD)
+    assert float(_line(text, BETA_LINE)) == pytest.approx(BETA, abs=0.005)
+    assert _pct(_line(text, ALPHA_LINE)) == pytest.approx(exp_alpha, abs=5e-5)
+    assert _pct(_line(text, BH)) == pytest.approx(
+        spy.loc[sessions[-1]] / spy.loc[sessions[0]] - 1, abs=5e-5)
 
 
 # ---------------------------------------------------------------------------
@@ -686,17 +910,19 @@ def test_benchmark_index_is_tz_naive(monkeypatch):
     assert out.index[0] == pd.Timestamp("2023-01-03")
 
 
-def _report_run(tmp_path, monkeypatch, curve, bench, snapshot, trades=None, mode="all"):
+def _report_run(tmp_path, monkeypatch, curve, bench, snapshot, trades=None, mode="all",
+                run_name="run"):
     """``report.py`` end to end on a run folder: ``analyzer_csvs/Port/Strat.csv``
     and its ``Strat_equity.csv`` beside a ``config_snapshot.json`` built from
     ``snapshot``. yfinance is the stand-in above, serving ``bench`` as the
     total-return (Adj Close) side of a raw frame with dividends. ``mode`` is
     ``"all"`` (``report.py --all <run>``) or ``"single"`` (``report.py <csv>``).
+    ``run_name`` is the run folder's name; main.py's are ``<name>_<timestamp>``.
     Returns the overall-metrics text, the yfinance calls and the raw frame."""
     import report as report_cli
 
     raw = _yf_raw_frame(bench)
-    run_dir = tmp_path / "run"
+    run_dir = tmp_path / run_name
     csv_dir = run_dir / "analyzer_csvs" / "Port"
     csv_dir.mkdir(parents=True)
     (run_dir / "config_snapshot.json").write_text(json.dumps(
@@ -722,9 +948,10 @@ def _report_run(tmp_path, monkeypatch, curve, bench, snapshot, trades=None, mode
         ("yahoo", "none", True, "price-only data"),
         ("csv", "total_return", False, "may not be the run's basis"),
         ("parquet", "none", False, "may not be the run's basis"),
+        ("merged", "none", False, "may not be the run's basis"),
     ],
     ids=["polygon", "yahoo", "norgate", "price_adjustment_none", "csv_as_supplied",
-         "parquet_none_as_supplied"],
+         "parquet_none_as_supplied", "merged_none_as_supplied"],
 )
 def test_benchmark_basis_follows_the_runs_snapshot(tmp_path, monkeypatch, provider,
                                                    adjustment, price_only, basis_warning):
