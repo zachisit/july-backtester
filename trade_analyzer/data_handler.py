@@ -338,7 +338,12 @@ def download_benchmark_data(ticker: str, start_date: pd.Timestamp, end_date: pd.
         if config.VERBOSE_DEBUG: print(f"[DEBUG BENCHMARK DOWNLOAD] Calculated download range: {download_start_str} to {download_end_str}")
         #print(f"Downloading {ticker} data from {download_start_str} to {download_end_str} via yfinance...")
 
-        data = yf.download(ticker, start=download_start_str, end=download_end_str, progress=False, auto_adjust=False, back_adjust=True)
+        # auto_adjust=True: dividend- and split-adjusted Close, i.e. the total
+        # return the engine's own Yahoo data uses (services/yahoo_service.py).
+        # The previous auto_adjust=False, back_adjust=True returned the RAW
+        # close and no Adj Close (yfinance 0.2.65; SPY 2015-01-23: 204.97 vs
+        # adjusted 168.89), so buy-and-hold left out every dividend.
+        data = yf.download(ticker, start=download_start_str, end=download_end_str, progress=False, auto_adjust=True)
 
         if data.empty:
             print(f"WARNING: No data returned by yfinance for {ticker} in the range {download_start_str} to {download_end_str}.")
@@ -351,7 +356,7 @@ def download_benchmark_data(ticker: str, start_date: pd.Timestamp, end_date: pd.
             print(f"[DEBUG BENCHMARK DOWNLOAD] Raw data columns: {data.columns}")
 
         # --- Robust Column Selection ---
-        price_column_options = ['Close', 'Adj Close'] # Prefer 'Close' after back_adjust=True
+        price_column_options = ['Close', 'Adj Close'] # 'Close' is adjusted under auto_adjust=True
         price_column = None
         if isinstance(data.columns, pd.MultiIndex):
             # Handle potential MultiIndex if columns like ('Close', 'SPY') exist
@@ -403,6 +408,9 @@ def download_benchmark_data(ticker: str, start_date: pd.Timestamp, end_date: pd.
 
         # Convert index, assign name, handle NaNs
         data_clean_temp.index = pd.to_datetime(data_clean_temp.index)
+        if data_clean_temp.index.tz is not None:
+            # Wall-time dates, matching the trades and equity curve (analyzer.py).
+            data_clean_temp.index = data_clean_temp.index.tz_localize(None)
         data_clean_temp.index.name = 'Date'
         data_clean_temp.dropna(inplace=True) # Drop any rows with NaN price
 
