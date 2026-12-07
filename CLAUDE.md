@@ -482,7 +482,7 @@ printed extreme. The level is **static — it does not trail**.
 - **Config key**: `csv_data_dir` (default `"csv_data"`, relative to project root). Add to `config.py` when switching providers.
 - **Column normalisation**: case-insensitive; `Adj Close` / `Adjusted Close` → `Close`. Duplicate column names after rename (e.g. both `Close` and `Adj Close` present) are deduplicated by keeping the first occurrence: `df.loc[:, ~df.columns.duplicated(keep="first")]`.
 - **Date parsing**: `pd.to_datetime()` with no explicit format — handles ISO, US slash format, and datetime strings with time components. Index is always converted to UTC.
-- The date filter includes every bar on the final UTC date, including daily bars stamped at the session close. With `end_date=None`, it reads all available bars from the start date.
+- **Date filter**: Includes the start date and every bar on the final UTC date, including daily bars stamped at the session close. With `end_date=None`, the range has no upper bound. The reader returns `None` if the filtered result is empty.
 - **Tests**: `tests/test_csv_service.py` — 32 tests, all using `tmp_path` real-file fixtures (no mocking of I/O).
 
 ### Parquet: index prefixes never load a bare equity (#521)
