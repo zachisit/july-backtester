@@ -250,6 +250,9 @@ Or set it in `config.py`:
 
 > **This repository ships no market data and depends on no external dataset.**
 > Bring your own directory. Symbols with no matching file are simply skipped.
+Norgate-style dated files (`TICKER-YYYYMM.parquet`) are matched
+to the exact ticker spelling; unrelated hyphenated securities
+are not treated as delisted history.
 
 ### The Backtesting Lifecycle
 
