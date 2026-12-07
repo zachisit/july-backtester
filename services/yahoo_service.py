@@ -11,10 +11,12 @@ Returned DataFrame:
 """
 
 import logging
+from datetime import date
 
 import pandas as pd
 
 from helpers.ticker_normalizer import normalize_ticker
+from ._date_range import exclusive_utc_end, on_or_before_end
 
 logger = logging.getLogger(__name__)
 
@@ -69,7 +71,7 @@ def _build_interval(config: dict) -> str:
     return _TF_BASE[timeframe]
 
 
-def get_price_data(symbol: str, start_date: str, end_date: str, config: dict):
+def get_price_data(symbol: str, start_date: str, end_date: str | date | None, config: dict):
     """
     Fetch OHLCV history from Yahoo Finance for *symbol* over [start_date, end_date].
 
@@ -77,7 +79,7 @@ def get_price_data(symbol: str, start_date: str, end_date: str, config: dict):
     ----------
     symbol     : ticker string (e.g. "AAPL")
     start_date : ISO date string "YYYY-MM-DD"
-    end_date   : ISO date string "YYYY-MM-DD"
+    end_date   : inclusive UTC calendar date, or None to request through today
     config     : CONFIG dict from config.py
 
     Returns
@@ -111,18 +113,18 @@ def get_price_data(symbol: str, start_date: str, end_date: str, config: dict):
     # Normalise the ticker using provider-agnostic normalizer (e.g., "I:VIX" → "^VIX")
     yahoo_symbol = normalize_ticker(symbol, "yahoo")
 
-    # yfinance treats ``end`` as EXCLUSIVE; pass end_date + 1 day so the bar
-    # dated end_date is included (parity with Polygon/Norgate/CSV, #441).
-    # end_date=None means "run to today" and is passed through unchanged.
-    end_exclusive = None
-    if end_date is not None:
-        end_exclusive = (pd.Timestamp(end_date) + pd.Timedelta(days=1)).strftime("%Y-%m-%d")
+    # yfinance takes an exclusive date string; None requests through today (#441).
+    cutoff = exclusive_utc_end(end_date)
+    history_end = None
+    # The day after 9999-12-31 cannot be sent as a four-digit vendor date.
+    if cutoff is not None and cutoff.year <= date.max.year:
+        history_end = cutoff.date().isoformat()
 
     try:
         ticker = yf.Ticker(yahoo_symbol)
         df = ticker.history(
             start=start_date,
-            end=end_exclusive,
+            end=history_end,
             interval=interval,
             auto_adjust=auto_adjust,
             actions=False,          # drop Dividends / Stock Splits columns
@@ -169,11 +171,9 @@ def get_price_data(symbol: str, start_date: str, end_date: str, config: dict):
     if config.get("timeframe", "D").upper() == "D":
         df.index = df.index.normalize()
 
-    # Enforce an inclusive end_date even if the API returns extra bars
-    # Daily bars are midnight-normalised, so "< end_date + 1 day" keeps the
-    # end_date bar and equals "<= end_date"; intraday bars on end_date are kept.
-    if end_exclusive is not None:
-        df = df[df.index < pd.Timestamp(end_exclusive, tz="UTC")]
+    # Enforce the same end date as the local readers if the vendor returns extra bars.
+    if end_date is not None:
+        df = df[on_or_before_end(df.index, end_date)]
         if df.empty:
             return None
 
