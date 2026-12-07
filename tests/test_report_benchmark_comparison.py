@@ -47,6 +47,7 @@ from __future__ import annotations
 import json
 import sys
 from datetime import datetime
+from pathlib import Path
 
 import matplotlib
 matplotlib.use("Agg")
@@ -485,37 +486,186 @@ def test_bars_priced_at_the_benchmarks_close_for_their_period(tmp_path, monkeypa
         assert note == [], text
 
 
-@pytest.mark.parametrize("kind", ["two_sessions", "two_weeks", "two_months"])
+#: Calendar bars of several periods: (pandas frequency, first stamp, last stamp,
+#: bar length, the length a wrong count gives: one period, or for 3 and 4 weeks
+#: the calendar month round 3 took them for).
+_MULTI_CALENDAR = {
+    "two_weeks": ("2W-SUN", "2020-05-31", "2021-02-14", pd.DateOffset(weeks=2),
+                  pd.DateOffset(weeks=1)),
+    "three_weeks": ("3W-SUN", "2020-05-31", "2021-03-28", pd.DateOffset(weeks=3),
+                    pd.DateOffset(months=1)),
+    "four_weeks": ("4W-SUN", "2020-05-31", "2021-03-28", pd.DateOffset(weeks=4),
+                   pd.DateOffset(months=1)),
+    "two_months": ("2MS", "2020-04-01", "2021-01-01", pd.DateOffset(months=2),
+                   pd.DateOffset(months=1)),
+}
+
+
+@pytest.mark.parametrize("kind", ["two_sessions", "three_sessions", "four_sessions",
+                                  "two_sessions_last_in_progress", "three_sessions_csv",
+                                  *_MULTI_CALENDAR])
 def test_multi_period_bars_priced_at_their_last_session(tmp_path, monkeypatch, kind):
     """Bars of several periods from Polygon (a timeframe_multiplier above 1),
     stamped at their start: each is priced at the close of its last session,
-    not of its first period (review J). 2-session bars are told from daily
-    ones, and 2-week bars counted, by the benchmark's sessions between
-    stamps; 2-month bars by their calendar spacing."""
+    not of its first period (review J).
+
+    Bars of 2 to 4 sessions are told from daily ones, and 2-week bars counted,
+    by the benchmark's sessions between stamps (review P, R7). 3- and 4-week
+    bars are weeks because their gaps are whole weeks: 4 weeks and a month
+    both span about 20 sessions, so Polygon's 3- and 4-week aggregates were
+    priced a calendar month on (review N). 2-month bars are counted by their
+    calendar spacing. A last bar still in progress (the run was made after
+    its first session) is priced at the benchmark's last close (review P,
+    R12). On csv data the stamp of a bar of sessions says nothing, so it is
+    priced at the stamp with a WARNING (review P, R10)."""
     bench = _bench_sessions()
-    if kind == "two_sessions":
-        sessions = bench.loc["2020-06-01":"2021-02-26"].index
-        sessions = sessions[:len(sessions) // 2 * 2]
-        stamps = sessions[0::2]
-        closes = pd.Series(bench.loc[sessions[1::2]].to_numpy(), index=stamps)
-        other = pd.Series(bench.loc[stamps].to_numpy(), index=stamps)
+    provider = "csv" if kind.endswith("_csv") else "polygon"
+    if kind in _MULTI_CALENDAR:
+        freq, first, last, length, wrong = _MULTI_CALENDAR[kind]
+        stamps = pd.date_range(first, last, freq=freq)
+        closes = _last_close_before(bench, stamps, length)
+        other = _last_close_before(bench, stamps, wrong)
     else:
-        freq, single, double = (("2W-SUN", pd.DateOffset(weeks=1), pd.DateOffset(weeks=2))
-                                if kind == "two_weeks"
-                                else ("2MS", pd.DateOffset(months=1), pd.DateOffset(months=2)))
-        stamps = pd.date_range("2020-05-31" if kind == "two_weeks" else "2020-04-01",
-                               "2021-02-14" if kind == "two_weeks" else "2021-01-01", freq=freq)
-        closes = _last_close_before(bench, stamps, double)
-        other = _last_close_before(bench, stamps, single)
-    curve = _bars_curve(closes, "polygon")
-    if kind == "two_sessions":
-        curve.index = stamps.tz_localize("UTC")      # Polygon daily bars: UTC midnight
+        k = {"two": 2, "three": 3, "four": 4}[kind.split("_")[0]]
+        sessions = bench.loc["2020-06-01":"2021-02-26"].index
+        sessions = sessions[:len(sessions) // k * k]
+        stamps = sessions[0::k]
+        at_last = pd.Series(bench.loc[sessions[k - 1::k]].to_numpy(), index=stamps)
+        at_stamp = pd.Series(bench.loc[stamps].to_numpy(), index=stamps)
+        closes, other = (at_stamp, at_last) if provider == "csv" else (at_last, at_stamp)
+        if kind == "two_sessions_last_in_progress":
+            bench = bench.loc[:stamps[-1]]               # the report has the first session only
+            closes = closes.copy()
+            closes.iloc[-1] = bench.iloc[-1]
+            other = closes.iloc[:-1]                     # the last bar left out
+    curve = _bars_curve(closes, provider)
+    if kind not in _MULTI_CALENDAR:
+        curve.index = stamps.tz_localize("UTC")          # Polygon and csv daily bars: UTC midnight
 
     text, _ = _run(tmp_path, monkeypatch, curve, bench, trades=_few_trades(curve),
-                   provider="polygon")
+                   provider=provider)
 
     _check_bars(text, closes, other)
-    assert "can't tell whether" not in text
+    note = [ln for ln in text.splitlines() if "can't tell whether" in ln]
+    if provider == "csv":
+        assert len(note) == 1 and note[0].startswith("WARNING:") and "bars of 3 sessions" in note[0]
+    else:
+        assert note == [], text
+    assert "before the close of the equity curve's last bar" not in text
+
+
+def _weekly_sessions(which: str) -> pd.DatetimeIndex:
+    """Each week's first or last session in the benchmark fixture: Mondays,
+    with Tuesdays after Monday holidays; Fridays, with Thursdays before Friday
+    holidays."""
+    idx = _bench_sessions().index
+    by_week = idx.to_series().groupby(idx.to_period("W"))
+    return pd.DatetimeIndex(by_week.min() if which == "first" else by_week.max())
+
+
+def _monthly_sessions(which: str) -> pd.DatetimeIndex:
+    """Each month's first or last session in the benchmark fixture."""
+    idx = _bench_sessions().index
+    by_month = idx.to_series().groupby(idx.to_period("M"))
+    return pd.DatetimeIndex(by_month.min() if which == "first" else by_month.max())
+
+
+def _mixed_weekdays(share_fridays: float, other_weekday: int) -> pd.DatetimeIndex:
+    """39 weekly stamps, about ``share_fridays`` of them on Fridays and the
+    rest, spread through the series, on ``other_weekday`` of the same week:
+    33 Fridays (85%) for 0.85, 23 (59%) for 0.6."""
+    fridays = pd.date_range("2020-06-05", "2021-02-26", freq="W-FRI")
+    n_moved = round(len(fridays) * (1 - share_fridays))
+    moved = np.zeros(len(fridays), dtype=bool)
+    moved[np.linspace(0, len(fridays) - 1, n_moved).round().astype(int)] = True
+    return pd.DatetimeIndex(np.where(moved, fridays - pd.Timedelta(days=4 - other_weekday),
+                                     fridays))
+
+
+_STAMPS = {
+    "mondays": ("week", lambda: pd.date_range("2020-06-01", "2021-02-22", freq="W-MON"), "start"),
+    "first_trading_days": ("week", lambda: _weekly_sessions("first"), "start"),
+    "tuesdays": ("week", lambda: pd.date_range("2020-06-02", "2021-02-23", freq="W-TUE"), None),
+    "wednesdays": ("week", lambda: pd.date_range("2020-06-03", "2021-02-24", freq="W-WED"), None),
+    "thursdays": ("week", lambda: pd.date_range("2020-06-04", "2021-02-25", freq="W-THU"), "end"),
+    "last_trading_days": ("week", lambda: _weekly_sessions("last"), "end"),
+    "saturdays": ("week", lambda: pd.date_range("2020-06-06", "2021-02-27", freq="W-SAT"), "end"),
+    "sundays": ("week", lambda: pd.date_range("2020-06-07", "2021-02-28", freq="W-SUN"), None),
+    "fridays_85_wednesdays_15": ("week", lambda: _mixed_weekdays(0.85, 2), "end"),
+    "fridays_60_mondays_40": ("week", lambda: _mixed_weekdays(0.60, 0), None),
+    "month_day_1": ("month", lambda: pd.date_range("2020-04-01", "2021-03-01", freq="MS"), "start"),
+    "month_first_trading_days": ("month", lambda: _monthly_sessions("first"), "start"),
+    "month_day_7": ("month", lambda: pd.date_range("2020-04-01", "2021-03-01", freq="MS")
+                    + pd.Timedelta(days=6), "start"),
+    "month_day_8": ("month", lambda: pd.date_range("2020-04-01", "2021-03-01", freq="MS")
+                    + pd.Timedelta(days=7), None),
+    "month_day_24": ("month", lambda: pd.date_range("2020-04-01", "2021-03-01", freq="MS")
+                     + pd.Timedelta(days=23), None),
+    "month_day_25": ("month", lambda: pd.date_range("2020-04-01", "2021-03-01", freq="MS")
+                     + pd.Timedelta(days=24), "end"),
+    "month_last_trading_days": ("month", lambda: _monthly_sessions("last"), "end"),
+    "month_end": ("month", lambda: pd.date_range("2020-04-30", "2021-03-31", freq="ME"), "end"),
+}
+
+
+@pytest.mark.parametrize("case", list(_STAMPS))
+def test_stamp_convention_read_from_the_stamps(case):
+    """For a provider that isn't known to stamp at the start (csv here), at
+    least 80% of the stamps must agree (review H, P). Weekly: Mondays are
+    starts, and a first-trading-day series is still one when Monday holidays
+    move some stamps to Tuesday. Thursdays to Saturdays are ends: pandas'
+    resample("W-THU") and "W-SAT", or a last-trading-day series with Thursdays
+    before Friday holidays. A Tuesday on its own can't be told: pandas'
+    resample("W-TUE") labels a week by its closing Tuesday. Wednesdays and
+    Sundays can't be told either, nor a 60/40 mix. Monthly: the 1st to the 7th
+    are starts (a first trading day is the 4th at the latest), the 25th or
+    later ends (a last trading day is the 26th at the earliest), and the 8th
+    to the 24th can't be told."""
+    unit, make, expected = _STAMPS[case]
+    stamps = make()
+
+    assert analyzer._stamp_convention(unit, 1, stamps, "csv") == expected
+
+
+@pytest.mark.parametrize("provider", ["yahoo", "polygon"])
+def test_stamp_convention_known_providers_stamp_at_the_start(provider):
+    """yfinance and Polygon stamp a longer bar at its start, whatever its
+    weekday; a daily bar's stamp is its session; a bar of several sessions
+    from a provider that isn't known to stamp at the start can't be told."""
+    fridays = pd.date_range("2020-06-05", "2021-02-26", freq="W-FRI")
+    sessions = _bench_sessions().index[::3]
+
+    assert analyzer._stamp_convention("week", 1, fridays, provider) == "start"
+    assert analyzer._stamp_convention("session", 3, sessions, provider) == "start"
+    assert analyzer._stamp_convention("session", 3, sessions, "csv") is None
+    assert analyzer._stamp_convention("session", 1, sessions, "csv") == "end"
+
+
+@pytest.mark.parametrize(
+    "freq, first, last, utc, expected",
+    [
+        ("3W-SUN", "2020-09-27", "2020-12-20", True, ("week", 3)),
+        ("4W-SUN", "2020-05-31", "2021-03-28", True, ("week", 4)),
+        ("3W-FRI", "2020-06-05", "2021-02-26", False, ("week", 3)),
+        ("MS", "2020-04-01", "2021-03-01", False, ("month", 1)),
+        ("ME", "2020-04-30", "2021-03-31", False, ("month", 1)),
+        ("2MS", "2020-04-01", "2021-03-01", False, ("month", 2)),
+        ("QS", "2020-04-01", "2021-04-01", False, ("month", 3)),
+    ],
+    ids=["three_weeks_across_dst", "four_weeks", "three_weeks_fridays", "months",
+         "month_ends", "two_months", "quarters"],
+)
+def test_bar_period_weeks_or_months(freq, first, last, utc, expected):
+    """Bars 20 days or more apart are weeks when at least 80% of the gaps are
+    whole weeks, and months otherwise (review N): monthly gaps run 28 to 31
+    days, quarterly 90 to 92. Polygon stamps a week at New York midnight,
+    stored in UTC, so a gap across a DST change is a week less or more an
+    hour; the 3-week curve here has one in four gaps like that."""
+    stamps = pd.date_range(first, last, freq=freq)
+    if utc:
+        stamps = stamps.tz_localize(_NY).tz_convert("UTC").tz_localize(None)
+
+    assert analyzer._bar_period(stamps) == expected
 
 
 @pytest.mark.parametrize("mode", ["all", "single"])
@@ -544,14 +694,26 @@ def test_report_passes_the_runs_data_provider(tmp_path, monkeypatch, mode):
     assert "can't tell whether" not in text
 
 
+def _run_folder(run_made) -> str:
+    """A run folder named as main.py names it on this machine: its local time
+    (``datetime.now()``) at ``run_made``, a New York time. "run" (no
+    timestamp, as a renamed folder) when ``run_made`` is None."""
+    if run_made is None:
+        return "run"
+    made = datetime.fromtimestamp(pd.Timestamp(run_made, tz=_NY).timestamp())
+    return f"r_{made:%Y-%m-%d_%H-%M-%S}"
+
+
 @pytest.mark.parametrize(
     "end_date, run_made, mode",
     [
         ("2021-02-17", None, "all"),
         ("2026-12-31", "2021-02-17 12:00", "all"),
         (None, "2021-02-17 12:00", "single"),
+        ("2021-02-17", "2026-12-07 10:00", "all"),
     ],
-    ids=["end_date", "run_date_with_default_end_date", "run_date_single_file"],
+    ids=["end_date", "run_date_with_default_end_date", "run_date_single_file",
+         "end_date_before_run_date"],
 )
 def test_last_bar_priced_where_the_runs_data_stops(tmp_path, monkeypatch, end_date, run_made,
                                                    mode):
@@ -562,15 +724,13 @@ def test_last_bar_priced_where_the_runs_data_stops(tmp_path, monkeypatch, end_da
     The data stops at the earlier of the snapshot's end_date and the day the
     run was made, which main.py puts in the run folder's name. config.py ships
     end_date 2026-12-31, and end_date None runs to the day of the run, so for
-    those the folder's date is the cap. main.py stamps the folder with its
+    those the folder's date is the cap; a folder made after a past end_date
+    leaves end_date the cap (review P, R8). main.py stamps the folder with its
     local time, so the folder is named with the moment the run was made
     (``run_made``, New York time) in this machine's zone, as main.py would
     name it here. On a live weekly Yahoo run (AAPL/MSFT/NVDA, 2015-2024) this
     cap makes the report's SPY buy-and-hold equal the terminal's (241.54%)."""
-    run_name = "run"
-    if run_made is not None:
-        made = datetime.fromtimestamp(pd.Timestamp(run_made, tz=_NY).timestamp())
-        run_name = f"r3_{made:%Y-%m-%d_%H-%M-%S}"
+    run_name = _run_folder(run_made)
     bench = _bench_sessions()
     stop = pd.Timestamp("2021-02-17")                     # a Wednesday
     stamps = pd.date_range("2020-06-01", "2021-02-15", freq="W-MON")
@@ -587,6 +747,157 @@ def test_last_bar_priced_where_the_runs_data_stops(tmp_path, monkeypatch, end_da
     assert abs(friday / closes.iloc[0] - closes.iloc[-1] / closes.iloc[0]) > 0.003  # separates
     assert _pct(_line(text, BH)) == pytest.approx(closes.iloc[-1] / closes.iloc[0] - 1, abs=5e-5)
     assert float(_line(text, BETA_LINE)) == pytest.approx(BETA, abs=0.005)
+
+
+_LAST_BAR_LEFT_OUT = "before the close of the equity curve's last bar"
+
+
+@pytest.mark.parametrize(
+    "stop, run_made, kept",
+    [
+        ("2021-02-17", "2021-02-17 18:00", True),
+        ("2021-02-22", "2021-02-22 18:00", True),
+        ("2021-02-17", None, False),
+        ("2021-04-01", None, True),
+    ],
+    ids=["wednesday_stop", "monday_stop", "no_run_date", "good_friday_label"],
+)
+def test_partial_last_week_labelled_with_its_coming_friday(tmp_path, monkeypatch, stop,
+                                                           run_made, kept):
+    """CSV data resampled with resample("W-FRI") whose data stops on ``stop``:
+    pandas labels the unfinished week with the coming Friday and marks it at
+    ``stop``'s close, as the run's terminal does. The report is made the same
+    day, so SPY's data stops there too (review M).
+
+    * The run folder's date caps the last bar below its Friday stamp, and the
+      bar is kept and priced at ``stop``'s close, not left out with the B&H a
+      week short. A Monday stop is 4 sessions before the label, and raises
+      no coverage WARNING.
+    * With no date in the folder name (a renamed folder) and config.py's
+      future end_date, nothing caps the bar: it is left out, and a WARNING
+      says where the SPY figures stop.
+    * A week labelled Good Friday (2021-04-02) whose data stops on Thursday
+      is complete: SPY has no session between, so the bar is kept and priced
+      at Thursday's close, with no cap and no WARNING."""
+    bench = _bench_sessions()
+    stop = pd.Timestamp(stop)
+    stamps = pd.date_range("2020-06-05", stop + pd.offsets.Week(weekday=4), freq="W-FRI")
+    closes = pd.Series([bench.loc[:min(d, stop)].iloc[-1] for d in stamps], index=stamps)
+    curve = _bars_curve(closes, "csv")
+    snapshot = {"data_provider": "csv", "price_adjustment": "total_return",
+                "end_date": "2026-12-31"}
+
+    text, _, _ = _report_run(tmp_path, monkeypatch, curve, bench.loc[:stop], snapshot,
+                             trades=_few_trades(curve), run_name=_run_folder(run_made))
+
+    priced = closes if kept else closes.iloc[:-1]
+    assert abs(closes.iloc[-1] / closes.iloc[-2] - 1) > 0.003                 # separates
+    assert _pct(_line(text, BH)) == pytest.approx(priced.iloc[-1] / priced.iloc[0] - 1, abs=5e-5)
+    assert float(_line(text, BETA_LINE)) == pytest.approx(BETA, abs=0.005)
+    assert "covers only" not in text
+    left_out = [ln for ln in text.splitlines() if _LAST_BAR_LEFT_OUT in ln]
+    if kept:
+        assert left_out == [], text
+    else:
+        assert len(left_out) == 1 and left_out[0].startswith("WARNING:"), text
+        assert f"{stop:%Y-%m-%d}, before" in left_out[0] and f"({stamps[-1]:%Y-%m-%d})" in left_out[0]
+        assert left_out[0].endswith(f"stop at the bar of {stamps[-2]:%Y-%m-%d}.")
+
+
+def test_start_stamped_week_after_the_benchmarks_last_close_is_left_out(tmp_path, monkeypatch):
+    """A bar stamped at its period's start has begun on its stamp, so the
+    benchmark needs a close on or after the stamp (review M). SPY's data ends
+    Friday 2021-01-08 here, while Polygon's Sunday-stamped curve runs on to
+    2021-02-14. The week stamped Sunday 01-10 starts two days after SPY's last
+    close and before its next session; priced at that Friday's close, it would
+    pair the week's strategy return with no benchmark move. It is left out,
+    with the later weeks: the coverage WARNING names SPY's window, and the
+    figures cover the weeks stamped on or before 01-08."""
+    bench = _bench_sessions()
+    stamps = pd.date_range("2020-05-31", "2021-02-14", freq="W-SUN")
+    closes = _last_close_before(bench, stamps, pd.DateOffset(weeks=1))
+    curve = _bars_curve(closes, "polygon")
+    stop = pd.Timestamp("2021-01-08")
+
+    text, _ = _run(tmp_path, monkeypatch, curve, bench.loc[:stop], trades=_few_trades(curve),
+                   provider="polygon")
+
+    kept = closes.loc[:stop]
+    s_ret = (BETA * kept.pct_change()).iloc[1:]
+    b_ret = kept.pct_change().iloc[1:]
+    _, exp_alpha = _beta_alpha(s_ret, b_ret, TD)
+    after = closes.index[closes.index > stop][0]                 # Sunday 2021-01-10
+    wrong_s = pd.concat([s_ret, pd.Series([BETA * (closes[after] / kept.iloc[-1] - 1)], [after])])
+    wrong_b = pd.concat([b_ret, pd.Series([0.0], [after])])
+    _, wrong_alpha = _beta_alpha(wrong_s, wrong_b, TD)
+    assert abs(exp_alpha - wrong_alpha) > 1e-3                   # separates
+    assert _pct(_line(text, BH)) == pytest.approx(kept.iloc[-1] / kept.iloc[0] - 1, abs=5e-5)
+    assert float(_line(text, BETA_LINE)) == pytest.approx(BETA, abs=0.005)
+    assert _pct(_line(text, ALPHA_LINE)) == pytest.approx(exp_alpha, abs=5e-5)
+    assert any(ln.startswith("WARNING:") and "covers only" in ln for ln in text.splitlines())
+    assert _LAST_BAR_LEFT_OUT not in text
+
+
+@pytest.mark.parametrize("kind", ["daily", "weekly"])
+def test_run_date_never_caps_a_bar_before_its_own_stamp(tmp_path, monkeypatch, kind):
+    """The run folder's date can be a day off: main.py names the folder with
+    its machine's local time, and report.py reads it in its own. A run made in
+    Los Angeles at 13:30 on 2021-02-17 has that day's close, and its folder
+    read in Tokyo gives 2021-02-16. The cap never moves a daily bar, or a bar
+    stamped at its week's start, before its own stamp, so the report is the
+    same in every zone (review O). The folders here are named for a day
+    before the last bar: 2021-02-16 for a daily run whose data ends 02-17,
+    and Sunday 2021-01-10 for a weekly run made during Monday 01-11's
+    session."""
+    bench = _bench_sessions()
+    if kind == "daily":
+        closes = bench.loc["2020-06-01":"2021-02-17"]
+        early = bench.loc[:"2021-02-16"].iloc[-1]           # what a cap at 02-16 would give
+        run_made = "2021-02-16 20:00"
+    else:
+        stop = pd.Timestamp("2021-01-11")
+        stamps = pd.date_range("2020-06-01", stop, freq="W-MON")
+        closes = pd.Series([bench.loc[:min(d + pd.Timedelta(days=6), stop)].iloc[-1]
+                            for d in stamps], index=stamps)
+        early = bench.loc[:"2021-01-10"].iloc[-1]           # Friday 01-08
+        run_made = "2021-01-10 20:00"
+    curve = _bars_curve(closes, "yahoo")
+    snapshot = {"data_provider": "yahoo", "price_adjustment": "total_return",
+                "end_date": "2026-12-31"}
+
+    text, _, _ = _report_run(tmp_path, monkeypatch, curve, bench, snapshot,
+                             trades=_few_trades(curve), run_name=_run_folder(run_made))
+
+    assert abs(early / closes.iloc[-1] - 1) > 0.003                             # separates
+    assert _pct(_line(text, BH)) == pytest.approx(closes.iloc[-1] / closes.iloc[0] - 1, abs=5e-5)
+    assert float(_line(text, BETA_LINE)) == pytest.approx(BETA, abs=0.005)
+
+
+@pytest.mark.parametrize(
+    "tz, folder_stamp, ny_date",
+    [("XYZ-14", "2021-02-17_10-00-00", "2021-02-16"),
+     ("XYZ+12", "2021-02-17_22-00-00", "2021-02-18")],
+    ids=["utc_plus_14", "utc_minus_12"],
+)
+def test_run_folder_date_read_in_the_machines_zone(tz, folder_stamp, ny_date):
+    """main.py names a run folder with datetime.now(), its machine's local
+    time, so report.py reads the stamp in its own machine's zone and converts
+    it to a New York date (review I). The zone is the process's, so this runs
+    report._run_folder_date in a child process with TZ set (honoured on
+    Windows, Linux and macOS): 10:00 at UTC+14 is 15:00 the day before in New
+    York, and 22:00 at UTC-12 is 05:00 the next day. Reading the stamp as UTC
+    gives 2021-02-17 in both (review P, R9)."""
+    import os
+    import subprocess
+
+    repo = Path(__file__).resolve().parents[1]
+    code = ("import pathlib, report; "
+            f"print(report._run_folder_date(pathlib.Path('r_{folder_stamp}')).date())")
+    out = subprocess.run([sys.executable, "-c", code], cwd=repo, capture_output=True, text=True,
+                         encoding="utf-8", errors="replace", env={**os.environ, "TZ": tz},
+                         timeout=300)
+    assert out.returncode == 0, out.stderr
+    assert out.stdout.strip().splitlines()[-1] == ny_date
 
 
 #: NYSE early closes (13:00) in the intraday fixtures' window.

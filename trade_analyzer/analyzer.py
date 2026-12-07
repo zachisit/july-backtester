@@ -255,12 +255,16 @@ def _bar_period(index):
     ``None`` for an intraday curve (bars less than 20 hours apart); otherwise
     ``("day", 1)``, ``("week", n)`` or ``("month", n)``. A "day" curve can hold
     bars of a few sessions, and ``_bar_length`` tells those from daily and
-    weekly bars on the benchmark's sessions. Read from the spacing, never from
-    the time of day: a Yahoo weekly bar is stamped Monday 04:00/05:00 UTC and
-    is not intraday (PR #563 review B). Nor from the snapshot's
-    ``timeframe_multiplier``: ``services/yahoo_service.py`` falls back to the
-    base interval for a multiplier on D/W/M, so the data's spacing is what the
-    bars are.
+    weekly bars on the benchmark's sessions. Bars 20 days or more apart are
+    weeks when at least 80% of the gaps are whole weeks (Polygon's 3- and
+    4-week aggregates, ``resample("3W-FRI")``), and months otherwise: monthly
+    gaps run 28 to 31 days, so few are whole weeks, while a session count
+    can't tell 4 weeks (about 20 sessions) from a month (19 to 23) (PR #563
+    review N). Read from the spacing, never from the time of day: a Yahoo
+    weekly bar is stamped Monday 04:00/05:00 UTC and is not intraday (review
+    B). Nor from the snapshot's ``timeframe_multiplier``:
+    ``services/yahoo_service.py`` falls back to the base interval for a
+    multiplier on D/W/M, so the data's spacing is what the bars are.
     """
     gaps = pd.Series(index).diff().dropna()
     gaps = gaps[gaps > pd.Timedelta(0)]
@@ -272,6 +276,10 @@ def _bar_period(index):
     if days < 4.5:
         return "day", 1
     if days < 20:
+        return "week", max(1, round(days / 7))
+    # Whole days first: a stamp at New York midnight stored in UTC moves by
+    # the DST hour, so a 3-week gap can be 20 days 23 hours.
+    if ((gaps.dt.round("1D") % pd.Timedelta(weeks=1)) == pd.Timedelta(0)).mean() >= 0.8:
         return "week", max(1, round(days / 7))
     return "month", max(1, round(days / 30.44))
 
@@ -305,14 +313,16 @@ def _stamp_convention(unit, n, days, provider):
 
     A daily bar's stamp is its session, and yfinance and Polygon stamp a
     longer bar at its start. For any other provider (csv, parquet, merged,
-    norgate, or a report with no snapshot) the stamps decide. Weekly bars on
-    Mondays or Tuesdays (a week's first trading day) are stamped at the start,
-    and on Thursdays to Saturdays (pandas ``resample("W-FRI")``, a week's last
+    norgate, or a report with no snapshot) the stamps decide, when at least
+    80% of them agree. Weekly bars on Mondays are stamped at the start, and on
+    Thursdays to Saturdays (pandas ``resample("W-FRI")``, a week's last
     trading day) at the end. Monthly bars on the 1st to the 7th are stamped at
     the start, and on the 25th or later (``resample("ME")``, a last business
     day) at the end. A Sunday is either (Polygon's week start, the week end of
-    pandas' default ``resample("W")``), and the stamp of a bar of several
-    sessions says nothing, so those give None.
+    pandas' default ``resample("W")``), and so is a Tuesday (a week's first
+    trading day after a Monday holiday, the week end of ``resample("W-TUE")``;
+    a first-trading-day series is still mostly Mondays). The stamp of a bar of
+    several sessions says nothing. Those give None.
     """
     if unit == "session" and n == 1:
         return "end"
@@ -320,7 +330,7 @@ def _stamp_convention(unit, n, days, provider):
         return "start"
     if unit == "week":
         weekday = np.asarray(days.dayofweek)
-        starts, ends = np.isin(weekday, (0, 1)).mean(), np.isin(weekday, (3, 4, 5)).mean()
+        starts, ends = (weekday == 0).mean(), np.isin(weekday, (3, 4, 5)).mean()
     elif unit == "month":
         day = np.asarray(days.day)
         starts, ends = (day <= 7).mean(), (day >= 25).mean()
@@ -357,6 +367,15 @@ def _bar_ends(px, days, unit, n, convention, run_end=None):
     session. ``run_end``, the last day the run's data can include (report.py:
     the earlier of its end_date and the day it was made), caps that, since a
     run's last bar stops where its data stops (PR #563 review B and I).
+
+    The cap never moves a bar's end before its own stamp when the stamp is a
+    date the data holds: a daily bar's session, a bar of sessions, a period's
+    start. The run's date can be a day off (a report made in another time
+    zone), and a daily bar must not depend on it (review O). A weekly or
+    monthly bar priced at its stamp can be capped before the stamp: pandas
+    labels an unfinished period with its coming end (``resample("W-FRI")``
+    stamps a week whose data stops on Wednesday with that Friday), a date the
+    data never reached (review M).
     """
     if convention != "start":
         ends = days + pd.Timedelta(days=1)
@@ -369,20 +388,56 @@ def _bar_ends(px, days, unit, n, convention, run_end=None):
     if run_end is not None:
         cap = pd.Timestamp(run_end).normalize() + pd.Timedelta(days=1)
         ends = ends.where(ends <= cap, cap)
+        if unit == "session" or convention == "start":
+            floor = days + pd.Timedelta(days=1)
+            ends = ends.where(ends >= floor, floor)
     return ends
 
 
-def _at_bar_ends(px, stamps, ends):
+def _reached(days, ends):
+    """The last day each bar's data surely reached: its stamp, or the capped
+    end's day when that is earlier (a period pandas labelled with its coming
+    end, ``_bar_ends``)."""
+    last_day = ends - pd.Timedelta(days=1)
+    return last_day.where(last_day < days, days)
+
+
+def _next_session(day):
+    """The first NYSE session after ``day`` (``exchange_calendars``), or the
+    next business day when the calendar can't say."""
+    day = pd.Timestamp(day).normalize()
+    closes = _exchange_closes(f"{day.year}-01-01", f"{day.year + 1}-01-31")   # one span a year
+    if not closes.empty:
+        later = closes.index[closes.index > day]
+        if len(later):
+            return later[0]
+    return day + pd.offsets.BDay(1)
+
+
+def _at_bar_ends(px, stamps, ends, start_stamped=False):
     """The benchmark's last close before each bar's end (PR #563 review B).
 
     Looked up on the benchmark's own dates, so a curve date it lacks (a
     weekend or holiday bar) takes its last close before that date, never the
-    previous curve date's price. A bar stamped after the benchmark's last
-    date, or ending before its first, is left out.
+    previous curve date's price. A bar that ends before the benchmark's first
+    close is left out, and so is one the benchmark's data stops short of
+    (review M):
+
+    * stamped at its period's start: its period has begun, so the benchmark
+      needs a close on or after the stamp (a Sunday or holiday-Monday stamp
+      needs the week's first session);
+    * priced at its stamp, or at the capped day of a period pandas labelled
+      with its coming end (``_reached``): the benchmark needs every NYSE
+      session up to that day, which can be a weekend or a holiday (pandas
+      labels a week with Good Friday; a run made on a Saturday).
     """
     days = stamps.normalize()
     pos = px.index.searchsorted(ends, side="left") - 1
-    keep = (pos >= 0) & (days <= px.index[-1])
+    if start_stamped:
+        inside = days <= px.index[-1]
+    else:
+        inside = _reached(days, ends) < _next_session(px.index[-1])
+    keep = (pos >= 0) & inside
     return pd.Series(px.to_numpy()[pos[keep]], index=stamps[keep])
 
 
@@ -469,7 +524,9 @@ def _benchmark_inputs(benchmark_ticker, daily_equity, daily_returns, headline_cu
       first trade), else the trade span.
     * WARNING notes when the benchmark's data starts or ends more than
       _BENCHMARK_COVERAGE_TOL_SESSIONS sessions inside the curve (naming the
-      window the figures cover), and when there is no benchmark data or fewer
+      window the figures cover; the curve's data ends where its last bar's
+      did, ``_reached``), when it stops short of the curve's last bar (naming
+      where the figures stop), and when there is no benchmark data or fewer
       than two of its closes line up with the curve, so the lines are N/A.
     """
     notes = []
@@ -533,8 +590,18 @@ def _benchmark_inputs(benchmark_ticker, daily_equity, daily_returns, headline_cu
     else:
         px_first, px_last = px.index[0], px.index[-1]
         curve_first, curve_last = days[0], days[-1]
-        if (_sessions_between(curve_first, px_first) > _BENCHMARK_COVERAGE_TOL_SESSIONS
-                or _sessions_between(px_last, curve_last) > _BENCHMARK_COVERAGE_TOL_SESSIONS):
+        data_last = curve_last
+        if not intraday:
+            unit, n = _bar_length(period, px, days)
+            convention = _stamp_convention(unit, n, days, provider)
+            ends = _bar_ends(px, days, unit, n, convention, run_end)
+            # Where the last bar's data stops: its stamp, or the capped day for
+            # a period labelled with its coming end (review M).
+            data_last = _reached(days[-1:], ends[-1:])[0]
+        covered = not (
+            _sessions_between(curve_first, px_first) > _BENCHMARK_COVERAGE_TOL_SESSIONS
+            or _sessions_between(px_last, data_last) > _BENCHMARK_COVERAGE_TOL_SESSIONS)
+        if not covered:
             notes.append(
                 f"WARNING: {benchmark_ticker} data covers only {px_first:%Y-%m-%d} to "
                 f"{px_last:%Y-%m-%d}, but the equity curve runs {curve_first:%Y-%m-%d} to "
@@ -547,12 +614,17 @@ def _benchmark_inputs(benchmark_ticker, daily_equity, daily_returns, headline_cu
             aligned = px.loc[sessions]
             strategy_returns = curve.loc[sessions].pct_change().dropna()
         else:
-            unit, n = _bar_length(period, px, days)
-            convention = _stamp_convention(unit, n, days, provider)
             if convention is None:
                 notes.append(_unclear_stamps_note(unit, n, days, provider, benchmark_ticker))
-            aligned = _at_bar_ends(px, curve.index,
-                                   _bar_ends(px, days, unit, n, convention, run_end))
+            aligned = _at_bar_ends(px, curve.index, ends, start_stamped=convention == "start")
+            # A last bar the benchmark has no close for yet is left out; say
+            # so unless the coverage WARNING already has (review M).
+            if covered and len(aligned) > 1 and aligned.index[-1] != curve.index[-1]:
+                notes.append(
+                    f"WARNING: {benchmark_ticker} data ends {px_last:%Y-%m-%d}, before the "
+                    f"close of the equity curve's last bar ({curve_last:%Y-%m-%d}), so the "
+                    f"{benchmark_ticker} figures stop at the bar of "
+                    f"{aligned.index[-1]:%Y-%m-%d}.")
         if len(aligned) > 1:
             prices = aligned
             benchmark_returns = (aligned.pct_change()
