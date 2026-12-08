@@ -14,7 +14,9 @@ import argparse
 import json
 import math
 import os
+import re
 import sys
+from datetime import datetime
 from pathlib import Path
 
 import pandas as pd
@@ -119,6 +121,116 @@ def _load_risk_free_rate(run_dir: Path) -> float | None:
     except (json.JSONDecodeError, ValueError, TypeError):
         pass
     return None
+
+
+#: Providers whose fetchers never read ``price_adjustment`` (services/csv_service.py,
+#: services/parquet_service.py, src/data/unified_market_data_provider.py): their
+#: files are used as supplied, so the key cannot make such a run price-only.
+_AS_SUPPLIED_PROVIDERS = frozenset({"csv", "parquet", "merged"})
+
+#: Yahoo sends no adjusted close for intraday intervals, so yfinance's
+#: ``auto_adjust=True`` leaves dividends out of H and MIN bars (on 2025-06-02
+#: SPY's last hourly close is 592.62 against a raw daily close of 592.71 and an
+#: adjusted one of 583.04): such a run trades on price-only data.
+_YAHOO_INTRADAY_TIMEFRAMES = frozenset({"H", "MIN"})
+
+
+def _load_price_basis(run_dir: Path) -> "tuple[str, str] | None":
+    """The run's price basis, ``(basis, description)``, from config_snapshot.json.
+
+    Classified by ``helpers.target_weight_runner.price_basis`` from the run's
+    ``data_provider`` and ``price_adjustment``, so the report's benchmark is
+    taken on the same basis as the prices the run traded on: total return for
+    Norgate/Yahoo, split-adjusted price only for Polygon. A csv, parquet or
+    merged run is as supplied whatever ``price_adjustment`` says, since those
+    providers never read it (PR #563 review D). A Yahoo intraday run is price
+    only, since Yahoo sends no dividend-adjusted close for intraday bars. None
+    when there is no readable snapshot.
+    """
+    snapshot_path = run_dir / "config_snapshot.json"
+    if not snapshot_path.is_file():
+        return None
+    try:
+        with open(snapshot_path, "r", encoding="utf-8") as fh:
+            snapshot = json.load(fh)
+    except (json.JSONDecodeError, ValueError, TypeError, OSError):
+        return None
+    if not isinstance(snapshot, dict):
+        return None
+    from helpers.target_weight_runner import PRICE_ONLY, price_basis
+    provider = str(snapshot.get("data_provider") or "").lower()
+    if provider in _AS_SUPPLIED_PROVIDERS:
+        snapshot = {**snapshot, "price_adjustment": "total_return"}
+    elif (provider == "yahoo"
+          and str(snapshot.get("timeframe") or "D").upper() in _YAHOO_INTRADAY_TIMEFRAMES):
+        return PRICE_ONLY, ("Yahoo Finance intraday bars are not adjusted for dividends: Yahoo "
+                            "sends no adjusted close for intraday intervals, so dividends are "
+                            "excluded")
+    return price_basis(snapshot)
+
+
+#: main.py names a run folder ``[<name>_]YYYY-MM-DD_HH-MM-SS``, in the local
+#: time the run was made.
+_RUN_FOLDER_STAMP = re.compile(r"\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}$")
+
+
+def _run_folder_date(run_dir: Path) -> "pd.Timestamp | None":
+    """The New York date a run was made, from its folder's timestamp, or None.
+
+    main.py stamps the folder with the local time of the machine it ran on.
+    The stamp is read in this machine's time zone, which is that zone when the
+    report is made where the run was.
+    """
+    match = _RUN_FOLDER_STAMP.search(Path(run_dir).name)
+    if not match:
+        return None
+    try:
+        made = datetime.strptime(match.group(0), "%Y-%m-%d_%H-%M-%S").astimezone()
+        return pd.Timestamp(made).tz_convert("America/New_York").tz_localize(None).normalize()
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
+def _load_end_date(run_dir: Path) -> "pd.Timestamp | None":
+    """The last day the run's bars can include, or None.
+
+    The earlier of the snapshot's ``end_date`` and the day the run was made
+    (``_run_folder_date``). config.py ships a future ``end_date``, and with
+    ``end_date: None`` the data runs to the day of the run, so a weekly or
+    monthly run's last bar is still in progress, marked at that day's close.
+    The benchmark's price for that bar is capped here (PR #563 review B and I).
+    None when neither date is known.
+    """
+    dates = [_run_folder_date(run_dir)]
+    snapshot_path = run_dir / "config_snapshot.json"
+    if snapshot_path.is_file():
+        try:
+            with open(snapshot_path, "r", encoding="utf-8") as fh:
+                value = json.load(fh).get("end_date")
+            if value:
+                dates.append(pd.Timestamp(value).normalize())
+        except (json.JSONDecodeError, ValueError, TypeError, AttributeError, OSError):
+            pass
+    dates = [d for d in dates if d is not None and not pd.isna(d)]
+    return min(dates) if dates else None
+
+
+def _load_data_provider(run_dir: Path) -> "str | None":
+    """The run's ``data_provider`` from config_snapshot.json, lower case, or None.
+
+    yfinance and Polygon stamp a weekly or monthly bar at the start of its
+    period; for any other provider the report reads the convention from the
+    stamps (PR #563 review H).
+    """
+    snapshot_path = run_dir / "config_snapshot.json"
+    if not snapshot_path.is_file():
+        return None
+    try:
+        with open(snapshot_path, "r", encoding="utf-8") as fh:
+            value = json.load(fh).get("data_provider")
+        return str(value).lower() if value else None
+    except (json.JSONDecodeError, ValueError, TypeError, AttributeError, OSError):
+        return None
 
 
 def _load_initial_capital(run_dir: Path) -> float | None:
@@ -679,6 +791,12 @@ def main():
             config_params['RISK_FREE_RATE'] = risk_free_rate
         if initial_capital is not None:
             config_params['INITIAL_EQUITY'] = initial_capital
+        _price_basis = _load_price_basis(run_dir)
+        if _price_basis is not None:
+            print(f"Price basis loaded from config_snapshot.json: {_price_basis[0]}")
+        config_params['BENCHMARK_PRICE_BASIS'] = _price_basis
+        config_params['RUN_END_DATE'] = _load_end_date(run_dir)
+        config_params['RUN_DATA_PROVIDER'] = _load_data_provider(run_dir)
         _strategy_verdicts = _load_strategy_verdicts(run_dir)
         if _strategy_verdicts:
             print(f"Loaded {len(_strategy_verdicts)} strategy verdicts from llm_verdict.json")
@@ -808,6 +926,13 @@ def main():
             config_params['RISK_FREE_RATE'] = risk_free_rate
         if initial_capital is not None:
             config_params['INITIAL_EQUITY'] = initial_capital
+        _price_basis = _load_price_basis(_run_dir) if _run_dir is not None else None
+        if _price_basis is not None:
+            print(f"Price basis loaded from config_snapshot.json: {_price_basis[0]}")
+        config_params['BENCHMARK_PRICE_BASIS'] = _price_basis
+        config_params['RUN_END_DATE'] = _load_end_date(_run_dir) if _run_dir is not None else None
+        config_params['RUN_DATA_PROVIDER'] = (_load_data_provider(_run_dir)
+                                              if _run_dir is not None else None)
         generate_trade_report(trades_df, output_dir, report_name, config_params)
 
 

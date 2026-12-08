@@ -306,7 +306,8 @@ def calculate_daily_returns(trades_df: pd.DataFrame, initial_equity: float) -> T
 
     return daily_equity, daily_returns
 
-def download_benchmark_data(ticker: str, start_date: pd.Timestamp, end_date: pd.Timestamp) -> Optional[pd.DataFrame]:
+def download_benchmark_data(ticker: str, start_date: pd.Timestamp, end_date: pd.Timestamp,
+                            price_only: bool = False) -> Optional[pd.DataFrame]:
     """
     Downloads and processes benchmark data from yfinance with enhanced error reporting.
 
@@ -314,6 +315,10 @@ def download_benchmark_data(ticker: str, start_date: pd.Timestamp, end_date: pd.
         ticker (str): The ticker symbol for the benchmark (e.g., 'SPY').
         start_date (pd.Timestamp): The approximate start date for the benchmark data.
         end_date (pd.Timestamp): The approximate end date for the benchmark data.
+        price_only (bool): False (default) = total return: split- and
+            dividend-adjusted Close. True = split-adjusted Close without
+            dividends, the basis of a price-only run (e.g. Polygon's
+            ``adjusted=true`` bars), so the benchmark matches the run's prices.
 
     Returns:
         Optional[pd.DataFrame]: DataFrame with 'Benchmark_Price' column indexed by Date,
@@ -338,7 +343,16 @@ def download_benchmark_data(ticker: str, start_date: pd.Timestamp, end_date: pd.
         if config.VERBOSE_DEBUG: print(f"[DEBUG BENCHMARK DOWNLOAD] Calculated download range: {download_start_str} to {download_end_str}")
         #print(f"Downloading {ticker} data from {download_start_str} to {download_end_str} via yfinance...")
 
-        data = yf.download(ticker, start=download_start_str, end=download_end_str, progress=False, auto_adjust=False, back_adjust=True)
+        # Total return (default): auto_adjust=True gives the dividend- and
+        # split-adjusted Close, the basis of the engine's Yahoo and Norgate
+        # data. Price only: auto_adjust=False gives Yahoo's split-adjusted
+        # Close with no dividends (its Adj Close is the dividend-adjusted one
+        # and is not used), the basis of Polygon's adjusted=true bars.
+        # The previous auto_adjust=False, back_adjust=True dropped Adj Close
+        # and returned that same price-only Close for every run (yfinance
+        # 0.2.65; SPY 2015-01-23: 204.97 vs adjusted 168.89).
+        data = yf.download(ticker, start=download_start_str, end=download_end_str,
+                           progress=False, auto_adjust=not price_only)
 
         if data.empty:
             print(f"WARNING: No data returned by yfinance for {ticker} in the range {download_start_str} to {download_end_str}.")
@@ -351,7 +365,9 @@ def download_benchmark_data(ticker: str, start_date: pd.Timestamp, end_date: pd.
             print(f"[DEBUG BENCHMARK DOWNLOAD] Raw data columns: {data.columns}")
 
         # --- Robust Column Selection ---
-        price_column_options = ['Close', 'Adj Close'] # Prefer 'Close' after back_adjust=True
+        # 'Close' first: total return under auto_adjust=True, split-adjusted
+        # price only under auto_adjust=False (price_only).
+        price_column_options = ['Close', 'Adj Close']
         price_column = None
         if isinstance(data.columns, pd.MultiIndex):
             # Handle potential MultiIndex if columns like ('Close', 'SPY') exist
@@ -403,6 +419,9 @@ def download_benchmark_data(ticker: str, start_date: pd.Timestamp, end_date: pd.
 
         # Convert index, assign name, handle NaNs
         data_clean_temp.index = pd.to_datetime(data_clean_temp.index)
+        if data_clean_temp.index.tz is not None:
+            # Wall-time dates, matching the trades and equity curve (analyzer.py).
+            data_clean_temp.index = data_clean_temp.index.tz_localize(None)
         data_clean_temp.index.name = 'Date'
         data_clean_temp.dropna(inplace=True) # Drop any rows with NaN price
 
