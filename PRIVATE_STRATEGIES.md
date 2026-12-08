@@ -73,7 +73,8 @@ from helpers.indicators import calculate_rsi
 
 @register_strategy(
     name="My RSI Strategy",
-    dependencies=[],
+    dependencies=[],                # "spy" / "vix" from comparison_tickers
+    # extra_symbols={"efa": "EFA"}, # any other input symbol -> kwargs["efa_df"]
     params={"period": 14},
 )
 def my_rsi_strategy(df, **kwargs):

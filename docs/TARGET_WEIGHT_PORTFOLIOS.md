@@ -29,6 +29,7 @@ from helpers.registry import register_target_weight
     symbols=["VIXY", "SVXY"],          # risk products, purchase-priority order
     cash_symbol="SGOV",                # gets every dollar of settled idle cash
     signal_symbols={"spy": "SPY"},     # inputs that are not traded, keyed by role
+                                   # (extra_symbols={...} is accepted too and merged here, #569)
     exposure={"VIXY": 1.0, "SVXY": -0.5},  # signed exposure per unit value (for the band)
     cost_bps={"VIXY": 5, "SVXY": 5, "SGOV": 1},
     band=0.02,

@@ -52,6 +52,8 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+from helpers.extra_symbols import dependency_key
+
 logger = logging.getLogger(__name__)
 
 
@@ -195,12 +197,8 @@ def parse_comparison_tickers(config: dict) -> dict[str, Any]:
         if role in ("dependency", "both"):
             # Dependency key is lowercase, stripped of prefixes
             # I:VIX -> "vix", ^VIX -> "vix", $VIX -> "vix", SPY -> "spy"
-            if symbol.upper().startswith("I:"):
-                dep_key = symbol[2:].lower()
-            elif symbol.startswith("^") or symbol.startswith("$"):
-                dep_key = symbol[1:].lower()
-            else:
-                dep_key = symbol.lower()
+            # (shared with strategy extra_symbols list form, #569)
+            dep_key = dependency_key(symbol)
 
             # Warn if duplicate dependency key (e.g., both "I:VIX" and "^VIX")
             if dep_key in dependencies:
