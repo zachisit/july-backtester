@@ -641,31 +641,67 @@ def test_stamp_convention_known_providers_stamp_at_the_start(provider):
     assert analyzer._stamp_convention("session", 1, sessions, "csv") == "end"
 
 
-@pytest.mark.parametrize(
-    "freq, first, last, utc, expected",
-    [
-        ("3W-SUN", "2020-09-27", "2020-12-20", True, ("week", 3)),
-        ("4W-SUN", "2020-05-31", "2021-03-28", True, ("week", 4)),
-        ("3W-FRI", "2020-06-05", "2021-02-26", False, ("week", 3)),
-        ("MS", "2020-04-01", "2021-03-01", False, ("month", 1)),
-        ("ME", "2020-04-30", "2021-03-31", False, ("month", 1)),
-        ("2MS", "2020-04-01", "2021-03-01", False, ("month", 2)),
-        ("QS", "2020-04-01", "2021-04-01", False, ("month", 3)),
-    ],
-    ids=["three_weeks_across_dst", "four_weeks", "three_weeks_fridays", "months",
-         "month_ends", "two_months", "quarters"],
-)
-def test_bar_period_weeks_or_months(freq, first, last, utc, expected):
+def _ny_midnights_in_utc(stamps: pd.DatetimeIndex) -> pd.DatetimeIndex:
+    """Stamps at New York midnight stored in UTC, as Polygon stamps a bar and
+    the analyzer reads it (UTC wall time): an hour off whole days on the far
+    side of a DST change."""
+    return stamps.tz_localize(_NY).tz_convert("UTC").tz_localize(None)
+
+
+def _on_first_sessions(stamps: pd.DatetimeIndex) -> pd.DatetimeIndex:
+    """Each stamp moved to the benchmark fixture's first session on or after it."""
+    idx = _bench_sessions().index
+    return pd.DatetimeIndex(idx[idx.searchsorted(stamps)])
+
+
+#: Bar stamps, and the bar length _bar_period must read from them.
+_PERIODS = {
+    "three_weeks_across_autumn_dst": (
+        lambda: _ny_midnights_in_utc(pd.date_range("2020-09-27", "2020-12-20", freq="3W-SUN")),
+        ("week", 3)),
+    "three_weeks_across_spring_dst": (
+        lambda: _ny_midnights_in_utc(pd.date_range("2021-01-03", "2021-03-28", freq="3W-SUN")),
+        ("week", 3)),
+    "four_weeks": (
+        lambda: _ny_midnights_in_utc(pd.date_range("2020-05-31", "2021-03-28", freq="4W-SUN")),
+        ("week", 4)),
+    "four_weeks_on_first_trading_days": (
+        lambda: _ny_midnights_in_utc(_on_first_sessions(
+            pd.date_range("2020-03-02", "2021-03-29", freq="4W-MON"))),
+        ("week", 4)),
+    "three_weeks_fridays": (
+        lambda: pd.date_range("2020-06-05", "2021-02-26", freq="3W-FRI"), ("week", 3)),
+    "months": (lambda: pd.date_range("2020-04-01", "2021-03-01", freq="MS"), ("month", 1)),
+    "months_from_february": (
+        lambda: pd.date_range("2021-02-01", "2021-04-01", freq="MS"), ("month", 1)),
+    "month_ends": (lambda: pd.date_range("2020-04-30", "2021-03-31", freq="ME"), ("month", 1)),
+    "month_ends_from_january": (
+        lambda: pd.date_range("2021-01-31", "2021-03-31", freq="ME"), ("month", 1)),
+    "two_months": (lambda: pd.date_range("2020-04-01", "2021-03-01", freq="2MS"), ("month", 2)),
+    "quarters": (lambda: pd.date_range("2020-04-01", "2021-04-01", freq="QS"), ("month", 3)),
+}
+
+
+@pytest.mark.parametrize("case", list(_PERIODS))
+def test_bar_period_weeks_or_months(case):
     """Bars 20 days or more apart are weeks when at least 80% of the gaps are
     whole weeks, and months otherwise (review N): monthly gaps run 28 to 31
-    days, quarterly 90 to 92. Polygon stamps a week at New York midnight,
-    stored in UTC, so a gap across a DST change is a week less or more an
-    hour; the 3-week curve here has one in four gaps like that."""
-    stamps = pd.date_range(first, last, freq=freq)
-    if utc:
-        stamps = stamps.tz_localize(_NY).tz_convert("UTC").tz_localize(None)
+    days, quarterly 90 to 92.
 
-    assert analyzer._bar_period(stamps) == expected
+    * Polygon stamps a week at New York midnight, stored in UTC, so a gap
+      across a DST change is an hour off whole days: 21 days 1 hour across
+      the autumn change, 20 days 23 hours across the spring one. Each is a
+      whole number of weeks only once rounded to the day; flooring breaks
+      the spring gap and ceiling the autumn one, and in these 3-week curves
+      one gap in four is enough to fall below 80% (review R).
+    * The 80% leaves room for a stamp a holiday moves: 4-week bars stamped on
+      each block's first trading day have a Tuesday after Memorial Day 2020,
+      so 2 of their 14 gaps (29 and 27 days) aren't whole weeks (review R).
+    * A short monthly curve that starts in February has one 28-day gap in
+      two, which isn't 80% (review R)."""
+    make, expected = _PERIODS[case]
+
+    assert analyzer._bar_period(make()) == expected
 
 
 @pytest.mark.parametrize("mode", ["all", "single"])
@@ -759,8 +795,10 @@ _LAST_BAR_LEFT_OUT = "before the close of the equity curve's last bar"
         ("2021-02-22", "2021-02-22 18:00", True),
         ("2021-02-17", None, False),
         ("2021-04-01", None, True),
+        ("2020-12-31", None, True),
     ],
-    ids=["wednesday_stop", "monday_stop", "no_run_date", "good_friday_label"],
+    ids=["wednesday_stop", "monday_stop", "no_run_date", "good_friday_label",
+         "new_years_day_label"],
 )
 def test_partial_last_week_labelled_with_its_coming_friday(tmp_path, monkeypatch, stop,
                                                            run_made, kept):
@@ -778,7 +816,9 @@ def test_partial_last_week_labelled_with_its_coming_friday(tmp_path, monkeypatch
       says where the SPY figures stop.
     * A week labelled Good Friday (2021-04-02) whose data stops on Thursday
       is complete: SPY has no session between, so the bar is kept and priced
-      at Thursday's close, with no cap and no WARNING."""
+      at Thursday's close, with no cap and no WARNING. So is a week labelled
+      New Year's Day 2021-01-01 whose data stops on Thursday 2020-12-31, where
+      SPY's next session is in the next year (review R)."""
     bench = _bench_sessions()
     stop = pd.Timestamp(stop)
     stamps = pd.date_range("2020-06-05", stop + pd.offsets.Week(weekday=4), freq="W-FRI")
