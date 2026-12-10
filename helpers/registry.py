@@ -238,6 +238,19 @@ def register_rotation(
 # Auto-discovery loader
 # ---------------------------------------------------------------------------
 
+# Private strategy submodules under custom_strategies/, scanned in this order.
+# Import failures in these are logged and skipped rather than raised.
+_PRIVATE_DIRS = ("private", "private2")
+
+
+def _load_private_dirs(directory: str) -> None:
+    """Load every private strategy submodule under *directory* that exists."""
+    for name in _PRIVATE_DIRS:
+        private_dir = os.path.join(directory, name)
+        if os.path.isdir(private_dir):
+            load_strategies(private_dir)
+
+
 def load_strategies(directory: str) -> int:
     """Dynamically import every ``*.py`` file in *directory*.
 
@@ -299,7 +312,7 @@ def load_strategies(directory: str) -> int:
             spec.loader.exec_module(module)
         except Exception as exc:
             sys.modules.pop(module_name, None)
-            _is_private = os.path.basename(os.path.abspath(directory)) == "private"
+            _is_private = os.path.basename(os.path.abspath(directory)) in _PRIVATE_DIRS
             if _is_private:
                 import logging as _logging
                 _logging.getLogger(__name__).warning(
@@ -326,8 +339,9 @@ def get_active_strategies(directory: str = "custom_strategies") -> dict:
     decorators fire.  Subsequent calls are fast because modules already in
     ``sys.modules`` are skipped by :func:`load_strategies`.
 
-    **Private strategies submodule**: If ``custom_strategies/private/`` exists
-    (the private strategies git submodule), it will also be scanned automatically.
+    **Private strategies submodules**: ``custom_strategies/private/`` and
+    ``custom_strategies/private2/`` (the private strategies git submodules) are
+    each scanned automatically if present.
     This allows interns to keep proprietary strategies in a separate private repo.
 
     The returned set is then filtered by ``CONFIG["strategies"]``:
@@ -353,10 +367,8 @@ def get_active_strategies(directory: str = "custom_strategies") -> dict:
     # Load public strategies
     load_strategies(directory)
 
-    # Load private strategies if submodule exists
-    private_dir = os.path.join(directory, "private")
-    if os.path.isdir(private_dir):
-        load_strategies(private_dir)
+    # Load private strategies from each private submodule that exists
+    _load_private_dirs(directory)
 
     # Signal-kind only: the legacy per-symbol pipeline (main.py) must never be
     # handed a rotation plugin (different call signature). Rotation plugins are
@@ -400,7 +412,7 @@ def get_active_strategies(directory: str = "custom_strategies") -> dict:
 def get_rotation_strategies(directory: str = "custom_strategies") -> dict:
     """Return the registered **rotation** plugins as ``{name: config_dict}``.
 
-    Mirrors :func:`get_active_strategies` (loads *directory* + a ``private/``
+    Mirrors :func:`get_active_strategies` (loads *directory* + the ``private/``/``private2/``
     submodule if present) but returns only ``kind == "rotation"`` entries. Each
     value has the shape ``{"logic": rank_fn, "dependencies": list, "params":
     dict, "kind": "rotation", "regime_gate": callable | None,
@@ -410,9 +422,7 @@ def get_rotation_strategies(directory: str = "custom_strategies") -> dict:
     ``CONFIG["rotation"]["rank_strategy"]`` instead.
     """
     load_strategies(directory)
-    private_dir = os.path.join(directory, "private")
-    if os.path.isdir(private_dir):
-        load_strategies(private_dir)
+    _load_private_dirs(directory)
 
     return {
         n: e for n, e in _REGISTRY.items() if e.get("kind", SIGNAL) == ROTATION
@@ -490,15 +500,13 @@ def register_target_weight(
 def get_target_weight_strategies(directory: str = "custom_strategies") -> dict:
     """Return the registered **target-weight** plugins as ``{name: entry}``.
 
-    Loads *directory* (and a ``private/`` submodule) like
+    Loads *directory* (and the ``private/``/``private2/`` submodules) like
     :func:`get_active_strategies`, but returns only ``kind == "target_weight"``
     entries. Selection is by ``CONFIG["portfolio_strategy"]``, not
     ``CONFIG["strategies"]``.
     """
     load_strategies(directory)
-    private_dir = os.path.join(directory, "private")
-    if os.path.isdir(private_dir):
-        load_strategies(private_dir)
+    _load_private_dirs(directory)
     return {
         n: e for n, e in _REGISTRY.items() if e.get("kind", SIGNAL) == TARGET_WEIGHT
     }

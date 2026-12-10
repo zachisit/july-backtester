@@ -42,6 +42,8 @@ git submodule update --init --recursive
 
 See [PRIVATE_STRATEGIES.md](PRIVATE_STRATEGIES.md) for the full guide.
 
+A second private strategies repo (`july-backtester-private-strategies-2`) is mounted at `custom_strategies/private2/` and auto-loaded the same way. Strategy names must be unique across `custom_strategies/`, `private/` and `private2/`.
+
 ---
 
 ## Quick Start
