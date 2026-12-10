@@ -40,7 +40,6 @@ class UnifiedMarketDataProvider:
         if not isinstance(identity_safe, bool):
             raise ValueError(f"identity_safe must be True or False, got {identity_safe!r}")
         self.identity_safe = identity_safe
-        self._listing = (None, frozenset())
         self._check_store_exists()
 
     def _safe(self, config=None):
@@ -52,11 +51,20 @@ class UnifiedMarketDataProvider:
 
     def _names(self):
         """The store's file names, listed once per directory change (audit:
-        no O(symbols x files) listing per symbol)."""
-        mtime = os.stat(self.merged_dir).st_mtime_ns
-        if self._listing[0] != mtime:
-            self._listing = (mtime, frozenset(os.listdir(self.merged_dir)))
-        return self._listing[1]
+        no O(symbols x files) listing per symbol).
+
+        Shares ``services.parquet_service``'s listing cache, keyed on the
+        canonical path of the CURRENT ``merged_dir`` and validated against
+        its (st_dev, st_ino, mtime) (PR #574 round-2 #4): retargeting
+        ``merged_dir`` or replacing the directory lists it again."""
+        from services.parquet_service import _dir_names
+        return _dir_names(self.merged_dir)
+
+    def clear_listing_cache(self):
+        """Forget cached directory listings (see
+        ``services.parquet_service.clear_listing_cache``)."""
+        from services.parquet_service import clear_listing_cache
+        clear_listing_cache()
 
     def _exact_path(self, symbol):
         """``{merged_dir}/{symbol}.parquet`` if that exact name exists, else None.

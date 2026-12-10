@@ -495,3 +495,78 @@ class TestRound2SameMonthTruncation:
         with pytest.raises(ValueError, match="terminal"):
             parquet_delisting_report(["OK-200805"], _cfg(corpus), corpus_end=self.END,
                                      terminal_dates=42)
+
+
+class TestRound2ListingCacheIdentity:
+    """Round-2 #4: the listing caches key on the canonical path plus the
+    directory's filesystem identity (st_dev, st_ino) and mtime, so replacing
+    the directory or retargeting merged_dir always lists again."""
+
+    @staticmethod
+    def _replace_keeping_mtime(path, tmp_path, name):
+        import os as _os
+        st = _os.stat(path)
+        _os.rename(path, tmp_path / f"retired-{name}")       # old inode stays alive
+        _write(path, name, pd.bdate_range("2009-01-02", "2009-01-30"), lower=True)
+        _os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
+        assert _os.stat(path).st_mtime_ns == st.st_mtime_ns
+        assert _os.stat(path).st_ino != st.st_ino
+
+    def test_parquet_directory_replaced_with_the_same_mtime(self, tmp_path):
+        import services.parquet_service as ps
+        c = tmp_path / "corpus"
+        _write(c, "AAA", pd.bdate_range("2009-01-02", "2009-01-30"))
+        ps._DIR_NAMES.clear()
+        assert get_price_data("AAA", "2009-01-01", None, _cfg(c, **SAFE)) is not None
+        self._replace_keeping_mtime(c, tmp_path, "BBB")
+        assert get_price_data("BBB", "2009-01-01", None, _cfg(c, **SAFE)) is not None
+        assert get_price_data("AAA", "2009-01-01", None, _cfg(c, **SAFE)) is None
+
+    def test_merged_dir_replaced_with_the_same_mtime(self, tmp_path):
+        from src.data.unified_market_data_provider import UnifiedMarketDataProvider
+        d = tmp_path / "merged"
+        _write(d, "AAA", pd.bdate_range("2009-01-02", "2009-01-30"), lower=True)
+        p = UnifiedMarketDataProvider(merged_dir=str(d), identity_safe=True)
+        assert p.get_price_data("AAA", "2009-01-01", "2009-12-31") is not None
+        self._replace_keeping_mtime(d, tmp_path, "BBB")
+        assert p.get_price_data("BBB", "2009-01-01", "2009-12-31") is not None
+        assert p.get_price_data("AAA", "2009-01-01", "2009-12-31") is None
+
+    def test_retargeted_merged_dir_with_the_same_mtime(self, tmp_path):
+        import os as _os
+
+        from src.data.unified_market_data_provider import UnifiedMarketDataProvider
+        d1, d2 = tmp_path / "m1", tmp_path / "m2"
+        _write(d1, "AAA", pd.bdate_range("2009-01-02", "2009-01-30"), lower=True)
+        _write(d2, "BBB", pd.bdate_range("2009-01-02", "2009-01-30"), lower=True)
+        st = _os.stat(d1)
+        _os.utime(d2, ns=(st.st_atime_ns, st.st_mtime_ns))
+        p = UnifiedMarketDataProvider(merged_dir=str(d1), identity_safe=True)
+        assert p.get_price_data("AAA", "2009-01-01", "2009-12-31") is not None
+        p.merged_dir = str(d2)
+        assert p.get_price_data("BBB", "2009-01-01", "2009-12-31") is not None
+        assert p.get_price_data("AAA", "2009-01-01", "2009-12-31") is None
+
+    def test_clear_listing_cache_forces_a_fresh_listing(self, tmp_path, monkeypatch):
+        import os as _os
+
+        import services.parquet_service as ps
+        from src.data.unified_market_data_provider import UnifiedMarketDataProvider
+        c = tmp_path / "corpus"
+        _write(c, "AAA", pd.bdate_range("2009-01-02", "2009-01-30"), lower=True)
+        calls = []
+        real = _os.listdir
+        monkeypatch.setattr(ps.os, "listdir", lambda d: calls.append(d) or real(d))
+        ps.clear_listing_cache()
+        get_price_data("AAA", "2009-01-01", None, _cfg(c, **SAFE))
+        get_price_data("AAA", "2009-01-01", None, _cfg(c, **SAFE))
+        assert len(calls) == 1
+        ps.clear_listing_cache()
+        get_price_data("AAA", "2009-01-01", None, _cfg(c, **SAFE))
+        assert len(calls) == 2
+        p = UnifiedMarketDataProvider(merged_dir=str(c), identity_safe=True)
+        p.get_price_data("AAA", "2009-01-01", "2009-12-31")       # same directory, cached
+        assert len(calls) == 2
+        p.clear_listing_cache()
+        p.get_price_data("AAA", "2009-01-01", "2009-12-31")
+        assert len(calls) == 3

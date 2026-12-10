@@ -192,24 +192,41 @@ def _find_parquet_exact(symbol: str, parquet_dir: str) -> str | None:
     return None
 
 
-#: ``{directory: (mtime_ns, frozenset(file names))}`` for identity-safe lookups.
+#: ``{canonical directory: ((st_dev, st_ino, st_mtime_ns), frozenset(file names))}``
+#: for identity-safe lookups (shared with the merged provider).
 _DIR_NAMES: dict = {}
 
 
 def _dir_names(directory: str) -> frozenset:
-    """The directory's file names, re-listed only when its mtime changes.
+    """The directory's file names, re-listed whenever the directory changes.
 
     A batch of identity-safe loads (or the delisting adapter) then lists a
     36k-file corpus once instead of once per symbol (PR #574 audit,
-    O(symbols x files)). Adding or removing a file changes the directory
-    mtime, so the cache cannot hide a new file.
+    O(symbols x files)). The cache is keyed on the canonical (resolved) path
+    and validated against the directory's filesystem identity and mtime
+    (``st_dev``, ``st_ino``, ``st_mtime_ns``; PR #574 round-2 #4): adding or
+    removing a file changes the mtime, and a directory replaced by another
+    (a new inode, even with the same mtime) or a path retargeted through a
+    symlink is listed afresh. :func:`clear_listing_cache` drops every entry.
     """
-    mtime = os.stat(directory).st_mtime_ns
-    cached = _DIR_NAMES.get(directory)
-    if cached is None or cached[0] != mtime:
-        cached = (mtime, frozenset(os.listdir(directory)))
-        _DIR_NAMES[directory] = cached
+    canonical = os.path.realpath(directory)
+    st = os.stat(canonical)
+    identity = (st.st_dev, st.st_ino, st.st_mtime_ns)
+    cached = _DIR_NAMES.get(canonical)
+    if cached is None or cached[0] != identity:
+        cached = (identity, frozenset(os.listdir(canonical)))
+        _DIR_NAMES[canonical] = cached
     return cached[1]
+
+
+def clear_listing_cache() -> None:
+    """Forget every cached directory listing (parquet and merged-provider loaders).
+
+    Changes are detected automatically (see :func:`_dir_names`); call this
+    when a directory may have changed in a way its mtime and inode do not
+    show (e.g. a coarse-mtime network filesystem), or between test cases.
+    """
+    _DIR_NAMES.clear()
 
 
 def identity_safe(config: dict | None) -> bool:
