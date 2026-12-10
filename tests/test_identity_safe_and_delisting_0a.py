@@ -1,0 +1,187 @@
+"""Phase 0A: identity-safe loading and the parquet delisting adapter
+(zachisit/july-backtester-private-strategies-2#2).
+
+Synthetic corpora in ``tmp_path``; expectations are hand-computed. Every test
+of a new mode also pins the default behaviour it must not change.
+"""
+from pathlib import Path
+
+import pandas as pd
+import pytest
+
+import helpers.point_in_time as pit
+from helpers.pit_enforcement import _yaml_change_intervals
+from helpers.rule_based_universe import parse_security
+from helpers.survivorship import (
+    PARQUET_ACTIVE, PARQUET_DATA_ENDED, PARQUET_DELISTED, PARQUET_MISSING,
+    get_delisting_dates, parquet_delisting_records,
+)
+from services.parquet_service import get_price_data
+
+
+def _write(corpus: Path, name: str, index, close=50.0, lower=False):
+    corpus.mkdir(parents=True, exist_ok=True)
+    cols = ("open", "high", "low", "close", "volume") if lower else ("Open", "High", "Low", "Close", "Volume")
+    df = pd.DataFrame({c: (close if c.lower() != "volume" else 1e6) for c in cols}, index=pd.DatetimeIndex(index))
+    df.index.name = "Datetime"
+    df.to_parquet(corpus / f"{name}.parquet")
+
+
+def _cfg(corpus, **kw):
+    return {"parquet_data_dir": str(corpus), **kw}
+
+
+SAFE = {"identity_safe_loading": True}
+
+
+# ---------------------------------------------------------------------------
+# services/parquet_service.py
+# ---------------------------------------------------------------------------
+
+class TestParquetIdentitySafe:
+    @pytest.fixture
+    def corpus(self, tmp_path):
+        c = tmp_path / "corpus"
+        _write(c, "CB", pd.bdate_range("2016-01-15", "2016-03-31"), close=100.0)       # ACE/Chubb Ltd
+        _write(c, "CB-201601", pd.bdate_range("2015-01-02", "2016-01-14"), close=7.0)  # Chubb Corp
+        _write(c, "XYZ-201001", pd.bdate_range("2009-01-02", "2010-01-15"))            # only a dated file
+        _write(c, "BRK.B", pd.bdate_range("2015-01-02", "2015-03-31"))
+        return c
+
+    def test_bare_ticker_falls_back_to_a_dated_file_by_default(self, corpus):
+        assert get_price_data("XYZ", "2000-01-01", None, _cfg(corpus)) is not None
+
+    def test_identity_safe_refuses_the_dated_fallback(self, corpus):
+        assert get_price_data("XYZ", "2000-01-01", None, _cfg(corpus, **SAFE)) is None
+
+    def test_identity_safe_loads_exactly_the_named_security(self, corpus):
+        old = get_price_data("CB-201601", "2000-01-01", None, _cfg(corpus, **SAFE))
+        new = get_price_data("CB", "2000-01-01", None, _cfg(corpus, **SAFE))
+        assert old["Close"].unique().tolist() == [7.0] and str(old.index[-1].date()) == "2016-01-14"
+        assert new["Close"].unique().tolist() == [100.0] and str(new.index[0].date()) == "2016-01-15"
+
+    def test_identity_safe_refuses_share_class_respelling(self, corpus):
+        assert get_price_data("BRK-B", "2000-01-01", None, _cfg(corpus)) is not None   # default
+        assert get_price_data("BRK-B", "2000-01-01", None, _cfg(corpus, **SAFE)) is None
+        assert get_price_data("BRK.B", "2000-01-01", None, _cfg(corpus, **SAFE)) is not None
+
+
+# ---------------------------------------------------------------------------
+# src/data/unified_market_data_provider.py ("merged")
+# ---------------------------------------------------------------------------
+
+class TestMergedProviderIdentitySafe:
+    def test_exact_read_does_not_pick_a_namesake(self, tmp_path):
+        from src.data.unified_market_data_provider import UnifiedMarketDataProvider
+        _write(tmp_path, "XYZ-201001", pd.bdate_range("2009-01-02", "2010-01-15"), lower=True)
+        p = UnifiedMarketDataProvider(merged_dir=str(tmp_path))
+        assert p.get_price_data("XYZ", "2009-01-01", "2010-12-31") is not None   # default resolves
+        assert p.get_price_data_exact("XYZ", "2009-01-01", "2010-12-31") is None
+        assert p.get_price_data_exact("XYZ-201001", "2009-01-01", "2010-12-31") is not None
+
+    def test_interval_concatenation_is_refused(self):
+        from src.data.unified_market_data_provider import get_price_data_for_intervals
+        with pytest.raises(ValueError, match="identity_safe_loading"):
+            get_price_data_for_intervals("XYZ", [("2009-01-01", "2010-01-01")], config=SAFE)
+
+
+# ---------------------------------------------------------------------------
+# helpers/point_in_time.py + pit_enforcement.py: no successor alias
+# ---------------------------------------------------------------------------
+
+def _map(rows):
+    return pit.build_ticker_candidate_map(pd.DataFrame(
+        [{"security": s, "ticker": parse_security(s)[0], "delisted": parse_security(s)[1],
+          "first_bar": pd.Timestamp(f), "last_bar": pd.Timestamp(l), "n_bars": 1}
+         for s, f, l in rows]).set_index("security"))
+
+
+def _write_nq_yaml(repo: Path, year: int, members, changes: str = "{}"):
+    path = repo / "src" / "nasdaq_100_ticker_history" / f"n100-ticker-changes-{year}.yaml"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    listed = "\n".join(f"  - {m}" for m in members)
+    path.write_text(f"year: {year}\ntickers_on_Jan_1:\n{listed}\nchanges: {changes}\n", encoding="utf-8")
+    return path.parent
+
+
+class TestPitIdentitySafe:
+    def test_normalise_skips_the_undated_alias(self):
+        assert pit.normalise_pit_ticker("CHK") == "EXE"            # default: successor
+        assert pit.normalise_pit_ticker("CHK", identity_safe=True) == "CHK"
+        assert pit.normalise_pit_ticker("brk.b", identity_safe=True) == "BRK-B"  # spelling only
+
+    def test_parquet_resolution_skips_the_alias(self):
+        m = _map([("RTX", "1990-01-02", "2026-09-28")])           # UTX history back-filled into RTX
+        assert pit.resolve_security_id("UTX", "2015-06-30", m)[0] == "RTX"
+        assert pit.resolve_security_id("UTX", "2015-06-30", m, identity_safe=True)[0] is None
+
+    def test_schedule_keeps_roster_tickers_for_other_providers(self, tmp_path):
+        _write_nq_yaml(tmp_path / "nq", 2015, ["UTX", "AAPL"])
+        base = {"data_provider": "yahoo", "nq100_pit_path": str(tmp_path / "nq")}
+        default = pit.build_membership_schedule("nq100", "2015-01-02", "2015-12-31", base)
+        safe = pit.build_membership_schedule("nq100", "2015-01-02", "2015-12-31", {**base, **SAFE})
+        assert pit.pit_members_on(default, "2015-06-01") == frozenset({"RTX", "AAPL"})
+        assert pit.pit_members_on(safe, "2015-06-01") == frozenset({"UTX", "AAPL"})
+        assert pit.tickers_union_for_period("nq100", "2015-01-02", "2015-12-31", {**base, **SAFE}) \
+            == ["AAPL", "UTX"]
+
+    def test_membership_spells_key_on_the_roster_ticker(self, tmp_path):
+        yaml_dir = _write_nq_yaml(tmp_path / "nq", 2015, ["UTX"],
+                                  changes="{'2015-06-01': {'union': [], 'difference': [UTX]}}")
+        args = ("2015-01-02", "2015-12-31", yaml_dir, "n100-ticker-changes")
+        default = _yaml_change_intervals(*args, seed_year=2015)
+        safe = _yaml_change_intervals(*args, seed_year=2015, identity_safe=True)
+        spell = [(pd.Timestamp("2015-01-02"), pd.Timestamp("2015-06-01"))]
+        assert default == {"RTX": spell}
+        assert safe == {"UTX": spell}
+
+
+# ---------------------------------------------------------------------------
+# helpers/survivorship.py: parquet delisting adapter
+# ---------------------------------------------------------------------------
+
+class TestParquetDelistingAdapter:
+    END = "2008-06-30"
+
+    @pytest.fixture
+    def corpus(self, tmp_path):
+        from helpers.target_weight_portfolio import xnys_sessions
+        c = tmp_path / "corpus"
+        sessions = xnys_sessions("2008-05-01", self.END)
+        _write(c, "BSC-200805", sessions[sessions <= "2008-05-30"])        # real delisting
+        _write(c, "LIVE", sessions)                                         # to the corpus end
+        _write(c, "STALE", sessions[sessions <= "2008-05-15"])             # bare file stops early
+        gappy = sessions.delete([5, 6, 7])                                  # 3 sessions missing
+        _write(c, "GAPPY", gappy)
+        return c
+
+    def _records(self, corpus):
+        syms = ["BSC-200805", "LIVE", "STALE", "GAPPY", "NOPE"]
+        return parquet_delisting_records(syms, _cfg(corpus), corpus_end=self.END)
+
+    def test_statuses(self, corpus):
+        r = self._records(corpus)
+        assert {s: v["status"] for s, v in r.items()} == {
+            "BSC-200805": PARQUET_DELISTED, "LIVE": PARQUET_ACTIVE, "STALE": PARQUET_DATA_ENDED,
+            "GAPPY": PARQUET_ACTIVE, "NOPE": PARQUET_MISSING}
+        assert [s for s, v in r.items() if v["is_terminal"]] == ["BSC-200805"]
+
+    def test_terminal_date_and_stamp(self, corpus):
+        bsc = self._records(corpus)["BSC-200805"]
+        assert bsc["terminal_date"] == "2008-05-30"
+        assert bsc["stamp"] == "200805" and bsc["stamp_consistent"] is True
+        # June 2008 has 21 sessions after the last bar.
+        assert bsc["sessions_after_last_bar"] == 21
+
+    def test_stale_and_gap_counts(self, corpus):
+        r = self._records(corpus)
+        # 2008-05-16..05-30: 10 sessions (Memorial Day 05-26 closed) + 21 in June.
+        assert r["STALE"]["sessions_after_last_bar"] == 31 and r["STALE"]["terminal_date"] is None
+        assert r["GAPPY"]["gap_sessions"] == 3 and r["GAPPY"]["max_gap_sessions"] == 3
+        assert r["LIVE"]["gap_sessions"] == 0 and r["LIVE"]["sessions_after_last_bar"] == 0
+
+    def test_get_delisting_dates_is_opt_in(self, corpus):
+        syms = ["BSC-200805", "LIVE", "STALE"]
+        assert get_delisting_dates(syms, "parquet", _cfg(corpus)) == {}        # default unchanged
+        on = get_delisting_dates(syms, "parquet", _cfg(corpus, parquet_delisting_dates=True))
+        assert on == {"BSC-200805": "2008-05-30"}                               # STALE is not a delisting

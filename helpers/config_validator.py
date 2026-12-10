@@ -138,6 +138,8 @@ KNOWN_KEYS: set[str] = {
     # SECTION 23: Survivorship Bias
     "include_delisted",
     "delisting_price_assumption",
+    "parquet_delisting_dates",   # opt-in parquet delisting adapter (Phase 0A)
+    "identity_safe_loading",     # exact security-key loads, no PIT successor alias (Phase 0A)
     "delisted_symbols_file",
     # SECTION 24: Data Quality
     "data_quality_checks",

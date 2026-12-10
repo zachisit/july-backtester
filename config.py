@@ -335,6 +335,20 @@ CONFIG = {
     # "zero" — assume total loss (conservative, stress-test scenario)
     "delisting_price_assumption": "last_close",
 
+    # Opt-in parquet delisting adapter (Phase 0A, private-strategies-2#2).
+    # True = get_delisting_dates() reads terminal dates from dated
+    # TICKER-YYYYMM corpus files; a live file that just stops early (stale or
+    # missing bars) is NOT reported as delisted. False keeps parquet runs exactly
+    # as before (no delisting dates). Audit view: survivorship.parquet_delisting_records().
+    "parquet_delisting_dates": False,
+
+    # Identity-safe loading (Phase 0A, private-strategies-2#2). True = a symbol
+    # is a security key: parquet/merged load exactly the file of that name (no
+    # dated-file fallback, respelling or per-spell concatenation) and PIT
+    # rosters skip the undated PIT_TICKER_NORMALISATION successor aliases
+    # (CHK->EXE, UTX->RTX, ...). Members that then fail to resolve abort the run.
+    "identity_safe_loading": False,
+
     # Optional path to a JSON file of historically delisted symbols to merge
     # into the universe when include_delisted=True. Same format as nasdaq_100.json.
     # Relative paths resolve from tickers_to_scan/. Set to None to disable.
