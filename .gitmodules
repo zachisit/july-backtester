@@ -1,3 +1,6 @@
 [submodule "custom_strategies/private"]
 	path = custom_strategies/private
 	url = https://github.com/zachisit/july-backtester-private-strategies.git
+[submodule "custom_strategies/private2"]
+	path = custom_strategies/private2
+	url = https://github.com/zachisit/july-backtester-private-strategies-2.git
