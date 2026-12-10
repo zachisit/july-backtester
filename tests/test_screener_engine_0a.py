@@ -409,28 +409,37 @@ def _scale_run(n_sym, n_ses, seed=7):
     return dates, syms, op, cl, t, member, signals, events
 
 
-def _check_scale(policy, dates, syms, op, cl, t, member, signals, events):
-    r = simulate_target_weights(op, cl, t, syms, CASH, cost_bps={s: 15 for s in syms},
-                                settlement="immediate", initial_capital=1e6,
+def _check_scale(policy, dates, syms, op, cl, t, member, signals, events,
+                 settlement="immediate", bps=15.0, lag=3):
+    fee = bps / 10000
+    kw = {}
+    if settlement != "immediate":
+        # Hand-made T+lag calendar on the input sessions (no exchange calendar).
+        full = dates.append(pd.bdate_range(dates[-1] + pd.offsets.BDay(), periods=lag + 1))
+        kw["settle_map"] = {full[i]: full[i + lag] for i in range(len(dates))}
+    r = simulate_target_weights(op, cl, t, syms, CASH, cost_bps={s: bps for s in syms},
+                                settlement=settlement, initial_capital=1e6,
                                 rebalance_signal_dates=signals, eligible=member,
                                 pit_exit_policy=policy, allow_missing_prices=True,
-                                terminal_events=events)
+                                terminal_events=events, **kw)
     led = r.ledger
     assert np.isfinite(r.nav).all() and (r.nav > 0).all()
     # Allowed trade dates come from the INPUTS only (PR #574 audit: never
-    # from the fills being checked): the open after each decision close,
-    # terminal-event dates and, under force_exit, any open after a close at
-    # which some name was not a member.
+    # from the fills being checked): the open after each decision close and
+    # terminal-event dates; a forced exit is checked per sold symbol below.
     sched = {dates[dates.get_loc(d) + 1] for d in signals}
     allowed = sched | {dates[dates.searchsorted(ev.date)] for ev in events.values()}
-    nonmember = ~member.to_numpy()
-    forced_ok = {dates[i] for i in range(1, len(dates)) if nonmember[i - 1].any()}
     risk = r.fills[r.fills["Symbol"] != CASH]
+    forced = risk[risk["Reason"] == "pit_forced_exit"]
     if policy == "force_exit":
-        assert set(risk["Date"]) <= allowed | forced_ok
-        assert set(risk.loc[risk["Reason"] == "pit_forced_exit", "Date"]) <= forced_ok
+        # Round-2 review: each forced sale's OWN symbol was not a member at
+        # the decision close before it (not merely "some symbol was not").
+        for d, s, side in zip(forced["Date"], forced["Symbol"], forced["Side"]):
+            i = dates.get_loc(d)
+            assert side == "SELL" and i > 0 and not member.iloc[i - 1][s], (d, s)
+        assert set(risk.loc[risk["Reason"] != "pit_forced_exit", "Date"]) <= allowed
     else:
-        assert set(risk["Date"]) <= allowed
+        assert forced.empty and set(risk["Date"]) <= allowed
         assert (risk["Reason"] == "rebalance").all()
     assert set(risk.loc[risk["Reason"] == "rebalance", "Date"]) <= sched
     # Accounting: shares per symbol are exactly the signed fills, except a
@@ -438,32 +447,111 @@ def _check_scale(policy, dates, syms, op, cl, t, member, signals, events):
     signed = risk.assign(q=np.where(risk["Side"] == "BUY", risk["Shares"], -risk["Shares"]))
     flows = signed.pivot_table(index="Date", columns="Symbol", values="q", aggfunc="sum")
     flows = flows.reindex(index=dates, columns=syms).fillna(0.0)
-    expected = flows.cumsum()
+    held = flows.cumsum()                       # before any terminal settlement
+    expected = held.copy()
     for s, ev in events.items():
         expected.loc[expected.index >= ev.date, s] = 0.0
     shares = led[[f"{s}_shares" for s in syms]].set_axis(syms, axis=1)
     np.testing.assert_allclose(shares.to_numpy(), expected.to_numpy(), rtol=1e-9, atol=1e-6)
-    # Costs: the ledger's cost column is exactly the fills' 15 bp (CASH costs 0).
+    # Cash, rebuilt independently (round-2 review): capital + every fill's
+    # NetCash + each terminal event's consideration (shares held the session
+    # before x cash_per_share) must equal the ledger's settled cash plus
+    # receivables, every session. A wrong terminal credit cannot balance out.
+    terminal = pd.Series(0.0, index=dates)
+    for s, ev in events.items():
+        pos = dates.searchsorted(ev.date)
+        if pos < len(dates):
+            terminal.iloc[pos] += held[s].iloc[pos - 1] * ev.cash_per_share
+    net = r.fills.groupby("Date")["NetCash"].sum().reindex(dates).fillna(0.0)
+    rebuilt = 1e6 + (net + terminal).cumsum()
+    np.testing.assert_allclose((led["cash"] + led["unsettled"]).to_numpy(), rebuilt.to_numpy(),
+                               rtol=0, atol=1e-6)
+    # Costs: the ledger's cost column is exactly the fills' fee (CASH costs 0).
     assert led["cost"].sum() == pytest.approx(r.fills["Cost"].sum(), rel=1e-12)
     assert r.fills.loc[r.fills["Symbol"] != CASH, "Cost"].to_numpy() == pytest.approx(
-        .0015 * risk["Notional"].to_numpy(), rel=1e-12)
+        fee * risk["Notional"].to_numpy(), rel=1e-12)
     # NAV identity at every close.
     vals = led[[f"{s}_value" for s in syms + [CASH]]].sum(axis=1)
     np.testing.assert_allclose(led["nav"], vals + led["cash"] + led["unsettled"], rtol=1e-12)
     # Every PIT exit and terminal settlement is an event.
     assert (r.events["Event"] == "terminal_settlement").sum() == len(events)
-    assert (r.events["Event"] == "pit_forced_exit").sum() == (risk["Reason"] == "pit_forced_exit").sum()
+    assert (r.events["Event"] == "pit_forced_exit").sum() == len(forced)
+    if settlement == "gfv_aware":
+        # No share is sold while restricted: a sale never exceeds the shares
+        # held minus the restricted lots still locked on that date.
+        lots = r.restrictions
+        for d, s, n in zip(risk.loc[risk["Side"] == "SELL", "Date"],
+                           risk.loc[risk["Side"] == "SELL", "Symbol"],
+                           risk.loc[risk["Side"] == "SELL", "Shares"]):
+            i = dates.get_loc(d)
+            mine = lots[(lots["Symbol"] == s) & (lots["Date"] < d) & (lots["FreeDate"] > d)]
+            assert n <= held[s].iloc[i - 1] - mine["Shares"].sum() + 1e-6, (d, s)
+        assert not r.restrictions.empty
+    # Allocation (round-2 review #2, #3): at every scheduled open each
+    # tradable risk name holds its goal, clip(w x N, restricted floor, cap),
+    # N = post-open NAV; a forced exit's goal is its floor, a non-member is
+    # capped at its holding. Sales reach the goal exactly; purchases all reach
+    # the same fraction of their gap (one funding factor), and a factor below
+    # 1 only when no funding is left idle (cash sleeve, cash, receivables ~ 0).
+    prior = cl.ffill().shift(1)
+    mark = op.where(op.notna(), prior)
+    lots = r.restrictions
+    factors = []
+    for d in signals:
+        i = dates.get_loc(d) + 1
+        row, prev = led.iloc[i], led.iloc[i - 1]
+        q = row[[f"{s}_shares" for s in syms + [CASH]]].to_numpy()
+        m = mark.iloc[i][syms + [CASH]].fillna(0.0).to_numpy()
+        post = float((q * m).sum()) + row["cash"] + row["unsettled"]
+        f_open = []
+        for j, s in enumerate(syms):
+            if not np.isfinite(op.iat[i, j]) or (s in events and events[s].date <= dates[i]):
+                continue
+            px = op.iat[i, j]
+            was, now = prev[f"{s}_shares"] * px, q[j] * px
+            locked = lots[(lots["Symbol"] == s) & (lots["Date"] < dates[i])
+                          & (lots["FreeDate"] > dates[i])]["Shares"].sum()
+            floor = min(locked, prev[f"{s}_shares"]) * px
+            goal = 0.0 if (policy == "force_exit" and not member.at[d, s]) else t.at[d, s] * post
+            if not member.at[d, s]:
+                goal = min(goal, was)
+            goal = max(goal, floor)
+            if goal <= was + 1e-9 * post:
+                assert now == pytest.approx(goal, rel=1e-7, abs=1e-6), (d, s, "sell")
+            else:
+                f_open.append((now - was) / (goal - was))
+        if f_open:
+            assert max(f_open) - min(f_open) < 1e-7, (d, f_open)
+            if min(f_open) < 1 - 1e-7:
+                idle = row[f"{CASH}_value"] + row["cash"] + row["unsettled"]
+                assert idle < 1e-6 * post, (d, idle)
+            factors.extend(f_open)
+    r.funding_factors = factors
     return r
 
 
-@pytest.mark.parametrize("policy", ["hold_through", "force_exit"])
-def test_scale_hundreds_of_symbols_with_listings_and_terminations(policy):
+@pytest.mark.parametrize("policy,settlement,bps,lag", [
+    ("hold_through", "immediate", 15.0, 3),
+    ("force_exit", "immediate", 15.0, 3),
+    # gfv_aware with a settlement lag longer than the 63-session rebalance
+    # spacing: every rebalance meets restricted floors and limited funding.
+    ("force_exit", "gfv_aware", 15.0, 70),
+    ("hold_through", "gfv_aware", 15.0, 70),
+    ("hold_through", "immediate", 9000.0, 3),   # high fees: the solve converges
+])
+def test_scale_hundreds_of_symbols_with_listings_and_terminations(policy, settlement, bps, lag):
     """300 symbols x 260 sessions (about one year) in the default suite."""
-    _check_scale(policy, *_scale_run(300, 260))
+    r = _check_scale(policy, *_scale_run(300, 260), settlement=settlement, bps=bps, lag=lag)
+    if settlement == "gfv_aware":
+        # The scenario really is funding-limited (otherwise it tests nothing).
+        assert min(r.funding_factors) < 0.99
 
 
 @pytest.mark.slow
-@pytest.mark.parametrize("policy", ["hold_through", "force_exit"])
-def test_scale_500_symbols_by_2750_sessions(policy):
+@pytest.mark.parametrize("policy,settlement", [
+    ("hold_through", "immediate"), ("force_exit", "immediate"), ("force_exit", "gfv_aware"),
+])
+def test_scale_500_symbols_by_2750_sessions(policy, settlement):
     """The study's shape, 500 symbols x 2,750 sessions (about 11 years); slow."""
-    _check_scale(policy, *_scale_run(500, 2750))
+    _check_scale(policy, *_scale_run(500, 2750), settlement=settlement,
+                 lag=70 if settlement == "gfv_aware" else 3)
