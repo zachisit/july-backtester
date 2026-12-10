@@ -247,6 +247,56 @@ class TestAuditRenamesIdentitySafe:
                                        identity_safe=True)[0] == "ZZZ"
 
 
+class TestAuditDelistingAdapter:
+    """Audit #4 (truncated dated files) and #9 (stamp / corpus_end inputs)."""
+
+    END = "2008-06-30"
+
+    @pytest.fixture
+    def corpus(self, tmp_path):
+        from helpers.target_weight_portfolio import xnys_sessions
+        c = tmp_path / "corpus"
+        sessions = xnys_sessions("2008-03-03", self.END)
+        _write(c, "BSC-200805", sessions[sessions <= "2008-04-30"])      # May bars missing
+        _write(c, "OK-200805", sessions[sessions <= "2008-05-30"])
+        _write(c, "BAD-200813", sessions[sessions <= "2008-05-30"])      # month 13
+        _write(c, "LIVE", sessions)
+        return c
+
+    def test_truncated_dated_file_is_not_a_delisting_date(self, corpus):
+        on = get_delisting_dates(["BSC-200805", "OK-200805"], "parquet",
+                                 _cfg(corpus, parquet_delisting_dates=True))
+        assert on == {"OK-200805": "2008-05-30"}
+
+    def test_truncated_dated_file_is_reported_as_inconsistent(self, corpus):
+        from helpers.survivorship import PARQUET_STAMP_INCONSISTENT, parquet_delisting_report
+        rep = parquet_delisting_report(["BSC-200805", "OK-200805", "LIVE"], _cfg(corpus),
+                                       corpus_end=self.END)
+        assert rep["dates"] == {"OK-200805": "2008-05-30"}
+        bsc = rep["inconsistent"]["BSC-200805"]
+        assert bsc["status"] == PARQUET_STAMP_INCONSISTENT and bsc["is_terminal"] is False
+        assert bsc["terminal_date"] is None and bsc["last_bar"] == "2008-04-30"
+        assert bsc["stamp"] == "200805" and bsc["stamp_consistent"] is False
+        assert set(rep["inconsistent"]) == {"BSC-200805"}
+
+    def test_invalid_month_stamp_is_rejected(self, corpus):
+        from helpers.survivorship import PARQUET_INVALID_STAMP, parquet_delisting_report
+        rep = parquet_delisting_report(["BAD-200813"], _cfg(corpus), corpus_end=self.END)
+        assert rep["dates"] == {}
+        assert rep["inconsistent"]["BAD-200813"]["status"] == PARQUET_INVALID_STAMP
+        assert get_delisting_dates(["BAD-200813"], "parquet",
+                                   _cfg(corpus, parquet_delisting_dates=True)) == {}
+
+    def test_tz_aware_corpus_end_is_normalised(self, corpus):
+        syms = ["OK-200805", "LIVE"]
+        naive = parquet_delisting_records(syms, _cfg(corpus), corpus_end=self.END)
+        aware = parquet_delisting_records(syms, _cfg(corpus), corpus_end=pd.Timestamp(self.END, tz="UTC"))
+        assert aware == naive
+        ny = parquet_delisting_records(syms, _cfg(corpus),
+                                       corpus_end=pd.Timestamp("2008-06-30 20:00", tz="America/New_York"))
+        assert ny == naive
+
+
 class TestAuditConfigFlags:
     """Audit #10: the two flags must be real booleans."""
 

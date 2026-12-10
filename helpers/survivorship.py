@@ -180,6 +180,29 @@ PARQUET_ACTIVE = "active"            # bars run to the corpus end
 PARQUET_DATA_ENDED = "data_ended"    # live (bare) file that stops early: stale/missing, NOT a delisting
 PARQUET_MISSING = "missing_file"     # no file named exactly this security key
 PARQUET_EMPTY = "empty"              # file exists but has no bars
+#: Dated file whose last bar is not in its YYYYMM month (e.g. a truncated
+#: ``BSC-200805`` ending 2008-04-30). The stamp says the security ended; the
+#: file does not say when, so no terminal date is returned (PR #574 audit #4).
+PARQUET_STAMP_INCONSISTENT = "stamp_inconsistent"
+#: ``TICKER-YYYYMM`` whose YYYYMM is not a calendar month (``-200813``).
+PARQUET_INVALID_STAMP = "invalid_stamp"
+#: Statuses that need correction or authoritative metadata before use.
+PARQUET_INCONSISTENT_STATUSES = (PARQUET_STAMP_INCONSISTENT, PARQUET_INVALID_STAMP)
+
+
+def _valid_stamp(stamp: str) -> bool:
+    """True if *stamp* is a real ``YYYYMM`` month (1800-2199, month 1-12)."""
+    return (len(stamp) == 6 and stamp.isdigit() and 1800 <= int(stamp[:4]) <= 2199
+            and 1 <= int(stamp[4:]) <= 12)
+
+
+def _naive_day(value) -> pd.Timestamp:
+    """A date as a tz-naive midnight Timestamp. A tz-aware value is taken in
+    its own zone's calendar day (``2008-06-30 20:00-04:00`` is 2008-06-30)."""
+    ts = pd.Timestamp(value)
+    if ts.tz is not None:
+        ts = ts.tz_localize(None)
+    return ts.normalize()
 
 
 def parquet_delisting_records(symbols: list[str], config: dict, *,
@@ -210,13 +233,23 @@ def parquet_delisting_records(symbols: list[str], config: dict, *,
     -------
     ``{symbol: record}`` with keys ``status`` (one of the ``PARQUET_*``
     values), ``is_terminal`` (True only for ``delisted``), ``terminal_date``
-    (the dated file's last bar, ``YYYY-MM-DD``; else None), ``stamp``
-    (``YYYYMM`` or None), ``stamp_consistent`` (last bar falls in the stamp
-    month; None for bare files), ``first_bar``, ``last_bar``,
+    (the dated file's last bar, ``YYYY-MM-DD``, only when that bar falls in
+    the stamp month; else None), ``stamp`` (``YYYYMM`` or None),
+    ``stamp_consistent`` (last bar falls in the stamp month; None for bare
+    files and invalid stamps), ``first_bar``, ``last_bar``,
     ``sessions_after_last_bar`` (XNYS sessions from the last bar to
     ``corpus_end``), ``gap_sessions`` / ``max_gap_sessions`` (XNYS sessions
     with no bar between the first and last bar, total and longest run) and
     ``file``.
+
+    A dated file is ``delisted`` only if its stamp is a real calendar month
+    and its last bar falls in that month. A last bar in another month (a
+    truncated file, PR #574 audit #4) is ``stamp_inconsistent`` and an
+    impossible stamp (``-200813``, audit #9) is ``invalid_stamp``: neither is
+    terminal nor carries a terminal date, because the file's last bar is then
+    not evidence of when the security ended. See
+    :func:`parquet_delisting_report`. A tz-aware ``corpus_end`` is taken as
+    its own calendar day.
     """
     import os
 
@@ -253,7 +286,7 @@ def parquet_delisting_records(symbols: list[str], config: dict, *,
         record["last_bar"] = str(idx[-1].date())
     if not loaded:
         return out
-    end = (pd.Timestamp(corpus_end).normalize() if corpus_end is not None
+    end = (_naive_day(corpus_end) if corpus_end is not None
            else max(idx[-1] for idx, _ in loaded.values()))
     first = min(idx[0] for idx, _ in loaded.values())
     sessions = xnys_sessions(first, max(end, first))
@@ -269,11 +302,16 @@ def parquet_delisting_records(symbols: list[str], config: dict, *,
         record["max_gap_sessions"] = int(longest)
         after = int(((sessions > idx[-1]) & (sessions <= end)).sum())
         record["sessions_after_last_bar"] = after
-        if stamp is not None:
-            record["status"] = PARQUET_DELISTED
-            record["is_terminal"] = True
-            record["terminal_date"] = str(idx[-1].date())
+        if stamp is not None and not _valid_stamp(stamp):
+            record["status"] = PARQUET_INVALID_STAMP
+        elif stamp is not None:
             record["stamp_consistent"] = idx[-1].strftime("%Y%m") == stamp
+            if record["stamp_consistent"]:
+                record["status"] = PARQUET_DELISTED
+                record["is_terminal"] = True
+                record["terminal_date"] = str(idx[-1].date())
+            else:
+                record["status"] = PARQUET_STAMP_INCONSISTENT
         elif after > stale_after_sessions:
             record["status"] = PARQUET_DATA_ENDED
         else:
@@ -281,26 +319,56 @@ def parquet_delisting_records(symbols: list[str], config: dict, *,
     return out
 
 
+def parquet_delisting_report(symbols: list[str], config: dict, *, corpus_end=None,
+                             stale_after_sessions: int = 5) -> dict:
+    """Delisting dates plus the records that cannot give one (Phase 0A).
+
+    Returns ``{"dates": {symbol: "YYYY-MM-DD"}, "inconsistent": {symbol:
+    record}, "data_ended": {symbol: record}, "records": {symbol: record}}``.
+    ``dates`` is exactly what ``get_delisting_dates(..., "parquet")`` returns
+    (consistent dated files only). ``inconsistent`` holds dated files whose
+    last bar is outside their stamp month or whose stamp is not a calendar
+    month (PR #574 audit #4, #9): the security ended, but the corpus does not
+    say when, so they need a correction or authoritative metadata.
+    ``data_ended`` holds live files that stop early (never delistings).
+    """
+    records = parquet_delisting_records(symbols, config, corpus_end=corpus_end,
+                                        stale_after_sessions=stale_after_sessions)
+    return {
+        "dates": {s: r["terminal_date"] for s, r in records.items() if r["is_terminal"]},
+        "inconsistent": {s: r for s, r in records.items()
+                         if r["status"] in PARQUET_INCONSISTENT_STATUSES},
+        "data_ended": {s: r for s, r in records.items() if r["status"] == PARQUET_DATA_ENDED},
+        "records": records,
+    }
+
+
 def _get_delisting_dates_parquet(symbols: list[str], config: dict) -> dict[str, str]:
-    """``{symbol: last bar}`` for dated (delisted) parquet files only.
+    """``{symbol: last bar}`` for consistent dated (delisted) parquet files only.
 
     Bare files that stop early are logged, not returned: missing bars are not a
-    delisting (see :func:`parquet_delisting_records`).
+    delisting. Dated files with an impossible stamp or a last bar outside the
+    stamp month are logged and NOT returned (no premature delisting date); see
+    :func:`parquet_delisting_report` for the structured list.
     """
-    records = parquet_delisting_records(symbols, config)
-    ended = sorted(s for s, r in records.items() if r["status"] == PARQUET_DATA_ENDED)
+    report = parquet_delisting_report(symbols, config)
+    records = report["records"]
+    ended = sorted(report["data_ended"])
     if ended:
         logger.warning(
             f"[WARNING] {len(ended)} live parquet file(s) stop before the corpus end without "
             f"a delisting record (stale or missing bars, NOT treated as delisted): {ended[:20]}"
         )
-    short = sorted(s for s, r in records.items() if r["stamp_consistent"] is False)
-    if short:
+    bad = sorted(report["inconsistent"])
+    if bad:
+        detail = [f"{s} ({records[s]['status']}, last bar {records[s]['last_bar']})" for s in bad[:20]]
         logger.warning(
-            f"[WARNING] {len(short)} delisted file(s) end before their YYYYMM stamp month "
-            f"(bars missing at the end); their last bar is used as the delisting date: {short[:20]}"
+            f"[WARNING] {len(bad)} dated parquet file(s) have an invalid YYYYMM stamp or a last "
+            f"bar outside the stamp month. They are NOT given a delisting date (the file's last "
+            f"bar is not evidence of when the security ended); correct them or supply the date "
+            f"(survivorship.parquet_delisting_report): {detail}"
         )
-    return {s: r["terminal_date"] for s, r in records.items() if r["is_terminal"]}
+    return dict(report["dates"])
 
 
 def adjust_for_survivorship(
