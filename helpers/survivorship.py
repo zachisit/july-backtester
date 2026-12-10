@@ -53,6 +53,10 @@ def get_delisting_dates(symbols: list[str], data_provider: str, config: dict) ->
         return _get_delisting_dates_norgate(symbols, config)
     elif data_provider == "polygon":
         return _get_delisting_dates_polygon(symbols, config)
+    elif data_provider == "parquet" and config.get("parquet_delisting_dates", False):
+        # Opt-in (Phase 0A, private-strategies-2#2): default keeps the
+        # "unknown provider" path below, so existing parquet runs are unchanged.
+        return _get_delisting_dates_parquet(symbols, config)
     elif data_provider in ("yahoo", "csv"):
         logger.warning(
             f"[WARNING] Data provider '{data_provider}' does not support delisting "
@@ -162,6 +166,135 @@ def _get_delisting_dates_polygon(symbols: list[str], config: dict) -> dict[str, 
             continue
 
     return delisting_dates
+
+
+#: ``parquet_delisting_records`` status values.
+PARQUET_DELISTED = "delisted"        # dated TICKER-YYYYMM file: a real terminal date
+PARQUET_ACTIVE = "active"            # bars run to the corpus end
+PARQUET_DATA_ENDED = "data_ended"    # live (bare) file that stops early: stale/missing, NOT a delisting
+PARQUET_MISSING = "missing_file"     # no file named exactly this security key
+PARQUET_EMPTY = "empty"              # file exists but has no bars
+
+
+def parquet_delisting_records(symbols: list[str], config: dict, *,
+                              corpus_end=None, stale_after_sessions: int = 5) -> dict[str, dict]:
+    """Terminal-date audit of parquet security keys (Phase 0A, private-strategies-2#2).
+
+    The Norgate-derived corpus names a delisted security ``TICKER-YYYYMM``
+    ("held this ticker until YYYYMM"); a live security is a bare ``TICKER``
+    file. Only the dated file is evidence that the security **ended**. A bare
+    file whose bars stop before the corpus end is stale or truncated data, and
+    a gap inside a file is missing bars. Neither is a terminal event, and this
+    adapter never reports one as such.
+
+    Each symbol is loaded by its exact file name (no dated-file fallback or
+    respelling, see ``services.parquet_service.find_parquet_identity_safe``),
+    so a bare ``CB`` is the live file only and ``CB-201601`` is Chubb Corp.
+
+    Parameters
+    ----------
+    symbols : security keys (``"AAPL"``, ``"BSC-200805"``).
+    config : CONFIG (``parquet_data_dir``).
+    corpus_end : last session of the corpus. Default: the latest bar among
+        the requested files (pass it explicitly when auditing a few names).
+    stale_after_sessions : a bare file ending more than this many XNYS
+        sessions before ``corpus_end`` is ``data_ended``.
+
+    Returns
+    -------
+    ``{symbol: record}`` with keys ``status`` (one of the ``PARQUET_*``
+    values), ``is_terminal`` (True only for ``delisted``), ``terminal_date``
+    (the dated file's last bar, ``YYYY-MM-DD``; else None), ``stamp``
+    (``YYYYMM`` or None), ``stamp_consistent`` (last bar falls in the stamp
+    month; None for bare files), ``first_bar``, ``last_bar``,
+    ``sessions_after_last_bar`` (XNYS sessions from the last bar to
+    ``corpus_end``), ``gap_sessions`` / ``max_gap_sessions`` (XNYS sessions
+    with no bar between the first and last bar, total and longest run) and
+    ``file``.
+    """
+    import os
+
+    from helpers.rule_based_universe import parse_security, resolve_parquet_dir
+    from helpers.target_weight_portfolio import xnys_sessions
+    from services.parquet_service import find_parquet_identity_safe
+
+    parquet_dir = resolve_parquet_dir(config)
+    loaded: dict[str, tuple] = {}
+    out: dict[str, dict] = {}
+    for symbol in symbols:
+        _, stamp = parse_security(str(symbol))
+        record = {"status": PARQUET_MISSING, "is_terminal": False, "terminal_date": None,
+                  "stamp": stamp, "stamp_consistent": None, "first_bar": None,
+                  "last_bar": None, "sessions_after_last_bar": None, "gap_sessions": None,
+                  "max_gap_sessions": None, "file": None}
+        out[symbol] = record
+        path = find_parquet_identity_safe(str(symbol), parquet_dir)
+        if path is None:
+            continue
+        record["file"] = os.path.basename(path)
+        frame = pd.read_parquet(path)
+        close = next((c for c in frame.columns if str(c).lower() == "close"), None)
+        idx = frame.index if close is None else frame[close].dropna().index
+        idx = pd.DatetimeIndex(idx)
+        if idx.tz is not None:
+            idx = idx.tz_convert("UTC").tz_localize(None)
+        idx = idx.normalize().unique().sort_values()
+        if idx.empty:
+            record["status"] = PARQUET_EMPTY
+            continue
+        loaded[symbol] = (idx, stamp)
+        record["first_bar"] = str(idx[0].date())
+        record["last_bar"] = str(idx[-1].date())
+    if not loaded:
+        return out
+    end = (pd.Timestamp(corpus_end).normalize() if corpus_end is not None
+           else max(idx[-1] for idx, _ in loaded.values()))
+    first = min(idx[0] for idx, _ in loaded.values())
+    sessions = xnys_sessions(first, max(end, first))
+    for symbol, (idx, stamp) in loaded.items():
+        record = out[symbol]
+        inside = sessions[(sessions >= idx[0]) & (sessions <= idx[-1])]
+        missing = ~inside.isin(idx)
+        record["gap_sessions"] = int(missing.sum())
+        longest = run = 0
+        for m in missing:
+            run = run + 1 if m else 0
+            longest = max(longest, run)
+        record["max_gap_sessions"] = int(longest)
+        after = int(((sessions > idx[-1]) & (sessions <= end)).sum())
+        record["sessions_after_last_bar"] = after
+        if stamp is not None:
+            record["status"] = PARQUET_DELISTED
+            record["is_terminal"] = True
+            record["terminal_date"] = str(idx[-1].date())
+            record["stamp_consistent"] = idx[-1].strftime("%Y%m") == stamp
+        elif after > stale_after_sessions:
+            record["status"] = PARQUET_DATA_ENDED
+        else:
+            record["status"] = PARQUET_ACTIVE
+    return out
+
+
+def _get_delisting_dates_parquet(symbols: list[str], config: dict) -> dict[str, str]:
+    """``{symbol: last bar}`` for dated (delisted) parquet files only.
+
+    Bare files that stop early are logged, not returned: missing bars are not a
+    delisting (see :func:`parquet_delisting_records`).
+    """
+    records = parquet_delisting_records(symbols, config)
+    ended = sorted(s for s, r in records.items() if r["status"] == PARQUET_DATA_ENDED)
+    if ended:
+        logger.warning(
+            f"[WARNING] {len(ended)} live parquet file(s) stop before the corpus end without "
+            f"a delisting record (stale or missing bars, NOT treated as delisted): {ended[:20]}"
+        )
+    short = sorted(s for s, r in records.items() if r["stamp_consistent"] is False)
+    if short:
+        logger.warning(
+            f"[WARNING] {len(short)} delisted file(s) end before their YYYYMM stamp month "
+            f"(bars missing at the end); their last bar is used as the delisting date: {short[:20]}"
+        )
+    return {s: r["terminal_date"] for s, r in records.items() if r["is_terminal"]}
 
 
 def adjust_for_survivorship(
