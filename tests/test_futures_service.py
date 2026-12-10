@@ -57,6 +57,29 @@ class TestApiKey:
             fs.get_price_data("ESM6", "2023-01-01", "2023-02-01", _CFG)
 
 
+@pytest.mark.parametrize("start", ["2026-12-01", "2026-12-1"])
+@pytest.mark.parametrize("end, upper", [
+    ("2026-12-02", {"window_start.lt": "2026-12-03"}),
+    ("2026-12-2", {"window_start.lt": "2026-12-03"}),
+    ("2026-12- 2", {"window_start.lt": "2026-12-03"}),
+    ("2026-12-03", {"window_start.lt": "2026-12-04"}),
+    ("2026-12-31", {"window_start.lt": "2027-01-01"}),
+    ("2028-2-29", {"window_start.lt": "2028-03-01"}),
+    (pd.Timestamp("2026-12-02 19:30-05:00"), {"window_start.lt": "2026-12-04"}),
+    (None, {}),
+    ("9999-12-31", {}),
+    (1796691600000000001, {"window_start.lte": "1796691600000000001"}),
+    ("1796691600000000001", {"window_start.lte": "1796691600000000001"}),
+])
+def test_polygon_futures_window_bounds(monkeypatch, start, end, upper):
+    monkeypatch.setenv("POLYGON_API_KEY", "k")
+    with patch.object(fs.requests, "get", return_value=_resp([])) as get:
+        fs.get_price_data("ESZ6", start, end, {"timeframe": "H"})
+    params = get.call_args.kwargs["params"]
+    bounds = {k: v for k, v in params.items() if k.startswith("window_start")}
+    assert bounds == {"window_start.gte": "2026-12-01", **upper}
+
+
 class TestParsing:
     def test_nanosecond_epoch_and_settlement_price(self, monkeypatch):
         monkeypatch.setenv("POLYGON_API_KEY", "k")

@@ -27,9 +27,14 @@ from __future__ import annotations
 
 import logging
 import os
+import re
+from datetime import datetime
+from numbers import Integral
 
 import pandas as pd
 import requests
+
+from ._date_range import exclusive_utc_end
 
 logger = logging.getLogger(__name__)
 
@@ -114,6 +119,14 @@ def _bars_to_frame(rows: list[dict]) -> pd.DataFrame | None:
     return df
 
 
+def _cli_date(value):
+    """Parse the CLI's date spellings and preserve other Polygon inputs."""
+    try:
+        return datetime.strptime(value, "%Y-%m-%d").date()
+    except (TypeError, ValueError):
+        return value
+
+
 def get_price_data(symbol, start_date, end_date, config):
     """Fetch OHLCV bars for a single futures contract month from Polygon.
 
@@ -124,11 +137,25 @@ def get_price_data(symbol, start_date, end_date, config):
     params = {
         "apiKey": _api_key(),
         "resolution": _resolution(config),
-        "window_start.gte": str(start_date),
-        "window_start.lte": str(end_date),
+        "window_start.gte": str(_cli_date(start_date)),
         "order": "asc",
         "limit": _LIMIT,
     }
+    end = _cli_date(end_date)
+    if isinstance(end, (str, Integral)) and re.fullmatch(r"[+-]?[0-9]+", str(end)):
+        params["window_start.lte"] = str(end)  # An exact Unix nanosecond bound.
+    elif end is not None:
+        try:
+            stamp = pd.Timestamp(end)
+            if pd.isna(stamp):
+                raise ValueError("missing end date")
+            cutoff = exclusive_utc_end(stamp)
+        except (TypeError, ValueError, OverflowError) as exc:
+            logger.warning("Invalid futures end date for '%s': %s", symbol, exc)
+            return None
+        if cutoff is not None and cutoff <= pd.Timestamp.max.tz_localize("UTC"):
+            params["window_start.lt"] = cutoff.date().isoformat()
+
     try:
         rows = _paginate(url, params)
     except requests.exceptions.RequestException as e:
