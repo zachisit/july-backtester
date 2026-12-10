@@ -157,11 +157,31 @@ Supporting pieces:
   shares is a receivable due on that free date; cash for unrestricted shares
   settles at once. `settled_only` / `immediate` hold no restricted lots.
 - **Cost solve under constraints:** with any of these options, a rebalance's
-  post-cost NAV is solved on the basket that will actually trade (forced
-  exits, no-price holds and blocked buys applied; the freed weight stays in the
-  cash sleeve and that trade is charged at the sleeve's rate). Example: $1,000,
-  A = B = 50%, B ineligible, 15 bp on A, free cash sleeve:
-  `A = 0.5 x (1000 - 0.0015 A) = $499.625281`.
+  post-cost NAV `N` is solved on the basket that will actually trade. Each
+  risk name's value after the open is `clip(w x N, floor, cap)`: the floor is
+  its gfv-restricted shares (they cannot be sold before their free date), the
+  cap is its holding when it is ineligible or terminated, a forced exit goes
+  to its floor, and a name with no Open stays where it is. Purchases are
+  limited to what the settlement mode can fund at that open (`immediate`:
+  settled cash + sale proceeds + selling the cash sleeve; `gfv_aware`: also
+  receivables, with the shares restricted; `settled_only`: settled cash only).
+  A shortfall scales every purchase by the same factor (no first-come
+  priority). The cash-sleeve trade is derived from those executable trades:
+  under `immediate` / `gfv_aware` the sleeve is sold only to fund purchases;
+  under `settled_only` it is sold down to its residual target, so the cash
+  settles for a later open. Every trade, the sleeve's included, pays its own
+  rate. `N = before - cost(N)` is solved by bisection on `[0, before]`; the
+  residual must be within `1e-9 x before`, otherwise `SolverConvergenceError`
+  is raised (no unconverged allocation is ever traded). Examples (flat
+  prices, free cash sleeve):
+  - $1,000, A = B = 50%, B ineligible, 15 bp on A:
+    `A = 0.5 x (1000 - 0.0015 A) = $499.625281`.
+  - `gfv_aware`, T+3: A = 50% bought 01-09 (restricted to 01-12); 01-10
+    target A = 0%, B = 25%. A stays $500, B is bought for $250 by selling
+    $250 of the cash sleeve (B restricted to that sale's settlement), cash
+    sleeve $250.
+  - 9,900 bps on A and B, targets 90% / 10%: `N = 1000 / 1.99 = $502.512563`
+    with weights exactly 90% / 10%.
 - **Exhausted account:** NAV 0 at an open (e.g. a zero-recovery event on the
   whole book) stops all trading for the rest of the run. `return` is -1 on the
   session NAV reaches 0 and 0 afterwards; exposure, weights, turnover, cost and
@@ -170,11 +190,45 @@ Supporting pieces:
   included; one-way turnover is computed from `fills`.
 
 Fixtures with hand-computed expectations: `tests/test_screener_engine_0a.py`
-and `tests/test_screener_engine_0a_audit.py` (the PR #574 audit regressions).
-The scale test runs 300 symbols x 260 sessions in the default suite; a `slow`
-variant runs 500 x 2,750. Default-path parity with the pre-0A engine is
+and `tests/test_screener_engine_0a_audit.py` (the PR #574 audit and round-2
+regressions). The scale test runs 300 symbols x 260 sessions in the default
+suite (`immediate` at 15 bp under both PIT policies, `gfv_aware` with a
+70-session lag so restrictions span every rebalance, and 9,000 bps); a `slow`
+variant runs 500 x 2,750. It rebuilds cash + receivables each session from
+the fills and each terminal event's cash consideration, checks every forced
+sale against its own symbol's membership, and checks each scheduled open's
+allocation (exact sales to the bounded goal, one funding factor for
+purchases, no idle funding when it is below 1). Default-path parity with the pre-0A engine is
 `tests/test_target_weight_default_parity_0a.py` (240 seeded runs against a
 frozen copy of `origin/main`'s engine, `check_exact=True`).
+
+### Delisting dates from the parquet corpus
+
+`config["parquet_delisting_dates"] = True` makes
+`get_delisting_dates(..., "parquet")` audit the requested security keys
+(`helpers/survivorship.py`, `parquet_delisting_report()` for the structured
+form). Semantics (PR #574 round-2):
+
+- A dated `TICKER-YYYYMM` file means the security **terminated**; it does not
+  say **when**. A file truncated inside its stamp month (`BSC-200805` ending
+  2008-05-01) looks exactly like a complete one, so the last bar is never used
+  as the date and no other date (month end, etc.) is inferred. Such a file is
+  `terminal_date_unverified`: `is_terminal=True`, `terminal_date=None`,
+  `last_bar` informational, listed in the report's `"unverified"`.
+- A date is returned only when **authoritative metadata** confirms it:
+  `config["parquet_terminal_dates"]` (or the `terminal_dates=` argument), a
+  `{security_key: date}` mapping or a `.json` / `.csv` file
+  (`security_key`, `terminal_date`), read by `load_terminal_dates()`. This is
+  the hook for the Phase 0B terminal-event ledger. The file must agree: last
+  bar on or before the date, at most `stale_after_sessions` (5) XNYS sessions
+  before it, and (dated files) in the stamp month. Otherwise the record is
+  `terminal_date_conflict` (in `"inconsistent"`) and gets no date.
+- A bare file that stops early is `data_ended` (stale or missing bars), never
+  a delisting. An impossible stamp is `invalid_stamp`; a dated file whose last
+  bar is outside its stamp month is `stamp_inconsistent`.
+- Until the ledger exists, `get_delisting_dates(..., "parquet")` therefore
+  returns `{}` for dated files and logs the unverified ones. With the flag off
+  (the default) parquet runs are unchanged.
 
 ## Config / CLI
 
