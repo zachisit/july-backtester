@@ -133,8 +133,8 @@ off the engine is byte-for-byte the band engine above.
 |---|---|
 | `rebalance_signal_dates=[...]` | Explicit calendar of **decision closes** (non-sessions snap to the prior session). The book is re-formed at the next open, and only then; band and product entry/exit triggers are off. Every position, retained ones included, is reset to its target. |
 | `eligible=<bool DataFrame>` + `pit_exit_policy` | PIT membership at each close. A non-member cannot be bought or topped up at the next open (capped at the holding; the freed weight stays in the cash sleeve). `"hold_through"`: a held name that leaves is kept until a rebalance, where the strategy's target applies (it can be kept or cut, never increased). `"force_exit"`: it is sold in full at the next open, on or off schedule (`Reason="pit_forced_exit"`). Needs `rebalance_signal_dates`. |
-| `allow_missing_prices=True` | Risk symbols may have NaN prices (not yet listed, ended, gaps). No Open = no trade that session (held: marked at last close; unheld: weight stays in the cash sleeve). A held symbol whose data has **ended** must be settled by a terminal event, else `MissingTerminalEvent`. Needs `rebalance_signal_dates`. |
-| `terminal_events={sym: TerminalEvent(date, cash_per_share, successor, ratio)}` | At the first session on/after `date`, held shares become settled cash and/or successor shares, at no trading cost. Covers cash deals, stock deals, mixed deals and zero-recovery bankruptcies. The security can never be bought again. |
+| `allow_missing_prices=True` | Risk symbols may have NaN prices (not yet listed, ended, gaps). A bar is all or nothing: Open and Close must both be given or both be NaN, and an unpaired bar raises `ValueError`, so a holding is never marked at zero. No bar = no trade that session (held: marked at last close; unheld: weight stays in the cash sleeve). A held symbol whose data has **ended** must be settled by a terminal event, else `MissingTerminalEvent`. Needs `rebalance_signal_dates`. |
+| `terminal_events={sym: TerminalEvent(date, cash_per_share, successor, ratio)}` | At the first session on/after `date`, held shares become cash and/or successor shares, at no trading cost. Covers cash deals, stock deals, mixed deals and zero-recovery bankruptcies. The security can never be bought again. Events run in dependency order (predecessors first, never dict order); shares converted into an already-settled successor take that successor's own terms; successor cycles raise. |
 
 Supporting pieces:
 
@@ -146,12 +146,35 @@ Supporting pieces:
   no per-share commission). Use a constant-price `CASH` column (price 1.0,
   cost 0) as the cash sleeve, and `settlement="immediate"` unless the study
   models a cash account.
-- `result.events` logs terminal settlements, forced exits (and deferrals when
-  there is no Open), and blocked buys.
+- `result.events` logs terminal settlements (and pass-throughs of a chain),
+  forced exits (`pit_forced_exit`, also a fill with that `Reason`), deferred
+  forced exits (no Open, or gfv-restricted shares), blocked buys and
+  `account_exhausted`.
+- **Restricted lots through terminal events** (`settlement="gfv_aware"`): a
+  lot bought with unsettled proceeds becomes a successor lot of
+  `shares x ratio` with the same free date (kept alongside the successor's own
+  lots, and listed in `result.restrictions`); the cash paid for restricted
+  shares is a receivable due on that free date; cash for unrestricted shares
+  settles at once. `settled_only` / `immediate` hold no restricted lots.
+- **Cost solve under constraints:** with any of these options, a rebalance's
+  post-cost NAV is solved on the basket that will actually trade (forced
+  exits, no-price holds and blocked buys applied; the freed weight stays in the
+  cash sleeve and that trade is charged at the sleeve's rate). Example: $1,000,
+  A = B = 50%, B ineligible, 15 bp on A, free cash sleeve:
+  `A = 0.5 x (1000 - 0.0015 A) = $499.625281`.
+- **Exhausted account:** NAV 0 at an open (e.g. a zero-recovery event on the
+  whole book) stops all trading for the rest of the run. `return` is -1 on the
+  session NAV reaches 0 and 0 afterwards; exposure, weights, turnover, cost and
+  `unsettled_weight` are 0; no NaN/inf; one `account_exhausted` event.
 - The ledger's `turnover` is two-way (buys + sells) / NAV, cash-sleeve trades
   included; one-way turnover is computed from `fills`.
 
-Fixtures with hand-computed expectations: `tests/test_screener_engine_0a.py`.
+Fixtures with hand-computed expectations: `tests/test_screener_engine_0a.py`
+and `tests/test_screener_engine_0a_audit.py` (the PR #574 audit regressions).
+The scale test runs 300 symbols x 260 sessions in the default suite; a `slow`
+variant runs 500 x 2,750. Default-path parity with the pre-0A engine is
+`tests/test_target_weight_default_parity_0a.py` (240 seeded runs against a
+frozen copy of `origin/main`'s engine, `check_exact=True`).
 
 ## Config / CLI
 

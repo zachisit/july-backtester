@@ -126,6 +126,30 @@ class TerminalEvent:
 
     ``successor`` must be another risk symbol of the run, with a usable price
     on the settlement session (so NAV can mark the new shares).
+
+    **Chains** (PR #574 audit #5). Events are applied in dependency order
+    (predecessors first, ties by ``risk_symbols`` order), never in dict order.
+    Shares converted into a successor that has already settled (earlier, or
+    earlier in the same session) are settled at once on the successor's own
+    terms (logged as ``terminal_settlement_passthrough``). A successor cycle
+    (``A -> B`` and ``B -> A``) raises ``ValueError``.
+
+    **Restricted shares** (``settlement="gfv_aware"``, audit #1). A lot bought
+    with unsettled proceeds keeps its restriction through the event:
+
+    * stock: it becomes a successor lot of ``shares x ratio`` with the same
+      free date, added to any restrictions the successor already has (and
+      logged in ``result.restrictions``);
+    * cash: the cash paid for restricted shares is a receivable due on the
+      lot's free date, not settled cash (the conservative reading: money that
+      paid for shares bought on credit is not free before that credit
+      settles); cash for unrestricted shares settles at once;
+    * mixed: both of the above.
+
+    ``settled_only`` and ``immediate`` accounts never hold restricted lots, so
+    their consideration is settled cash and freely sellable successor shares.
+    A zero-recovery event on the whole book exhausts the account (see
+    ``simulate_target_weights``).
     """
 
     date: object
@@ -150,9 +174,13 @@ class TargetWeightResult:
     #: shares bought with unsettled proceeds that may not be sold before FreeDate.
     restrictions: pd.DataFrame = field(default_factory=lambda: pd.DataFrame(
         columns=["Date", "Symbol", "Shares", "FreeDate"]))
-    #: Phase 0A options only (empty otherwise): one row per terminal-event
-    #: settlement, PIT forced exit, deferred forced exit and blocked buy
-    #: (Date, Symbol, Event, Detail).
+    #: Phase 0A options only (empty otherwise), (Date, Symbol, Event, Detail).
+    #: Event is one of ``terminal_settlement``,
+    #: ``terminal_settlement_passthrough``, ``pit_forced_exit`` (a forced
+    #: sale; it is also a fill with ``Reason="pit_forced_exit"``),
+    #: ``forced_exit_deferred`` (no Open, or gfv-restricted shares),
+    #: ``trade_blocked_no_price``, ``buy_blocked_ineligible``,
+    #: ``buy_blocked_terminated`` and ``account_exhausted``.
     events: pd.DataFrame = field(default_factory=lambda: pd.DataFrame(
         columns=["Date", "Symbol", "Event", "Detail"]))
 
@@ -254,6 +282,15 @@ def _validate_inputs(opens, closes, targets, risk_symbols, cash_symbol, allow_mi
             if np.isinf(arr).any() or (arr[given] <= 0).any() or not given[:, -1].all():
                 raise ValueError("allow_missing_prices: prices must be NaN (no bar) or finite and "
                                  "positive, and the cash sleeve must have a price on every session")
+        # A bar is all or nothing (PR #574 audit #2): an Open without a Close
+        # would leave a fresh holding with no closing mark, and a Close without
+        # an Open is a price nobody could trade at. Refuse rather than guess.
+        unpaired = np.isnan(op) != np.isnan(cl)
+        if unpaired.any():
+            rows, cols = np.nonzero(unpaired)
+            where = [f"{symbols[c]} {opens.index[r].date()}" for r, c in zip(rows[:10], cols[:10])]
+            raise ValueError(f"allow_missing_prices: Open and Close must be paired (both given or "
+                             f"both NaN); {int(unpaired.sum())} unpaired bar(s), e.g. {where}")
     elif not np.isfinite(op).all() or not np.isfinite(cl).all() or (op <= 0).any() or (cl <= 0).any():
         raise ValueError("Open/Close prices must be finite and positive on every session")
     missing = [s for s in risk_symbols if s not in targets.columns]
@@ -373,6 +410,38 @@ def _validate_terminal_events(events, risk_symbols) -> dict:
         out[sym] = TerminalEvent(date=date.normalize(), cash_per_share=cash,
                                  successor=ev.successor, ratio=ratio, note=ev.note)
     return out
+
+
+def _terminal_event_order(events: dict, risk_symbols) -> list:
+    """Symbols with an event, predecessors before their successors.
+
+    Kahn's algorithm on the ``symbol -> successor`` graph, ties broken by
+    *risk_symbols* order, so the result never depends on the dict's insertion
+    order (PR #574 audit #5). A cycle (``A -> B`` and ``B -> A``, on any dates)
+    has no consistent settlement and is refused.
+    """
+    import heapq
+    rank = {s: k for k, s in enumerate(risk_symbols)}
+    indegree = {s: 0 for s in events}
+    for ev in events.values():
+        if ev.successor in indegree:
+            indegree[ev.successor] += 1
+    ready = [(rank[s], s) for s, d in indegree.items() if d == 0]
+    heapq.heapify(ready)
+    order = []
+    while ready:
+        _, s = heapq.heappop(ready)
+        order.append(s)
+        nxt = events[s].successor
+        if nxt in indegree:
+            indegree[nxt] -= 1
+            if indegree[nxt] == 0:
+                heapq.heappush(ready, (rank[nxt], nxt))
+    if len(order) != len(events):
+        stuck = sorted((s for s in events if s not in order), key=rank.get)
+        raise ValueError(f"terminal_events successors form a cycle among {stuck}: a security "
+                         f"cannot (directly or through others) convert into itself")
+    return order
 
 
 def active_plus_sleeve_weights(selected, sleeve, slot_weight: float = 0.10,
@@ -505,16 +574,33 @@ def simulate_target_weights(
         next open, on or off schedule (``Reason="pit_forced_exit"``).
     allow_missing_prices : bool
         Risk symbols may have NaN Open/Close (not yet listed, data ended, or a
-        gap). A symbol with no Open cannot trade that session: a held one keeps
-        its shares (marked at its last close; a forced exit waits for the next
-        Open), an unheld one is not bought (its weight stays in the cash
-        sleeve). A held symbol whose data has **ended** (after its last bar)
-        must be settled by ``terminal_events``; otherwise
-        :class:`MissingTerminalEvent` is raised, because missing bars are not a
-        delisting.
+        gap). A bar is **all or nothing**: Open and Close must both be given or
+        both be NaN on every session, and an unpaired bar raises
+        ``ValueError`` (PR #574 audit #2), so every holding always has a
+        closing mark and "data ended" means the last complete bar. A symbol
+        with no bar cannot trade that session: a held one keeps its shares
+        (marked at its last close; a forced exit waits for the next Open), an
+        unheld one is not bought (its weight stays in the cash sleeve). A held
+        symbol whose data has **ended** (after its last bar) must be settled by
+        ``terminal_events``; otherwise :class:`MissingTerminalEvent` is
+        raised, because missing bars are not a delisting.
     terminal_events : dict, optional
         ``{symbol: TerminalEvent}``: settle a held security into cash and/or a
         successor at its effective date (see :class:`TerminalEvent`).
+
+    With any Phase 0A option, a rebalance's post-cost NAV is solved on the
+    basket that will actually trade: forced exits, no-price holds and blocked
+    buys are applied inside the solve, the weight they free stays in the cash
+    sleeve, and that cash-sleeve trade is charged at its own rate (PR #574
+    audit #6). The default band engine keeps its original solve.
+
+    **Exhausted account** (audit #8, Phase 0A options only): if NAV at an
+    open is zero (e.g. a zero-recovery terminal event on the whole book), the
+    account is exhausted for the rest of the run. Nothing trades; ``return``
+    is ``-1`` on the session NAV reaches zero and ``0`` afterwards; exposure,
+    weight, turnover, cost and ``unsettled_weight`` columns are ``0``;
+    ``rebalanced`` and the unfilled flags are False; and one
+    ``account_exhausted`` event is logged.
     """
     if settlement not in _SETTLEMENT_MODES:
         raise ValueError(f"settlement must be one of {_SETTLEMENT_MODES}, got {settlement!r}")
@@ -556,13 +642,16 @@ def simulate_target_weights(
                             len(dates) - 1 - np.argmax(has_close[::-1], axis=0), -1)
         sym_index = {s: j for j, s in enumerate(symbols)}
         event_at = {}   # session position -> [symbol index, ...] settling then
-        for sym, ev in events_in.items():
-            pos = int(dates.searchsorted(ev.date, side="left"))
+        # Predecessors first (audit #5): a same-session A -> B conversion lands
+        # in B before B's own event settles B.
+        for sym in _terminal_event_order(events_in, risk_symbols):
+            pos = int(dates.searchsorted(events_in[sym].date, side="left"))
             event_at.setdefault(pos, []).append(sym_index[sym])
         has_event = np.zeros(n_risk, dtype=bool)
         for sym in events_in:
             has_event[sym_index[sym]] = True
         terminated = np.zeros(n_risk, dtype=bool)
+        exhausted = False
     else:
         mark_op, mark_cl, tradable = op, cl, None
     event_log: list = []
@@ -622,25 +711,54 @@ def simulate_target_weights(
             for j in range(n_risk):
                 restricted[j] = [lot for lot in restricted[j] if lot[0] > date]
         if extended:
-            # Terminal events settle before anything else at this open.
+            # Terminal events settle before anything else at this open, in
+            # dependency order (predecessors first; audit #5).
             for j in event_at.get(i, ()):
                 ev = events_in[symbols[j]]
                 shares = q[j]
                 terminated[j] = True
-                if shares > 0:
-                    cash += shares * ev.cash_per_share
-                    if ev.successor is not None:
-                        s = sym_index[ev.successor]
+                # A position is (shares, gfv lots); lots are [free_date, shares].
+                work = [(j, shares, restricted[j] if gfv else [])]
+                q[j] = 0.0
+                if gfv:
+                    restricted[j] = []
+                while work:
+                    src, held, lots = work.pop()
+                    sev = events_in[symbols[src]]
+                    if held > 0 and sev.cash_per_share > 0:
+                        # Audit #1: consideration for shares that were paid with
+                        # still-unsettled proceeds is a receivable due on the
+                        # lot's free date; the rest is settled cash.
+                        locked = 0.0
+                        for free, lot_shares in lots:
+                            receivables.append([free, lot_shares * sev.cash_per_share])
+                            locked += lot_shares
+                        cash += (held - locked) * sev.cash_per_share
+                    if held > 0 and sev.successor is not None:
+                        s = sym_index[sev.successor]
+                        new_lots = [[free, lot_shares * sev.ratio] for free, lot_shares in lots]
+                        if terminated[s]:
+                            # Audit #5: the successor has already settled, so its
+                            # own terms apply to the shares it would receive.
+                            work.append((s, held * sev.ratio, new_lots))
+                            event_log.append({"Date": date, "Symbol": sev.successor,
+                                              "Event": "terminal_settlement_passthrough",
+                                              "Detail": f"shares={held * sev.ratio!r} from {symbols[src]}"})
+                            continue
                         if not mark_op[i, s] > 0:
-                            raise ValueError(f"{date.date()}: terminal event for {symbols[j]} "
-                                             f"needs a price for successor {ev.successor}")
-                        q[s] += shares * ev.ratio
-                    q[j] = 0.0
-                    if gfv:
-                        restricted[j] = []
+                            raise ValueError(f"{date.date()}: terminal event for {symbols[src]} "
+                                             f"needs a price for successor {sev.successor}")
+                        q[s] += held * sev.ratio
+                        # Audit #1: restricted lots convert into restricted
+                        # successor lots (shares x ratio, same free date),
+                        # alongside any restrictions the successor already has.
+                        restricted[s].extend(new_lots)
+                        lot_log.extend({"Date": date, "Symbol": sev.successor, "FreeDate": free,
+                                        "Shares": lot_shares} for free, lot_shares in new_lots)
                 event_log.append({"Date": date, "Symbol": symbols[j], "Event": "terminal_settlement",
                                   "Detail": (f"shares={shares!r} cash_per_share={ev.cash_per_share!r} "
                                              f"successor={ev.successor} ratio={ev.ratio!r} {ev.note}").strip()})
+            pending = sum(value for _, value in receivables)
             ended = (q[:n_risk] > 0) & (i > last_bar) & ~has_event
             if ended.any():
                 names = [risk_symbols[j] for j in np.flatnonzero(ended)]
@@ -651,6 +769,36 @@ def simulate_target_weights(
         old = q * mark_op[i]
         before = float(old.sum()) + cash + pending
         weights = _basket(i)
+        if extended and (exhausted or before <= tiny):
+            # Audit #8: an exhausted account (NAV 0, e.g. a zero-recovery
+            # terminal event on the whole book). Nothing can be traded again;
+            # return is 0 once the previous NAV is 0, and exposure, weights,
+            # turnover and cost are 0, so the ledger never holds NaN/inf.
+            if not exhausted:
+                event_log.append({"Date": date, "Symbol": "", "Event": "account_exhausted",
+                                  "Detail": f"nav_at_open={before!r}; no further trading"})
+            exhausted = True
+            values = q * mark_cl[i]
+            nav = float(values.sum()) + cash + pending
+            row = {"date": date, "nav": nav,
+                   "return": nav / previous - 1 if previous > tiny else 0.0,
+                   "target": (_exposure(weights, 1.0) if coeffs is not None
+                              else float(weights[:n_risk].sum())),
+                   "exposure_open_before": 0.0, "exposure_open_after": 0.0, "exposure_close": 0.0,
+                   "rebalanced": False, "target_unfilled_at_open": False,
+                   "product_unfilled_at_open": False, "cash": cash, "unsettled": pending,
+                   "unsettled_weight": 0.0, "cost": 0.0, "turnover": 0.0}
+            for j, s in enumerate(symbols):
+                row[f"{s}_shares"] = q[j]
+            for j, s in enumerate(symbols):
+                row[f"{s}_value"] = values[j]
+            for j, s in enumerate(symbols):
+                row[f"{s}_weight"] = 0.0
+            for j, s in enumerate(symbols):
+                row[f"{s}_target_weight"] = weights[j]
+            rows.append(row)
+            previous = nav
+            continue
         if coeffs is not None:
             target = _exposure(weights, 1.0)
             current = _exposure(old, before)
@@ -673,45 +821,79 @@ def simulate_target_weights(
                 forced = None
         cost = turnover = 0.0
         if rebalance or forced is not None:
-            if rebalance:
+            reasons = ["rebalance"] * len(symbols)
+            if forced is not None:
+                for j in np.flatnonzero(forced):
+                    reasons[j] = "pit_forced_exit"
+
+            def _constrain(raw, log=False):
+                """Phase 0A trading constraints on a desired-value vector:
+                forced exits -> 0, no Open -> unchanged, no buys of terminated
+                or ineligible names. On a rebalance the weight they free stays
+                in the cash sleeve (audit #6)."""
+                out = raw.copy()
+                if forced is not None:
+                    out[:n_risk][forced] = 0.0
+                for j in range(n_risk):
+                    if not tradable[i, j]:
+                        if log and out[j] != old[j]:
+                            event_log.append({"Date": date, "Symbol": symbols[j],
+                                              "Event": ("forced_exit_deferred" if reasons[j] != "rebalance"
+                                                        else "trade_blocked_no_price"),
+                                              "Detail": "no Open this session"})
+                        out[j] = old[j]
+                    elif out[j] > old[j] and (
+                            terminated[j] or (member is not None and i > 0 and not member[i - 1, j])):
+                        if log:
+                            event_log.append({"Date": date, "Symbol": symbols[j],
+                                              "Event": ("buy_blocked_terminated" if terminated[j]
+                                                        else "buy_blocked_ineligible"),
+                                              "Detail": f"desired={out[j]!r} held={old[j]!r}"})
+                        out[j] = old[j]
+                if rebalance:
+                    out[-1] = max(float(raw.sum()) - float(out[:n_risk].sum()), 0.0)
+                return out
+
+            if rebalance and not extended:
                 # Plan the allocation on post-cost NAV; purchases below are still
                 # limited to settled cash.
                 after = before
                 for _ in range(20):
                     after = before - float((fees * np.abs(weights * after - old)).sum())
                 desired_values = weights * after
+            elif rebalance:
+                # Audit #6: solve post-cost NAV on the basket that will actually
+                # trade (constraints applied, freed weight in the cash sleeve,
+                # cash-sleeve trades charged), not on the unconstrained target.
+                after = before
+                for _ in range(100):
+                    nxt = before - float((fees * np.abs(_constrain(weights * after) - old)).sum())
+                    if nxt == after:
+                        break
+                    after = nxt
+                desired_values = _constrain(weights * after, log=True)
             else:
                 # Off-schedule forced exit: sell those names, leave the rest.
-                desired_values = old.copy()
-            reasons = ["rebalance"] * len(symbols)
-            if extended:
-                if forced is not None:
-                    for j in np.flatnonzero(forced):
-                        desired_values[j] = 0.0
-                        reasons[j] = "pit_forced_exit"
-                for j in range(n_risk):
-                    if not tradable[i, j]:
-                        if desired_values[j] != old[j]:
-                            event_log.append({"Date": date, "Symbol": symbols[j],
-                                              "Event": ("forced_exit_deferred" if reasons[j] != "rebalance"
-                                                        else "trade_blocked_no_price"),
-                                              "Detail": "no Open this session"})
-                        desired_values[j] = old[j]
-                    elif desired_values[j] > old[j] and (
-                            terminated[j] or (member is not None and i > 0 and not member[i - 1, j])):
-                        event_log.append({"Date": date, "Symbol": symbols[j],
-                                          "Event": ("buy_blocked_terminated" if terminated[j]
-                                                    else "buy_blocked_ineligible"),
-                                          "Detail": f"desired={desired_values[j]!r} held={old[j]!r}"})
-                        desired_values[j] = old[j]
+                desired_values = _constrain(old, log=True)
             sells = np.maximum(old - desired_values, 0.0)
             for j, sale in enumerate(sells):
                 full_exit = bool(weights[j] == 0) if not extended else bool(desired_values[j] == 0)
                 if gfv and j < n_risk and restricted[j]:
                     # Shares bought with still-unsettled proceeds cannot be sold yet.
                     locked = sum(shares for _, shares in restricted[j])
+                    wanted = sale
                     sale = min(sale, max(q[j] - locked, 0.0) * op[i, j])
                     full_exit = False
+                    if extended and reasons[j] == "pit_forced_exit" and wanted - sale > tiny:
+                        event_log.append({"Date": date, "Symbol": symbols[j],
+                                          "Event": "forced_exit_deferred",
+                                          "Detail": (f"restricted shares={locked!r} until "
+                                                     f"{max(d for d, _ in restricted[j]).date()} "
+                                                     f"(gfv_aware)")})
+                if extended and reasons[j] == "pit_forced_exit" and sale > tiny:
+                    # Audit #11: forced exits are events as well as fills.
+                    event_log.append({"Date": date, "Symbol": symbols[j], "Event": "pit_forced_exit",
+                                      "Detail": f"shares={sale / op[i, j]!r} price={op[i, j]!r}"})
                 if sale <= tiny:
                     if full_exit and q[j] > 0:
                         # Residual dust (value <= tiny) of a product being exited:
@@ -805,6 +987,11 @@ def simulate_target_weights(
         product_miss = bool(rebalance and np.any(
             np.abs(q * mark_op[i] / after_open - weights) > max(band, 1e-9)))
         values = q * mark_cl[i]
+        if extended and np.any((q[:n_risk] > 0) & ~(mark_cl[i, :n_risk] > 0)):
+            # Audit #2 invariant: paired bars guarantee every holding a closing
+            # mark; a held security is never silently valued at zero.
+            bad = [risk_symbols[j] for j in np.flatnonzero((q[:n_risk] > 0) & ~(mark_cl[i, :n_risk] > 0))]
+            raise ValueError(f"{date.date()}: held {bad} have no closing mark")
         nav = float(values.sum()) + cash + pending
         close_exposure = (_exposure(values, nav) if coeffs is not None
                           else float(values[:n_risk].sum()) / nav)
