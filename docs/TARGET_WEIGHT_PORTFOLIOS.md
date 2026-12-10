@@ -169,7 +169,12 @@ Supporting pieces:
   priority). The cash-sleeve trade is derived from those executable trades:
   under `immediate` / `gfv_aware` the sleeve is sold only to fund purchases;
   under `settled_only` it is sold down to its residual target, so the cash
-  settles for a later open. Every trade, the sleeve's included, pays its own
+  settles for a later open. **Caveat:** scheduled orders are not retried when that
+  cash settles. If the settlement date is not itself a scheduled open, the
+  proceeds are parked back in the cash sleeve. A sparse `settled_only` schedule
+  can therefore stay uninvested indefinitely (regression
+  `TestRound3FollowUps::test_settled_only_sparse_schedule_never_invests`). Use
+  `immediate` (or `gfv_aware`) with an explicit calendar. Every trade, the sleeve's included, pays its own
   rate. `N = before - cost(N)` is solved by bisection on `[0, before]`; the
   residual must be within `1e-9 x before`, otherwise `SolverConvergenceError`
   is raised (no unconverged allocation is ever traded). Examples (flat

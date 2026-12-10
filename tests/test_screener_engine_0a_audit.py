@@ -431,3 +431,41 @@ class TestSolverConvergence:
         monkeypatch.setattr(twp, "_SOLVE_RTOL", -1.0)       # nothing can satisfy it
         with pytest.raises(twp.SolverConvergenceError):
             self._run()
+
+
+# ---------------------------------------------------------------------------
+# Round-3 follow-ups: bisection overflow and the settled_only sparse-schedule caveat
+# ---------------------------------------------------------------------------
+
+class TestRound3FollowUps:
+    def test_bisection_midpoint_does_not_overflow_near_float_max(self):
+        import helpers.target_weight_portfolio as twp
+        before = 1e308
+        n = twp._solve_post_cost_nav(lambda x: before - 0.0015 * x - x, before)
+        assert n == pytest.approx(before / 1.0015, rel=1e-12)   # ~9.98502e307
+
+    def test_large_capital_engine_run_converges(self):
+        opens, closes = _frames({"A": [(10, 10)] * 3}, 3)
+        r = _run(opens, closes, _targets({0: {"A": 1.0}}, ["A"], 3), ["A"],
+                 rebalance_signal_dates=[D[0]], cost_bps={"A": 15}, initial_capital=1e308)
+        assert r.ledger.loc[D[1], "nav"] == pytest.approx(1e308 / 1.0015, rel=1e-12)
+
+    def _sparse(self, settlement):
+        opens, closes = _frames({"A": [(10, 10)] * 10}, 10)
+        t = _targets({i: {"A": 1.0} for i in range(10)}, ["A"], 10)
+        return _run(opens, closes, t, ["A"], settlement=settlement,
+                    rebalance_signal_dates=[D[0], D[5]])     # Mon 01-08 and Mon 01-15
+
+    def test_settled_only_sparse_schedule_never_invests(self):
+        """Documented caveat: scheduled orders are not retried when cash settles,
+        so a sparse settled_only schedule can stay uninvested indefinitely."""
+        r = self._sparse("settled_only")
+        assert _risk_fills(r).empty
+        assert (r.ledger["A_weight"] == 0).all()
+
+    @pytest.mark.parametrize("mode", ["immediate", "gfv_aware"])
+    def test_other_modes_invest_on_the_first_scheduled_open(self, mode):
+        r = self._sparse(mode)
+        f = _risk_fills(r, 1)
+        assert list(f["Symbol"]) == ["A"]
+        assert f["Notional"].iloc[0] == pytest.approx(1000.0, rel=1e-12)

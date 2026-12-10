@@ -502,7 +502,7 @@ def _solve_post_cost_nav(gap, before, date=None) -> float:
     else:
         g_lo = gap(lo)
         for _ in range(2000):
-            mid = 0.5 * (lo + hi)
+            mid = lo + 0.5 * (hi - lo)   # no overflow near float max
             if not lo < mid < hi:
                 break
             g_mid = gap(mid)
