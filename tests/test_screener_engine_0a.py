@@ -378,9 +378,10 @@ class TestTerminalEvents:
 # Scale: hundreds of names listing and ending mid-run
 # ---------------------------------------------------------------------------
 
-def test_scale_hundreds_of_symbols_with_listings_and_terminations():
-    rng = np.random.default_rng(7)
-    n_sym, n_ses = 300, 260
+def _scale_run(n_sym, n_ses, seed=7):
+    """Synthetic universe: ~20% list late, ~20% end early (each with a cash
+    terminal event at its last close), quarterly 7-active + sleeve targets."""
+    rng = np.random.default_rng(seed)
     dates = pd.bdate_range("2019-01-02", periods=n_ses)
     syms = [f"S{i:03d}" for i in range(n_sym)]
     close = 50 * np.exp(np.cumsum(rng.normal(0, .02, (n_ses, n_sym)), axis=0))
@@ -405,15 +406,64 @@ def test_scale_hundreds_of_symbols_with_listings_and_terminations():
     t = t.loc[t.index.isin(signals)].reindex(dates).ffill().fillna(0.0)
     events = {s: TerminalEvent(dates[end[j] + 1], cash_per_share=float(close[end[j], j]))
               for j, s in enumerate(syms) if end[j] < n_ses - 1}
-    for policy in ("hold_through", "force_exit"):
-        r = simulate_target_weights(op, cl, t, syms, CASH, cost_bps={s: 15 for s in syms},
-                                    settlement="immediate", initial_capital=1e6,
-                                    rebalance_signal_dates=signals, eligible=member,
-                                    pit_exit_policy=policy, allow_missing_prices=True,
-                                    terminal_events=events)
-        assert np.isfinite(r.nav).all() and (r.nav > 0).all()
-        assert set(r.fills.loc[r.fills["Symbol"] != CASH, "Date"]) <= (
-            {dates[dates.get_loc(d) + 1] for d in signals}
-            | set(r.events.loc[r.events["Event"] == "terminal_settlement", "Date"])
-            | set(r.fills.loc[r.fills["Reason"] == "pit_forced_exit", "Date"]))
-        assert (r.events["Event"] == "terminal_settlement").sum() == len(events)
+    return dates, syms, op, cl, t, member, signals, events
+
+
+def _check_scale(policy, dates, syms, op, cl, t, member, signals, events):
+    r = simulate_target_weights(op, cl, t, syms, CASH, cost_bps={s: 15 for s in syms},
+                                settlement="immediate", initial_capital=1e6,
+                                rebalance_signal_dates=signals, eligible=member,
+                                pit_exit_policy=policy, allow_missing_prices=True,
+                                terminal_events=events)
+    led = r.ledger
+    assert np.isfinite(r.nav).all() and (r.nav > 0).all()
+    # Allowed trade dates come from the INPUTS only (PR #574 audit: never
+    # from the fills being checked): the open after each decision close,
+    # terminal-event dates and, under force_exit, any open after a close at
+    # which some name was not a member.
+    sched = {dates[dates.get_loc(d) + 1] for d in signals}
+    allowed = sched | {dates[dates.searchsorted(ev.date)] for ev in events.values()}
+    nonmember = ~member.to_numpy()
+    forced_ok = {dates[i] for i in range(1, len(dates)) if nonmember[i - 1].any()}
+    risk = r.fills[r.fills["Symbol"] != CASH]
+    if policy == "force_exit":
+        assert set(risk["Date"]) <= allowed | forced_ok
+        assert set(risk.loc[risk["Reason"] == "pit_forced_exit", "Date"]) <= forced_ok
+    else:
+        assert set(risk["Date"]) <= allowed
+        assert (risk["Reason"] == "rebalance").all()
+    assert set(risk.loc[risk["Reason"] == "rebalance", "Date"]) <= sched
+    # Accounting: shares per symbol are exactly the signed fills, except a
+    # terminated symbol drops to zero at its event (cash consideration only).
+    signed = risk.assign(q=np.where(risk["Side"] == "BUY", risk["Shares"], -risk["Shares"]))
+    flows = signed.pivot_table(index="Date", columns="Symbol", values="q", aggfunc="sum")
+    flows = flows.reindex(index=dates, columns=syms).fillna(0.0)
+    expected = flows.cumsum()
+    for s, ev in events.items():
+        expected.loc[expected.index >= ev.date, s] = 0.0
+    shares = led[[f"{s}_shares" for s in syms]].set_axis(syms, axis=1)
+    np.testing.assert_allclose(shares.to_numpy(), expected.to_numpy(), rtol=1e-9, atol=1e-6)
+    # Costs: the ledger's cost column is exactly the fills' 15 bp (CASH costs 0).
+    assert led["cost"].sum() == pytest.approx(r.fills["Cost"].sum(), rel=1e-12)
+    assert r.fills.loc[r.fills["Symbol"] != CASH, "Cost"].to_numpy() == pytest.approx(
+        .0015 * risk["Notional"].to_numpy(), rel=1e-12)
+    # NAV identity at every close.
+    vals = led[[f"{s}_value" for s in syms + [CASH]]].sum(axis=1)
+    np.testing.assert_allclose(led["nav"], vals + led["cash"] + led["unsettled"], rtol=1e-12)
+    # Every PIT exit and terminal settlement is an event.
+    assert (r.events["Event"] == "terminal_settlement").sum() == len(events)
+    assert (r.events["Event"] == "pit_forced_exit").sum() == (risk["Reason"] == "pit_forced_exit").sum()
+    return r
+
+
+@pytest.mark.parametrize("policy", ["hold_through", "force_exit"])
+def test_scale_hundreds_of_symbols_with_listings_and_terminations(policy):
+    """300 symbols x 260 sessions (about one year) in the default suite."""
+    _check_scale(policy, *_scale_run(300, 260))
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("policy", ["hold_through", "force_exit"])
+def test_scale_500_symbols_by_2750_sessions(policy):
+    """The study's shape, 500 symbols x 2,750 sessions (about 11 years); slow."""
+    _check_scale(policy, *_scale_run(500, 2750))
