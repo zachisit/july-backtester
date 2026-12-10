@@ -1141,8 +1141,12 @@ class CorpusRenames(dict):
                  or (e["date"] > since and (e["old_since"] is None or e["old_since"] <= since))]
         return min(later, key=lambda e: e["raw_date"]) if later else None
 
-    def _follow(self, first: dict, seen: set) -> str:
+    def _follow(self, first: dict, seen: set, require_dated: bool = False) -> str:
         """Follow the file from *first*'s target through later hops.
+
+        ``require_dated`` (identity-safe resolution, PR #574 audit #3): every
+        hop, *first* included, must be a dated (post norgate-data#60) entry;
+        a chain with an unbounded legacy hop is refused (``_RefusedRename``).
 
         A dated hop after a dated hop is taken only if it is strictly later
         (:meth:`_next_hop`), so dated chains terminate on their own and may
@@ -1151,6 +1155,8 @@ class CorpusRenames(dict):
         visited-ticker stop applies only to hops involving a pre-#60 entry,
         which carry no usable date order (unchanged from before #523).
         """
+        if require_dated and not first["dated"]:
+            raise _RefusedRename(first["old"])
         hop, target = first, first["new"]
         seen = set(seen)
         # Belt and braces: non-monotonic hops each add a new ticker to *seen*,
@@ -1160,6 +1166,8 @@ class CorpusRenames(dict):
             nxt = self._next_hop(target, hop)
             if nxt is None:
                 break
+            if require_dated and not nxt["dated"]:
+                raise _RefusedRename(target)
             monotonic = hop["dated"] and nxt["dated"] and nxt["date"] > hop["date"]
             if not monotonic and target.upper() in seen:
                 break
@@ -1167,14 +1175,22 @@ class CorpusRenames(dict):
             hop, target = nxt, nxt["new"]
         return target
 
-    def successor_on(self, ticker: str, when, lag_days: int) -> str | None:
-        """The file holding what *ticker* meant on *when* (step 2), or ``None``."""
+    def successor_on(self, ticker: str, when, lag_days: int,
+                     require_dated: bool = False) -> str | None:
+        """The file holding what *ticker* meant on *when* (step 2), or ``None``.
+
+        ``require_dated`` (identity-safe): undated legacy entries for *ticker*
+        and chains through one are refused (``None``), since their tenure is
+        unknown (PR #574 audit #3).
+        """
         import pandas as pd
 
         old = str(ticker).strip().upper()
         cands = [e for e in self.entries if e["old"] == old]
         if not cands or old in self._malformed_olds:
             return None                           # malformed: refuse, leave for review
+        if require_dated and any(not e["dated"] for e in cands):
+            return None                           # an unbounded mapping for this ticker
         if all(not e["dated"] for e in cands):
             return self.get(old)                  # pre-#60: today's undated map
         lag = pd.Timedelta(days=lag_days)
@@ -1188,7 +1204,29 @@ class CorpusRenames(dict):
             # for one ticker: refuse rather than pick a company
             return None
         try:
-            return self._follow(pick[0], {old})
+            return self._follow(pick[0], {old}, require_dated=require_dated)
+        except _RefusedRename:
+            return None
+
+    def storage_of(self, security: str, require_dated: bool = False) -> str | None:
+        """Where the file of *security* lives now (step 0's forward lookup).
+
+        Without ``require_dated`` this is the undated forward map
+        (``self.get(security, security)``; ``None`` if refused). With it
+        (identity-safe), only a chain of dated storage relocations is
+        followed; a legacy hop or a malformed record gives ``None``.
+        """
+        key = str(security).upper()
+        if not require_dated:
+            return None if key in self.refused else self.get(key, security)
+        cands = [e for e in self.entries if e["old"] == key]
+        if not cands:
+            return security
+        if key in self._malformed_olds or any(not e["dated"] for e in cands):
+            return None
+        first = sorted(cands, key=lambda e: e["raw_date"])[-1]
+        try:
+            return self._follow(first, {key}, require_dated=True)
         except _RefusedRename:
             return None
 
@@ -1344,8 +1382,12 @@ def resolve_security_id(ticker: str, date, candidate_map: dict,
 
     ``identity_safe=True`` (``config["identity_safe_loading"]``) skips step 3:
     the alias table is undated, so it can hand an old ticker a successor
-    security's bars. Such a member then fails resolution (and the run aborts
-    with :class:`PitResolutionError`) instead of being guessed.
+    security's bars. It also restricts steps 0 and 2 to **dated**
+    ``_renames.json`` storage relocations: a legacy entry with no
+    ``old_since`` key, any chain containing one, and a plain ``dict`` of
+    renames (no dates at all) are refused (PR #574 audit #3). Such a member
+    then fails resolution (and the run aborts with
+    :class:`PitResolutionError`) instead of being guessed.
     """
     import pandas as pd
 
@@ -1367,7 +1409,19 @@ def resolve_security_id(ticker: str, date, candidate_map: dict,
             # A target whose rename record is malformed is refused (#524).
             if isinstance(corpus_renames, CorpusRenames) and target.upper() in corpus_renames.refused:
                 return None, _describe(seen)
-            storage_target = (corpus_renames or {}).get(target.upper(), target)
+            if identity_safe:
+                # Audit #3: only dated storage relocations; an undated legacy
+                # mapping (or a plain dict, which carries no dates) is refused.
+                if isinstance(corpus_renames, CorpusRenames):
+                    storage_target = corpus_renames.storage_of(target, require_dated=True)
+                elif target.upper() in (corpus_renames or {}):
+                    storage_target = None
+                else:
+                    storage_target = target
+                if storage_target is None:
+                    return None, _describe(seen)
+            else:
+                storage_target = (corpus_renames or {}).get(target.upper(), target)
             bare = parse_security(storage_target)[0]
             match = [c for c in candidate_map.get(bare, []) if c[0] == storage_target]
             seen += match
@@ -1388,7 +1442,9 @@ def resolve_security_id(ticker: str, date, candidate_map: dict,
     # 2. the corpus's own record of tickers it retired, inside the tenure of
     #    the company that renamed it (old_since <= when < date + lag, #523)
     if isinstance(corpus_renames, CorpusRenames):
-        successor = corpus_renames.successor_on(raw, when, lag_days)
+        successor = corpus_renames.successor_on(raw, when, lag_days, require_dated=identity_safe)
+    elif identity_safe:
+        successor = None          # a plain mapping carries no tenure dates (audit #3)
     else:
         successor = (corpus_renames or {}).get(raw)
     if successor:

@@ -191,6 +191,62 @@ class TestParquetDelistingAdapter:
 # PR #574 audit regressions (zachisit/july-backtester#574)
 # ===========================================================================
 
+class TestAuditRenamesIdentitySafe:
+    """Audit #3: identity-safe resolution refuses undated ``_renames.json``
+    mappings and chains with an unbounded hop."""
+
+    def test_legacy_undated_rename_is_refused(self):
+        m = _map([("NXH", "1990-01-02", "2026-09-28")])     # history back-filled into NXH
+        legacy = pit.CorpusRenames([{"old": "BBBY", "new": "NXH", "date": "2026-01-01"}])
+        assert pit.resolve_security_id("BBBY", "2000-01-03", m, corpus_renames=legacy)[0] == "NXH"
+        assert pit.resolve_security_id("BBBY", "2000-01-03", m, corpus_renames=legacy,
+                                       identity_safe=True)[0] is None
+
+    def test_plain_dict_renames_are_undated_and_refused(self):
+        m = _map([("NXH", "1990-01-02", "2026-09-28")])
+        assert pit.resolve_security_id("BBBY", "2000-01-03", m, corpus_renames={"BBBY": "NXH"})[0] == "NXH"
+        assert pit.resolve_security_id("BBBY", "2000-01-03", m, corpus_renames={"BBBY": "NXH"},
+                                       identity_safe=True)[0] is None
+
+    def test_dated_same_security_relocation_is_kept(self):
+        m = _map([("BNY", "1990-01-02", "2026-09-28")])
+        dated = pit.CorpusRenames([{"old": "BK", "new": "BNY", "date": "2026-05-21", "old_since": None}])
+        assert pit.resolve_security_id("BK", "2010-06-30", m, corpus_renames=dated,
+                                       identity_safe=True)[0] == "BNY"
+
+    def test_chain_with_an_unbounded_hop_is_refused(self):
+        m = _map([("CCC", "1990-01-02", "2026-09-28")])
+        chain = pit.CorpusRenames([
+            {"old": "AAA", "new": "BBB", "date": "2020-01-02", "old_since": None},   # dated
+            {"old": "BBB", "new": "CCC", "date": "2022-01-03"},                      # legacy hop
+        ])
+        assert pit.resolve_security_id("AAA", "2010-06-30", m, corpus_renames=chain)[0] == "CCC"
+        assert pit.resolve_security_id("AAA", "2010-06-30", m, corpus_renames=chain,
+                                       identity_safe=True)[0] is None
+
+    def test_fully_dated_chain_is_kept(self):
+        m = _map([("CCC", "1990-01-02", "2026-09-28")])
+        chain = pit.CorpusRenames([
+            {"old": "AAA", "new": "BBB", "date": "2020-01-02", "old_since": None},
+            {"old": "BBB", "new": "CCC", "date": "2022-01-03", "old_since": None},
+        ])
+        assert pit.resolve_security_id("AAA", "2010-06-30", m, corpus_renames=chain,
+                                       identity_safe=True)[0] == "CCC"
+
+    def test_override_target_does_not_follow_a_legacy_rename(self):
+        # Step 0's reviewed override BBBY -> BBBYQ-202309, then a legacy
+        # (undated) storage rename of that file.
+        m = _map([("BBBYQ-202309", "1992-06-04", "2023-09-29"), ("ZZZ", "1992-06-04", "2023-09-29")])
+        legacy = pit.CorpusRenames([{"old": "BBBYQ-202309", "new": "ZZZ", "date": "2024-01-02"}])
+        assert pit.resolve_security_id("BBBY", "2010-06-30", m, corpus_renames=legacy)[0] == "ZZZ"
+        assert pit.resolve_security_id("BBBY", "2010-06-30", m, corpus_renames=legacy,
+                                       identity_safe=True)[0] is None
+        dated = pit.CorpusRenames([{"old": "BBBYQ-202309", "new": "ZZZ", "date": "2024-01-02",
+                                    "old_since": None}])
+        assert pit.resolve_security_id("BBBY", "2010-06-30", m, corpus_renames=dated,
+                                       identity_safe=True)[0] == "ZZZ"
+
+
 class TestAuditConfigFlags:
     """Audit #10: the two flags must be real booleans."""
 
