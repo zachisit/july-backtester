@@ -297,6 +297,44 @@ class TestAuditDelistingAdapter:
         assert ny == naive
 
 
+class TestAuditMergedProviderInstance:
+    """Audit #7: the public instance methods honour identity_safe_loading."""
+
+    @pytest.fixture
+    def provider(self, tmp_path):
+        from src.data.unified_market_data_provider import UnifiedMarketDataProvider
+        _write(tmp_path, "XYZ-201001", pd.bdate_range("2009-01-02", "2010-01-15"), lower=True)
+        return UnifiedMarketDataProvider(merged_dir=str(tmp_path))
+
+    def test_instance_get_price_data_with_config(self, provider):
+        assert provider.get_price_data("XYZ", "2009-01-01", "2010-12-31") is not None   # default
+        assert provider.get_price_data("XYZ", "2009-01-01", "2010-12-31", config=SAFE) is None
+        assert provider.get_price_data("XYZ-201001", "2009-01-01", "2010-12-31", config=SAFE) is not None
+
+    def test_instance_raw_prices_with_config(self, provider):
+        assert provider.get_raw_price_data("XYZ", "2009-01-01", "2010-12-31", config=SAFE) is None
+
+    def test_instance_interval_loading_with_config(self, provider):
+        assert provider.get_price_data_for_intervals("XYZ", [("2009-06-01", "2009-12-31")]) is not None
+        with pytest.raises(ValueError, match="identity_safe_loading"):
+            provider.get_price_data_for_intervals("XYZ", [("2009-06-01", "2009-12-31")], config=SAFE)
+
+    def test_identity_safe_provider_guards_every_loader(self, tmp_path):
+        from src.data.unified_market_data_provider import UnifiedMarketDataProvider
+        _write(tmp_path, "XYZ-201001", pd.bdate_range("2009-01-02", "2010-01-15"), lower=True)
+        p = UnifiedMarketDataProvider(merged_dir=str(tmp_path), identity_safe=True)
+        assert p.get_price_data("XYZ", "2009-01-01", "2010-12-31") is None
+        assert p.get_raw_price_data("XYZ", "2009-01-01", "2010-12-31") is None
+        assert p.get_with_provenance("XYZ", "2009-01-01", "2010-12-31") is None
+        assert p.get_execution_price("XYZ", "2009-06-01") is None
+        assert p.load_prices(["XYZ", "XYZ-201001"], "2009-01-01", "2010-12-31").keys() == {"XYZ-201001"}
+        assert p.load_required_asset("XYZ") is None
+        assert p.quality_status("XYZ") is None
+        with pytest.raises(ValueError, match="identity_safe_loading"):
+            p.get_price_data_for_intervals("XYZ", [("2009-06-01", "2009-12-31")])
+        assert p.get_price_data("XYZ-201001", "2009-01-01", "2010-12-31") is not None
+
+
 class TestAuditConfigFlags:
     """Audit #10: the two flags must be real booleans."""
 
@@ -323,3 +361,31 @@ class TestAuditConfigFlags:
             get_delisting_dates(["XYZ"], "parquet", _cfg(tmp_path / "c", parquet_delisting_dates="false"))
         with pytest.raises(ValueError, match="identity_safe_loading"):
             pit.identity_safe_loading({"identity_safe_loading": 1})
+
+
+class TestAuditListingCache:
+    """Audit performance note: one directory listing per batch, not per symbol."""
+
+    def test_identity_safe_batch_lists_the_corpus_once(self, tmp_path, monkeypatch):
+        import os as _os
+
+        import services.parquet_service as ps
+        c = tmp_path / "corpus"
+        for name in ("AAA", "BBB", "CCC"):
+            _write(c, name, pd.bdate_range("2009-01-02", "2009-01-30"))
+        calls = []
+        real = _os.listdir
+        monkeypatch.setattr(ps.os, "listdir", lambda d: calls.append(d) or real(d))
+        ps._DIR_NAMES.clear()
+        for name in ("AAA", "BBB", "CCC", "NOPE"):
+            get_price_data(name, "2009-01-01", None, _cfg(c, **SAFE))
+        assert calls.count(str(c)) == 1
+
+    def test_a_new_file_is_seen(self, tmp_path):
+        import time
+        c = tmp_path / "corpus"
+        _write(c, "AAA", pd.bdate_range("2009-01-02", "2009-01-30"))
+        assert get_price_data("NEW", "2009-01-01", None, _cfg(c, **SAFE)) is None
+        time.sleep(0.01)
+        _write(c, "NEW", pd.bdate_range("2009-01-02", "2009-01-30"))
+        assert get_price_data("NEW", "2009-01-01", None, _cfg(c, **SAFE)) is not None

@@ -28,12 +28,46 @@ _RENAME = {"open": "Open", "high": "High", "low": "Low", "close": "Close", "volu
 
 
 class UnifiedMarketDataProvider:
-    def __init__(self, merged_dir=None, metadata_dir=None):
+    def __init__(self, merged_dir=None, metadata_dir=None, identity_safe=False):
         self.merged_dir = merged_dir or paths.MERGED
         self.metadata_dir = metadata_dir or paths.METADATA
         self._class = None
         self._range_cache = {}
+        # identity_safe_loading (Phase 0A, private-strategies-2#2; PR #574
+        # audit #7): a symbol is a security key and every loader reads only the
+        # file named exactly that. Per instance here, or per call via a
+        # method's ``config``; either one switches it on.
+        if not isinstance(identity_safe, bool):
+            raise ValueError(f"identity_safe must be True or False, got {identity_safe!r}")
+        self.identity_safe = identity_safe
+        self._listing = (None, frozenset())
         self._check_store_exists()
+
+    def _safe(self, config=None):
+        """Identity-safe for this call: the instance flag or ``config``'s."""
+        if self.identity_safe:
+            return True
+        from helpers.config_validator import config_flag
+        return config_flag(config, "identity_safe_loading")
+
+    def _names(self):
+        """The store's file names, listed once per directory change (audit:
+        no O(symbols x files) listing per symbol)."""
+        mtime = os.stat(self.merged_dir).st_mtime_ns
+        if self._listing[0] != mtime:
+            self._listing = (mtime, frozenset(os.listdir(self.merged_dir)))
+        return self._listing[1]
+
+    def _exact_path(self, symbol):
+        """``{merged_dir}/{symbol}.parquet`` if that exact name exists, else None.
+
+        Listing membership, not ``os.path.exists``: on a case-insensitive
+        filesystem ``exists("xyz.parquet")`` is True for ``XYZ.parquet``."""
+        name = f"{symbol}.parquet"
+        if name not in self._names():
+            logger.warning("identity_safe_loading: no merged file named exactly '%s'", symbol)
+            return None
+        return os.path.join(self.merged_dir, name)
 
     def _check_store_exists(self):
         """Fail loudly at init time if the merged store isn't built yet.
@@ -154,8 +188,9 @@ class UnifiedMarketDataProvider:
         bare = [p for p, suf in paths_ if not suf]
         return bare[0] if bare else sorted(p for p, _ in paths_)[-1]
 
-    def _read(self, symbol, start_date=None, end_date=None):
-        p = self._resolve(symbol, start_date, end_date)
+    def _read(self, symbol, start_date=None, end_date=None, safe=None):
+        safe = self.identity_safe if safe is None else safe
+        p = self._exact_path(symbol) if safe else self._resolve(symbol, start_date, end_date)
         if p is None:
             return None
         return pd.read_parquet(p)
@@ -170,8 +205,11 @@ class UnifiedMarketDataProvider:
 
     # ------------------------------------------------------------- public API ---
     def get_price_data(self, symbol, start_date=None, end_date=None, config=None):
-        """Engine-compatible OHLCV (Open/High/Low/Close/Volume, Datetime index)."""
-        df = self._read(symbol, start_date, end_date)
+        """Engine-compatible OHLCV (Open/High/Low/Close/Volume, Datetime index).
+
+        Identity-safe (instance flag or ``config["identity_safe_loading"]``):
+        only the file named exactly *symbol*."""
+        df = self._read(symbol, start_date, end_date, safe=self._safe(config))
         if df is None or df.empty:
             return None
         df = self._slice(df, start_date, end_date)
@@ -188,9 +226,8 @@ class UnifiedMarketDataProvider:
         Identity-safe read (Phase 0A, private-strategies-2#2): no respelling
         and no fallback to another file sharing the bare ticker.
         """
-        p = os.path.join(self.merged_dir, f"{symbol}.parquet")
-        if os.path.basename(p) not in set(os.listdir(self.merged_dir)):
-            logger.warning("identity_safe_loading: no merged file named exactly '%s'", symbol)
+        p = self._exact_path(symbol)
+        if p is None:
             return None
         df = self._slice(pd.read_parquet(p), start_date, end_date)
         if df.empty:
@@ -201,8 +238,15 @@ class UnifiedMarketDataProvider:
         return out
 
     def get_price_data_for_intervals(self, symbol, intervals, warmup_days=400,
-                                     exit_buffer_days=10):
-        """Resolve and combine the correct parquet file for each PIT spell."""
+                                     exit_buffer_days=10, config=None):
+        """Resolve and combine the correct parquet file for each PIT spell.
+
+        Refused when identity-safe: it resolves a file per spell and
+        concatenates them, which can splice two securities together."""
+        if self._safe(config):
+            raise ValueError("get_price_data_for_intervals concatenates per-spell files and is "
+                             "refused under identity_safe_loading; load each security key with "
+                             "get_price_data instead")
         frames = []
         warmup = pd.Timedelta(days=warmup_days)
         exit_buffer = pd.Timedelta(days=exit_buffer_days)
@@ -234,22 +278,22 @@ class UnifiedMarketDataProvider:
         out.index.name = "Datetime"
         return out
 
-    def load_prices(self, symbols, start_date=None, end_date=None):
+    def load_prices(self, symbols, start_date=None, end_date=None, config=None):
         """Return {symbol: OHLCV DataFrame} for the symbols that exist."""
         out = {}
         for s in symbols:
-            df = self.get_price_data(s, start_date, end_date)
+            df = self.get_price_data(s, start_date, end_date, config)
             if df is not None:
                 out[s] = df
         return out
 
-    def load_required_asset(self, symbol, start_date=None, end_date=None):
+    def load_required_asset(self, symbol, start_date=None, end_date=None, config=None):
         """Required commodity/bond/FX/index asset (same store, may be index-named)."""
-        return self.get_price_data(symbol, start_date, end_date)
+        return self.get_price_data(symbol, start_date, end_date, config)
 
-    def get_with_provenance(self, symbol, start_date=None, end_date=None):
+    def get_with_provenance(self, symbol, start_date=None, end_date=None, config=None):
         """Full canonical schema including source / adjustment_factor / method / status."""
-        df = self._read(symbol, start_date, end_date)
+        df = self._read(symbol, start_date, end_date, safe=self._safe(config))
         if df is None or df.empty:
             return None
         return self._slice(df, start_date, end_date)
@@ -265,7 +309,7 @@ class UnifiedMarketDataProvider:
         passed through unchanged (price factor does not reconstruct raw volume).
         Returns Open/High/Low/Close/Volume with a Datetime index, or None.
         """
-        df = self._read(symbol, start_date, end_date)
+        df = self._read(symbol, start_date, end_date, safe=self._safe(config))
         if df is None or df.empty:
             return None
         df = self._slice(df, start_date, end_date)
@@ -281,13 +325,13 @@ class UnifiedMarketDataProvider:
         out.index.name = "Datetime"
         return out
 
-    def get_execution_price(self, symbol, date, field="close"):
+    def get_execution_price(self, symbol, date, field="close", config=None):
         """Scalar RAW price for `symbol` on the last bar on/before `date`.
 
         Returns a float (raw unadjusted price) or None if no bar exists
         on/before the date.
         """
-        df = self._read(symbol, date, date)
+        df = self._read(symbol, date, date, safe=self._safe(config))
         if df is None or df.empty:
             return None
         df = df[df.index <= pd.Timestamp(date)]
@@ -312,7 +356,7 @@ class UnifiedMarketDataProvider:
         symbols = self._universe_symbols(universe_name)
         live = []
         for s in symbols:
-            p = self._resolve(s)
+            p = self._exact_path(s) if self.identity_safe else self._resolve(s)
             if p is None:
                 continue
             # cheap last-date check via the parquet (already small)
@@ -343,11 +387,11 @@ class UnifiedMarketDataProvider:
         return sorted(f[:-8] for f in os.listdir(self.merged_dir) if f.endswith(".parquet"))
 
     # --------------------------------------------------------- quality screen ---
-    def quality_status(self, symbol):
+    def quality_status(self, symbol, config=None):
         """Last-row data_quality_status for a symbol, or None if not found.
         Values: ok / review_no_patch / insufficient_history / identity_review /
         flagged."""
-        df = self._read(symbol)
+        df = self._read(symbol, safe=self._safe(config))
         if df is None or df.empty or "data_quality_status" not in df.columns:
             return None
         return str(df["data_quality_status"].iloc[-1])
@@ -438,7 +482,8 @@ class UnifiedMarketDataProvider:
 
         for start, end in intervals or ():
             start, end = pd.Timestamp(start), pd.Timestamp(end)
-            path = self._resolve(symbol, start, end)
+            path = (self._exact_path(symbol) if self.identity_safe
+                    else self._resolve(symbol, start, end))
             row = {
                 "symbol": symbol,
                 "spell_start": start.date().isoformat(),
@@ -519,8 +564,6 @@ def get_price_data(symbol, start_date=None, end_date=None, config=None):
     only the file named exactly *symbol* is read: no share-class respelling and
     no date-aware choice among a recycled ticker's files.
     """
-    if (config or {}).get("identity_safe_loading", False):
-        return _provider(config).get_price_data_exact(symbol, start_date, end_date)
     return _provider(config).get_price_data(symbol, start_date, end_date, config)
 
 
@@ -531,10 +574,12 @@ def get_price_data_for_intervals(symbol, intervals, warmup_days=400,
     Refused under ``config["identity_safe_loading"]``: it resolves a file per
     spell and concatenates them, which can splice two securities together.
     """
-    if (config or {}).get("identity_safe_loading", False):
+    from helpers.config_validator import config_flag
+    if config_flag(config, "identity_safe_loading"):
+        # Refuse before building the store singleton (same message as the method).
         raise ValueError("get_price_data_for_intervals concatenates per-spell files and is "
                          "refused under identity_safe_loading; load each security key with "
                          "get_price_data instead")
     return _provider().get_price_data_for_intervals(
         symbol, intervals, warmup_days=warmup_days,
-        exit_buffer_days=exit_buffer_days)
+        exit_buffer_days=exit_buffer_days, config=config)

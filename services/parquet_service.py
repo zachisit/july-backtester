@@ -192,6 +192,26 @@ def _find_parquet_exact(symbol: str, parquet_dir: str) -> str | None:
     return None
 
 
+#: ``{directory: (mtime_ns, frozenset(file names))}`` for identity-safe lookups.
+_DIR_NAMES: dict = {}
+
+
+def _dir_names(directory: str) -> frozenset:
+    """The directory's file names, re-listed only when its mtime changes.
+
+    A batch of identity-safe loads (or the delisting adapter) then lists a
+    36k-file corpus once instead of once per symbol (PR #574 audit,
+    O(symbols x files)). Adding or removing a file changes the directory
+    mtime, so the cache cannot hide a new file.
+    """
+    mtime = os.stat(directory).st_mtime_ns
+    cached = _DIR_NAMES.get(directory)
+    if cached is None or cached[0] != mtime:
+        cached = (mtime, frozenset(os.listdir(directory)))
+        _DIR_NAMES[directory] = cached
+    return cached[1]
+
+
 def identity_safe(config: dict | None) -> bool:
     """True when ``config["identity_safe_loading"]`` is on (default off).
 
@@ -218,7 +238,7 @@ def find_parquet_identity_safe(symbol: str, parquet_dir: str) -> str | None:
     if not os.path.isdir(parquet_dir):
         logger.warning(f"Parquet data directory does not exist: {parquet_dir}")
         return None
-    names = set(os.listdir(parquet_dir))
+    names = _dir_names(parquet_dir)
     for safe in _filename_candidates(symbol):
         for candidate in (f"{safe}.parquet", f"{safe.upper()}.parquet"):
             # Membership in the listing, not os.path.isfile: on a
