@@ -200,7 +200,8 @@ def identity_safe(config: dict | None) -> bool:
     PIT layer skips ``PIT_TICKER_NORMALISATION`` successor aliases in the same
     mode (see :mod:`helpers.point_in_time`).
     """
-    return bool((config or {}).get("identity_safe_loading", False))
+    from helpers.config_validator import config_flag
+    return config_flag(config, "identity_safe_loading")
 
 
 def find_parquet_identity_safe(symbol: str, parquet_dir: str) -> str | None:

@@ -20,6 +20,12 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def _parquet_delisting_flag(config: dict | None) -> bool:
+    """``config["parquet_delisting_dates"]`` as a strict boolean (PR #574 audit #10)."""
+    from helpers.config_validator import config_flag
+    return config_flag(config, "parquet_delisting_dates")
+
+
 def get_delisting_dates(symbols: list[str], data_provider: str, config: dict) -> dict[str, str]:
     """
     Return dict of {symbol: delisting_date} for all delisted symbols.
@@ -53,7 +59,7 @@ def get_delisting_dates(symbols: list[str], data_provider: str, config: dict) ->
         return _get_delisting_dates_norgate(symbols, config)
     elif data_provider == "polygon":
         return _get_delisting_dates_polygon(symbols, config)
-    elif data_provider == "parquet" and config.get("parquet_delisting_dates", False):
+    elif data_provider == "parquet" and _parquet_delisting_flag(config):
         # Opt-in (Phase 0A, private-strategies-2#2): default keeps the
         # "unknown provider" path below, so existing parquet runs are unchanged.
         return _get_delisting_dates_parquet(symbols, config)

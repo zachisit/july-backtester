@@ -232,7 +232,8 @@ def membership_intervals(value: str, config: dict | None = None) -> dict:
             raise
         yaml_dir = None  # no YAML roster at all: keep the legacy fallbacks below
 
-    safe = bool(config.get("identity_safe_loading", False))
+    from helpers.config_validator import config_flag
+    safe = config_flag(config, "identity_safe_loading")
     if kind == "sp500":
         return (_yaml_change_intervals(start, end, yaml_dir, prefix, identity_safe=safe)
                 if yaml_dir else {})

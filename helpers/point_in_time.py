@@ -142,7 +142,8 @@ def normalise_pit_ticker(symbol: str, date: str | None = None, *,
 def identity_safe_loading(config: dict | None) -> bool:
     """``config["identity_safe_loading"]`` (default False). See
     :func:`normalise_pit_ticker` and ``services.parquet_service.identity_safe``."""
-    return bool((config or {}).get("identity_safe_loading", False))
+    from helpers.config_validator import config_flag
+    return config_flag(config, "identity_safe_loading")
 
 
 def _raw_pit_ticker(symbol: str, date: str | None = None) -> str:

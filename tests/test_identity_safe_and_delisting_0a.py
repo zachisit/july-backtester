@@ -185,3 +185,35 @@ class TestParquetDelistingAdapter:
         assert get_delisting_dates(syms, "parquet", _cfg(corpus)) == {}        # default unchanged
         on = get_delisting_dates(syms, "parquet", _cfg(corpus, parquet_delisting_dates=True))
         assert on == {"BSC-200805": "2008-05-30"}                               # STALE is not a delisting
+
+
+# ===========================================================================
+# PR #574 audit regressions (zachisit/july-backtester#574)
+# ===========================================================================
+
+class TestAuditConfigFlags:
+    """Audit #10: the two flags must be real booleans."""
+
+    @pytest.mark.parametrize("key", ["identity_safe_loading", "parquet_delisting_dates"])
+    @pytest.mark.parametrize("bad", ["false", "true", "", 0, 1, 0.0, [True]])
+    def test_non_booleans_are_errors(self, key, bad):
+        from helpers.config_validator import validate_boolean_flags
+        errors = validate_boolean_flags({key: bad})
+        assert len(errors) == 1 and key in errors[0] and "True or False" in errors[0]
+
+    @pytest.mark.parametrize("key", ["identity_safe_loading", "parquet_delisting_dates"])
+    def test_booleans_and_absence_are_fine(self, key):
+        from helpers.config_validator import validate_boolean_flags
+        assert validate_boolean_flags({key: True}) == []
+        assert validate_boolean_flags({key: False}) == []
+        assert validate_boolean_flags({}) == []
+        assert validate_boolean_flags({key: None}) == []      # None = unset, as for every key
+
+    def test_loaders_refuse_a_string_flag(self, tmp_path):
+        _write(tmp_path / "c", "XYZ", pd.bdate_range("2009-01-02", "2009-02-27"))
+        with pytest.raises(ValueError, match="identity_safe_loading"):
+            get_price_data("XYZ", "2009-01-01", None, _cfg(tmp_path / "c", identity_safe_loading="false"))
+        with pytest.raises(ValueError, match="parquet_delisting_dates"):
+            get_delisting_dates(["XYZ"], "parquet", _cfg(tmp_path / "c", parquet_delisting_dates="false"))
+        with pytest.raises(ValueError, match="identity_safe_loading"):
+            pit.identity_safe_loading({"identity_safe_loading": 1})

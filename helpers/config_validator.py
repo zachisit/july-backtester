@@ -437,6 +437,39 @@ KNOWN_STOP_TYPES = frozenset({
 })
 
 
+#: Opt-in switches that must be real booleans (PR #574 audit #10): a string
+#: like "false" is truthy and would silently switch the mode ON.
+BOOLEAN_FLAGS = ("identity_safe_loading", "parquet_delisting_dates")
+
+
+def config_flag(config: dict | None, key: str) -> bool:
+    """``config[key]`` as a strict boolean (absent or ``None`` = False).
+
+    Raises ``ValueError`` for anything that is not ``True``/``False``
+    (``"false"``, ``0``, ``1``, ...), so a mistyped value can never enable or
+    disable a mode by truthiness. ``numpy.bool_`` is accepted.
+    """
+    value = (config or {}).get(key)
+    if value is None:
+        return False
+    if isinstance(value, bool) or type(value).__name__ == "bool_":
+        return bool(value)
+    raise ValueError(f"config '{key}' must be True or False, got {value!r} "
+                     f"({type(value).__name__})")
+
+
+def validate_boolean_flags(config: dict) -> list[str]:
+    """Errors for :data:`BOOLEAN_FLAGS` set to anything but True/False/None."""
+    errors = []
+    for key in BOOLEAN_FLAGS:
+        try:
+            config_flag(config, key)
+        except ValueError as exc:
+            errors.append(str(exc))
+            logger.error(str(exc))
+    return errors
+
+
 def validate_stop_loss_configs(config: dict) -> list[str]:
     """Errors for ``stop_loss_configs`` entries the engine cannot run.
 
