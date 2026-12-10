@@ -139,6 +139,7 @@ KNOWN_KEYS: set[str] = {
     "include_delisted",
     "delisting_price_assumption",
     "parquet_delisting_dates",   # opt-in parquet delisting adapter (Phase 0A)
+    "parquet_terminal_dates",    # authoritative terminal dates for that adapter (Phase 0A/0B hook)
     "identity_safe_loading",     # exact security-key loads, no PIT successor alias (Phase 0A)
     "delisted_symbols_file",
     # SECTION 24: Data Quality

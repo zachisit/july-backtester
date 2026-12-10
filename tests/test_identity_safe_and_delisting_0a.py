@@ -14,7 +14,7 @@ from helpers.pit_enforcement import _yaml_change_intervals
 from helpers.rule_based_universe import parse_security
 from helpers.survivorship import (
     PARQUET_ACTIVE, PARQUET_DATA_ENDED, PARQUET_DELISTED, PARQUET_MISSING,
-    get_delisting_dates, parquet_delisting_records,
+    PARQUET_TERMINAL_UNVERIFIED, get_delisting_dates, parquet_delisting_records,
 )
 from services.parquet_service import get_price_data
 
@@ -148,7 +148,7 @@ class TestParquetDelistingAdapter:
         from helpers.target_weight_portfolio import xnys_sessions
         c = tmp_path / "corpus"
         sessions = xnys_sessions("2008-05-01", self.END)
-        _write(c, "BSC-200805", sessions[sessions <= "2008-05-30"])        # real delisting
+        _write(c, "BSC-200805", sessions[sessions <= "2008-05-30"])        # dated: terminated
         _write(c, "LIVE", sessions)                                         # to the corpus end
         _write(c, "STALE", sessions[sessions <= "2008-05-15"])             # bare file stops early
         gappy = sessions.delete([5, 6, 7])                                  # 3 sessions missing
@@ -160,18 +160,25 @@ class TestParquetDelistingAdapter:
         return parquet_delisting_records(syms, _cfg(corpus), corpus_end=self.END)
 
     def test_statuses(self, corpus):
+        # Round-2 #1 (deliberate change): the dated file proves BSC ended, not
+        # when, so without metadata it is terminal_date_unverified (was
+        # "delisted" with its last bar as the date).
         r = self._records(corpus)
         assert {s: v["status"] for s, v in r.items()} == {
-            "BSC-200805": PARQUET_DELISTED, "LIVE": PARQUET_ACTIVE, "STALE": PARQUET_DATA_ENDED,
-            "GAPPY": PARQUET_ACTIVE, "NOPE": PARQUET_MISSING}
+            "BSC-200805": PARQUET_TERMINAL_UNVERIFIED, "LIVE": PARQUET_ACTIVE,
+            "STALE": PARQUET_DATA_ENDED, "GAPPY": PARQUET_ACTIVE, "NOPE": PARQUET_MISSING}
         assert [s for s, v in r.items() if v["is_terminal"]] == ["BSC-200805"]
 
     def test_terminal_date_and_stamp(self, corpus):
         bsc = self._records(corpus)["BSC-200805"]
-        assert bsc["terminal_date"] == "2008-05-30"
+        assert bsc["terminal_date"] is None and bsc["last_bar"] == "2008-05-30"
         assert bsc["stamp"] == "200805" and bsc["stamp_consistent"] is True
         # June 2008 has 21 sessions after the last bar.
         assert bsc["sessions_after_last_bar"] == 21
+        # Authoritative metadata that agrees with the file gives the date.
+        meta = parquet_delisting_records(["BSC-200805"], _cfg(corpus), corpus_end=self.END,
+                                         terminal_dates={"BSC-200805": "2008-05-30"})["BSC-200805"]
+        assert meta["status"] == PARQUET_DELISTED and meta["terminal_date"] == "2008-05-30"
 
     def test_stale_and_gap_counts(self, corpus):
         r = self._records(corpus)
@@ -184,6 +191,10 @@ class TestParquetDelistingAdapter:
         syms = ["BSC-200805", "LIVE", "STALE"]
         assert get_delisting_dates(syms, "parquet", _cfg(corpus)) == {}        # default unchanged
         on = get_delisting_dates(syms, "parquet", _cfg(corpus, parquet_delisting_dates=True))
+        assert on == {}                       # round-2 #1: a dated file alone gives no date
+        meta = {"BSC-200805": "2008-05-30"}
+        on = get_delisting_dates(syms, "parquet", _cfg(corpus, parquet_delisting_dates=True,
+                                                       parquet_terminal_dates=meta))
         assert on == {"BSC-200805": "2008-05-30"}                               # STALE is not a delisting
 
 
@@ -264,15 +275,21 @@ class TestAuditDelistingAdapter:
         return c
 
     def test_truncated_dated_file_is_not_a_delisting_date(self, corpus):
-        on = get_delisting_dates(["BSC-200805", "OK-200805"], "parquet",
-                                 _cfg(corpus, parquet_delisting_dates=True))
+        syms = ["BSC-200805", "OK-200805"]
+        on = get_delisting_dates(syms, "parquet", _cfg(corpus, parquet_delisting_dates=True))
+        assert on == {}                       # round-2 #1: no metadata, no date for either
+        # Even an authoritative 05-30 for BSC is refused: its file stops in April.
+        meta = {"BSC-200805": "2008-05-30", "OK-200805": "2008-05-30"}
+        on = get_delisting_dates(syms, "parquet", _cfg(corpus, parquet_delisting_dates=True,
+                                                       parquet_terminal_dates=meta))
         assert on == {"OK-200805": "2008-05-30"}
 
     def test_truncated_dated_file_is_reported_as_inconsistent(self, corpus):
         from helpers.survivorship import PARQUET_STAMP_INCONSISTENT, parquet_delisting_report
         rep = parquet_delisting_report(["BSC-200805", "OK-200805", "LIVE"], _cfg(corpus),
                                        corpus_end=self.END)
-        assert rep["dates"] == {"OK-200805": "2008-05-30"}
+        assert rep["dates"] == {}                                   # round-2 #1
+        assert set(rep["unverified"]) == {"OK-200805"}
         bsc = rep["inconsistent"]["BSC-200805"]
         assert bsc["status"] == PARQUET_STAMP_INCONSISTENT and bsc["is_terminal"] is False
         assert bsc["terminal_date"] is None and bsc["last_bar"] == "2008-04-30"
@@ -389,3 +406,92 @@ class TestAuditListingCache:
         time.sleep(0.01)
         _write(c, "NEW", pd.bdate_range("2009-01-02", "2009-01-30"))
         assert get_price_data("NEW", "2009-01-01", None, _cfg(c, **SAFE)) is not None
+
+
+# ===========================================================================
+# PR #574 round-2 review (zachisit/july-backtester#574)
+# ===========================================================================
+
+class TestRound2SameMonthTruncation:
+    """Round-2 #1: a dated file proves the security terminated, not when.
+    A date is returned only when authoritative metadata (the Phase 0B
+    terminal-event ledger hook) confirms it and the last bar agrees."""
+
+    END = "2008-06-30"
+
+    @pytest.fixture
+    def corpus(self, tmp_path):
+        from helpers.target_weight_portfolio import xnys_sessions
+        c = tmp_path / "corpus"
+        sessions = xnys_sessions("2008-03-03", self.END)
+        _write(c, "BSC-200805", sessions[sessions <= "2008-05-01"])     # truncated INSIDE May
+        _write(c, "OK-200805", sessions[sessions <= "2008-05-30"])
+        _write(c, "LIVE", sessions)
+        return c
+
+    def test_reviewer_case_same_month_truncation_gets_no_date(self, corpus):
+        from helpers.survivorship import PARQUET_TERMINAL_UNVERIFIED, parquet_delisting_report
+        rep = parquet_delisting_report(["BSC-200805"], _cfg(corpus), corpus_end=self.END)
+        assert rep["dates"] == {}
+        bsc = rep["records"]["BSC-200805"]
+        assert bsc["status"] == PARQUET_TERMINAL_UNVERIFIED
+        assert bsc["is_terminal"] is True and bsc["terminal_date"] is None
+        assert bsc["last_bar"] == "2008-05-01"          # informational only
+        assert set(rep["unverified"]) == {"BSC-200805"}
+
+    def test_complete_looking_dated_file_is_also_unverified(self, corpus):
+        # Nothing in the file distinguishes a complete May from a truncated one.
+        from helpers.survivorship import PARQUET_TERMINAL_UNVERIFIED
+        on = _cfg(corpus, parquet_delisting_dates=True)
+        assert get_delisting_dates(["OK-200805", "BSC-200805", "LIVE"], "parquet", on) == {}
+        r = parquet_delisting_records(["OK-200805"], _cfg(corpus), corpus_end=self.END)
+        assert r["OK-200805"]["status"] == PARQUET_TERMINAL_UNVERIFIED
+
+    def test_metadata_confirms_a_consistent_date(self, corpus):
+        from helpers.survivorship import PARQUET_DELISTED, parquet_delisting_report
+        meta = {"OK-200805": "2008-05-30", "BSC-200805": "2008-05-30"}
+        rep = parquet_delisting_report(["OK-200805", "BSC-200805"], _cfg(corpus),
+                                       corpus_end=self.END, terminal_dates=meta)
+        assert rep["dates"] == {"OK-200805": "2008-05-30"}
+        ok = rep["records"]["OK-200805"]
+        assert ok["status"] == PARQUET_DELISTED and ok["terminal_date_source"] == "metadata"
+        # BSC's file stops 20 sessions before the confirmed date: the file is
+        # truncated, so it conflicts and gets no date either.
+        assert "BSC-200805" in rep["inconsistent"] and "BSC-200805" not in rep["dates"]
+
+    @pytest.mark.parametrize("date", ["2008-05-29", "2008-06-30", "2008-07-01"])
+    def test_metadata_that_disagrees_with_the_file_is_a_conflict(self, corpus, date):
+        # 05-29: bars after the terminal date; 06-30 / 07-01: the file stops
+        # long before it (and outside the stamp month).
+        from helpers.survivorship import PARQUET_TERMINAL_CONFLICT, parquet_delisting_report
+        rep = parquet_delisting_report(["OK-200805"], _cfg(corpus), corpus_end=self.END,
+                                       terminal_dates={"OK-200805": date})
+        assert rep["dates"] == {}
+        assert rep["inconsistent"]["OK-200805"]["status"] == PARQUET_TERMINAL_CONFLICT
+        assert rep["inconsistent"]["OK-200805"]["terminal_date_confirmed"] == date
+
+    def test_next_session_after_the_last_bar_is_consistent(self, corpus):
+        from helpers.survivorship import parquet_delisting_report
+        rep = parquet_delisting_report(["OK-200805"], _cfg(corpus), corpus_end=self.END,
+                                       terminal_dates={"OK-200805": "2008-06-02"})
+        assert rep["dates"] == {"OK-200805": "2008-06-02"}
+
+    def test_metadata_from_config_and_files(self, corpus, tmp_path):
+        import json
+        js = tmp_path / "ledger.json"
+        js.write_text(json.dumps({"OK-200805": "2008-05-30"}))
+        csv = tmp_path / "ledger.csv"
+        csv.write_text("security_key,terminal_date\nOK-200805,2008-05-30\n")
+        for src in ({"OK-200805": "2008-05-30"}, str(js), str(csv)):
+            on = _cfg(corpus, parquet_delisting_dates=True, parquet_terminal_dates=src)
+            assert get_delisting_dates(["OK-200805", "BSC-200805"], "parquet", on) == {
+                "OK-200805": "2008-05-30"}
+
+    def test_bad_metadata_is_an_error(self, corpus):
+        from helpers.survivorship import parquet_delisting_report
+        with pytest.raises(ValueError, match="terminal"):
+            parquet_delisting_report(["OK-200805"], _cfg(corpus), corpus_end=self.END,
+                                     terminal_dates={"OK-200805": "not a date"})
+        with pytest.raises(ValueError, match="terminal"):
+            parquet_delisting_report(["OK-200805"], _cfg(corpus), corpus_end=self.END,
+                                     terminal_dates=42)
