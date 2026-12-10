@@ -138,6 +138,9 @@ KNOWN_KEYS: set[str] = {
     # SECTION 23: Survivorship Bias
     "include_delisted",
     "delisting_price_assumption",
+    "parquet_delisting_dates",   # opt-in parquet delisting adapter (Phase 0A)
+    "parquet_terminal_dates",    # authoritative terminal dates for that adapter (Phase 0A/0B hook)
+    "identity_safe_loading",     # exact security-key loads, no PIT successor alias (Phase 0A)
     "delisted_symbols_file",
     # SECTION 24: Data Quality
     "data_quality_checks",
@@ -433,6 +436,39 @@ KNOWN_STOP_TYPES = frozenset({
     "none", "percentage", "points", "atr", "trailing_atr", "signal_bar",
     "signal_bar_low", "signal_column",
 })
+
+
+#: Opt-in switches that must be real booleans (PR #574 audit #10): a string
+#: like "false" is truthy and would silently switch the mode ON.
+BOOLEAN_FLAGS = ("identity_safe_loading", "parquet_delisting_dates")
+
+
+def config_flag(config: dict | None, key: str) -> bool:
+    """``config[key]`` as a strict boolean (absent or ``None`` = False).
+
+    Raises ``ValueError`` for anything that is not ``True``/``False``
+    (``"false"``, ``0``, ``1``, ...), so a mistyped value can never enable or
+    disable a mode by truthiness. ``numpy.bool_`` is accepted.
+    """
+    value = (config or {}).get(key)
+    if value is None:
+        return False
+    if isinstance(value, bool) or type(value).__name__ == "bool_":
+        return bool(value)
+    raise ValueError(f"config '{key}' must be True or False, got {value!r} "
+                     f"({type(value).__name__})")
+
+
+def validate_boolean_flags(config: dict) -> list[str]:
+    """Errors for :data:`BOOLEAN_FLAGS` set to anything but True/False/None."""
+    errors = []
+    for key in BOOLEAN_FLAGS:
+        try:
+            config_flag(config, key)
+        except ValueError as exc:
+            errors.append(str(exc))
+            logger.error(str(exc))
+    return errors
 
 
 def validate_stop_loss_configs(config: dict) -> list[str]:

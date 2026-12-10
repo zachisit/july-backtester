@@ -821,12 +821,16 @@ def main():
     # PR #187 Fix 6 — validator consolidation (review item: duplicate module)
     # validate_config lives in the single canonical helpers/config_validator.py;
     # the duplicate config_validators.py (plural) was removed entirely.
-    from helpers.config_validator import validate_config, validate_stop_loss_configs
+    from helpers.config_validator import (validate_boolean_flags, validate_config,
+                                          validate_stop_loss_configs)
     for _warn in validate_config(CONFIG):  # warns on typo'd / unknown config keys
         logger.warning(_warn)
     # Stop configs the engine cannot run (e.g. signal_column without its
     # "column", #548) are errors, not warnings: fail before any data is fetched.
     errors.extend(f"  - {e}" for e in validate_stop_loss_configs(CONFIG))
+    # identity_safe_loading / parquet_delisting_dates must be real booleans:
+    # "false" is truthy and would switch the mode on (PR #574 audit #10).
+    errors.extend(f"  - {e}" for e in validate_boolean_flags(CONFIG))
 
 
     if errors:

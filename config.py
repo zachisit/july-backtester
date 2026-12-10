@@ -335,6 +335,32 @@ CONFIG = {
     # "zero" — assume total loss (conservative, stress-test scenario)
     "delisting_price_assumption": "last_close",
 
+    # Opt-in parquet delisting adapter (Phase 0A, private-strategies-2#2).
+    # True = get_delisting_dates() audits the corpus: a dated TICKER-YYYYMM
+    # file proves the security TERMINATED but not WHEN (a file can be
+    # truncated inside its stamp month, PR #574 round-2), so it gets a date
+    # only when parquet_terminal_dates (below) confirms one that the file's
+    # last bar agrees with. Otherwise it is "terminal_date_unverified" (no
+    # date; survivorship.parquet_delisting_report()["unverified"]). A live
+    # file that just stops early (stale or missing bars) is never a delisting.
+    # False keeps parquet runs exactly as before (no delisting dates). Must be
+    # True or False (a string is a config error).
+    "parquet_delisting_dates": False,
+    # Authoritative terminal dates for parquet security keys: None, a dict
+    # {"BSC-200805": "2008-05-30"}, or a .json/.csv path (columns
+    # security_key, terminal_date). The hook for the Phase 0B terminal-event
+    # ledger; the ONLY source of a parquet delisting date
+    # (survivorship.load_terminal_dates).
+    "parquet_terminal_dates": None,
+
+    # Identity-safe loading (Phase 0A, private-strategies-2#2). True = a symbol
+    # is a security key: parquet/merged load exactly the file of that name (no
+    # dated-file fallback, respelling or per-spell concatenation) and PIT
+    # rosters skip the undated PIT_TICKER_NORMALISATION successor aliases
+    # (CHK->EXE, UTX->RTX, ...) and any undated (legacy) _renames.json hop.
+    # Members that then fail to resolve abort the run. Must be True or False.
+    "identity_safe_loading": False,
+
     # Optional path to a JSON file of historically delisted symbols to merge
     # into the universe when include_delisted=True. Same format as nasdaq_100.json.
     # Relative paths resolve from tickers_to_scan/. Set to None to disable.

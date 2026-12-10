@@ -120,6 +120,121 @@ risk-weight drift instead of signed exposure.
   A `price_only` run is refused unless `portfolio_allow_price_only=True`. In
   that case page 1 of the report carries a PRICE-ONLY flag.
 
+## Calendar-rebalanced universes (Phase 0A, private-strategies-2#2)
+
+Engine-level options of `simulate_target_weights` for a scheduled
+cross-sectional portfolio over a large, changing universe (e.g. 10 active names
+at 10% plus an equal-weight benchmark sleeve over the PIT S&P 500). They are
+**library arguments only**: the `--portfolio-strategy` runner and the plugin
+registry do not pass them yet. Every option defaults off, and with all of them
+off the engine is byte-for-byte the band engine above.
+
+| Argument | Effect |
+|---|---|
+| `rebalance_signal_dates=[...]` | Explicit calendar of **decision closes** (non-sessions snap to the prior session). The book is re-formed at the next open, and only then; band and product entry/exit triggers are off. Every position, retained ones included, is reset to its target. |
+| `eligible=<bool DataFrame>` + `pit_exit_policy` | PIT membership at each close. A non-member cannot be bought or topped up at the next open (capped at the holding; the freed weight stays in the cash sleeve). `"hold_through"`: a held name that leaves is kept until a rebalance, where the strategy's target applies (it can be kept or cut, never increased). `"force_exit"`: it is sold in full at the next open, on or off schedule (`Reason="pit_forced_exit"`). Needs `rebalance_signal_dates`. |
+| `allow_missing_prices=True` | Risk symbols may have NaN prices (not yet listed, ended, gaps). A bar is all or nothing: Open and Close must both be given or both be NaN, and an unpaired bar raises `ValueError`, so a holding is never marked at zero. No bar = no trade that session (held: marked at last close; unheld: weight stays in the cash sleeve). A held symbol whose data has **ended** must be settled by a terminal event, else `MissingTerminalEvent`. Needs `rebalance_signal_dates`. |
+| `terminal_events={sym: TerminalEvent(date, cash_per_share, successor, ratio)}` | At the first session on/after `date`, held shares become cash and/or successor shares, at no trading cost. Covers cash deals, stock deals, mixed deals and zero-recovery bankruptcies. The security can never be bought again. Events run in dependency order (predecessors first, never dict order); shares converted into an already-settled successor take that successor's own terms; successor cycles raise. |
+
+Supporting pieces:
+
+- `active_plus_sleeve_weights(selected, sleeve, slot_weight=0.10, n_slots=10)`
+  nets the active slots and the sleeve into one weight per symbol, so the
+  engine trades only the net change.
+- Costs for this use are plain notional: `cost_bps={s: 15 for s in symbols}`
+  (15 bp per side on every buy and sell, resizes and sleeve trades included;
+  no per-share commission). Use a constant-price `CASH` column (price 1.0,
+  cost 0) as the cash sleeve, and `settlement="immediate"` unless the study
+  models a cash account.
+- `result.events` logs terminal settlements (and pass-throughs of a chain),
+  forced exits (`pit_forced_exit`, also a fill with that `Reason`), deferred
+  forced exits (no Open, or gfv-restricted shares), blocked buys and
+  `account_exhausted`.
+- **Restricted lots through terminal events** (`settlement="gfv_aware"`): a
+  lot bought with unsettled proceeds becomes a successor lot of
+  `shares x ratio` with the same free date (kept alongside the successor's own
+  lots, and listed in `result.restrictions`); the cash paid for restricted
+  shares is a receivable due on that free date; cash for unrestricted shares
+  settles at once. `settled_only` / `immediate` hold no restricted lots.
+- **Cost solve under constraints:** with any of these options, a rebalance's
+  post-cost NAV `N` is solved on the basket that will actually trade. Each
+  risk name's value after the open is `clip(w x N, floor, cap)`: the floor is
+  its gfv-restricted shares (they cannot be sold before their free date), the
+  cap is its holding when it is ineligible or terminated, a forced exit goes
+  to its floor, and a name with no Open stays where it is. Purchases are
+  limited to what the settlement mode can fund at that open (`immediate`:
+  settled cash + sale proceeds + selling the cash sleeve; `gfv_aware`: also
+  receivables, with the shares restricted; `settled_only`: settled cash only).
+  A shortfall scales every purchase by the same factor (no first-come
+  priority). The cash-sleeve trade is derived from those executable trades:
+  under `immediate` / `gfv_aware` the sleeve is sold only to fund purchases;
+  under `settled_only` it is sold down to its residual target, so the cash
+  settles for a later open. **Caveat:** scheduled orders are not retried when that
+  cash settles. If the settlement date is not itself a scheduled open, the
+  proceeds are parked back in the cash sleeve. A sparse `settled_only` schedule
+  can therefore stay uninvested indefinitely (regression
+  `TestRound3FollowUps::test_settled_only_sparse_schedule_never_invests`). Use
+  `immediate` (or `gfv_aware`) with an explicit calendar. Every trade, the sleeve's included, pays its own
+  rate. `N = before - cost(N)` is solved by bisection on `[0, before]`; the
+  residual must be within `1e-9 x before`, otherwise `SolverConvergenceError`
+  is raised (no unconverged allocation is ever traded). Examples (flat
+  prices, free cash sleeve):
+  - $1,000, A = B = 50%, B ineligible, 15 bp on A:
+    `A = 0.5 x (1000 - 0.0015 A) = $499.625281`.
+  - `gfv_aware`, T+3: A = 50% bought 01-09 (restricted to 01-12); 01-10
+    target A = 0%, B = 25%. A stays $500, B is bought for $250 by selling
+    $250 of the cash sleeve (B restricted to that sale's settlement), cash
+    sleeve $250.
+  - 9,900 bps on A and B, targets 90% / 10%: `N = 1000 / 1.99 = $502.512563`
+    with weights exactly 90% / 10%.
+- **Exhausted account:** NAV 0 at an open (e.g. a zero-recovery event on the
+  whole book) stops all trading for the rest of the run. `return` is -1 on the
+  session NAV reaches 0 and 0 afterwards; exposure, weights, turnover, cost and
+  `unsettled_weight` are 0; no NaN/inf; one `account_exhausted` event.
+- The ledger's `turnover` is two-way (buys + sells) / NAV, cash-sleeve trades
+  included; one-way turnover is computed from `fills`.
+
+Fixtures with hand-computed expectations: `tests/test_screener_engine_0a.py`
+and `tests/test_screener_engine_0a_audit.py` (the PR #574 audit and round-2
+regressions). The scale test runs 300 symbols x 260 sessions in the default
+suite (`immediate` at 15 bp under both PIT policies, `gfv_aware` with a
+70-session lag so restrictions span every rebalance, and 9,000 bps); a `slow`
+variant runs 500 x 2,750. It rebuilds cash + receivables each session from
+the fills and each terminal event's cash consideration, checks every forced
+sale against its own symbol's membership, and checks each scheduled open's
+allocation (exact sales to the bounded goal, one funding factor for
+purchases, no idle funding when it is below 1). Default-path parity with the pre-0A engine is
+`tests/test_target_weight_default_parity_0a.py` (240 seeded runs against a
+frozen copy of `origin/main`'s engine, `check_exact=True`).
+
+### Delisting dates from the parquet corpus
+
+`config["parquet_delisting_dates"] = True` makes
+`get_delisting_dates(..., "parquet")` audit the requested security keys
+(`helpers/survivorship.py`, `parquet_delisting_report()` for the structured
+form). Semantics (PR #574 round-2):
+
+- A dated `TICKER-YYYYMM` file means the security **terminated**; it does not
+  say **when**. A file truncated inside its stamp month (`BSC-200805` ending
+  2008-05-01) looks exactly like a complete one, so the last bar is never used
+  as the date and no other date (month end, etc.) is inferred. Such a file is
+  `terminal_date_unverified`: `is_terminal=True`, `terminal_date=None`,
+  `last_bar` informational, listed in the report's `"unverified"`.
+- A date is returned only when **authoritative metadata** confirms it:
+  `config["parquet_terminal_dates"]` (or the `terminal_dates=` argument), a
+  `{security_key: date}` mapping or a `.json` / `.csv` file
+  (`security_key`, `terminal_date`), read by `load_terminal_dates()`. This is
+  the hook for the Phase 0B terminal-event ledger. The file must agree: last
+  bar on or before the date, at most `stale_after_sessions` (5) XNYS sessions
+  before it, and (dated files) in the stamp month. Otherwise the record is
+  `terminal_date_conflict` (in `"inconsistent"`) and gets no date.
+- A bare file that stops early is `data_ended` (stale or missing bars), never
+  a delisting. An impossible stamp is `invalid_stamp`; a dated file whose last
+  bar is outside its stamp month is `stamp_inconsistent`.
+- Until the ledger exists, `get_delisting_dates(..., "parquet")` therefore
+  returns `{}` for dated files and logs the unverified ones. With the flag off
+  (the default) parquet runs are unchanged.
+
 ## Config / CLI
 
 | Key | Default | Meaning |

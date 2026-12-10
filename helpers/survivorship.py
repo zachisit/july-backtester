@@ -20,6 +20,12 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def _parquet_delisting_flag(config: dict | None) -> bool:
+    """``config["parquet_delisting_dates"]`` as a strict boolean (PR #574 audit #10)."""
+    from helpers.config_validator import config_flag
+    return config_flag(config, "parquet_delisting_dates")
+
+
 def get_delisting_dates(symbols: list[str], data_provider: str, config: dict) -> dict[str, str]:
     """
     Return dict of {symbol: delisting_date} for all delisted symbols.
@@ -53,6 +59,10 @@ def get_delisting_dates(symbols: list[str], data_provider: str, config: dict) ->
         return _get_delisting_dates_norgate(symbols, config)
     elif data_provider == "polygon":
         return _get_delisting_dates_polygon(symbols, config)
+    elif data_provider == "parquet" and _parquet_delisting_flag(config):
+        # Opt-in (Phase 0A, private-strategies-2#2): default keeps the
+        # "unknown provider" path below, so existing parquet runs are unchanged.
+        return _get_delisting_dates_parquet(symbols, config)
     elif data_provider in ("yahoo", "csv"):
         logger.warning(
             f"[WARNING] Data provider '{data_provider}' does not support delisting "
@@ -162,6 +172,321 @@ def _get_delisting_dates_polygon(symbols: list[str], config: dict) -> dict[str, 
             continue
 
     return delisting_dates
+
+
+#: ``parquet_delisting_records`` status values.
+#: A terminal date confirmed by authoritative metadata (``terminal_dates``)
+#: and consistent with the file's last bar. The only status with a date.
+PARQUET_DELISTED = "delisted"
+#: Dated ``TICKER-YYYYMM`` file, last bar in the stamp month, no metadata. The
+#: stamp proves the security terminated; nothing proves WHEN: a file truncated
+#: inside the stamp month (``BSC-200805`` ending 2008-05-01) looks the same as a
+#: complete one, so the last bar is reported (``last_bar``) but is not a date
+#: (PR #574 round-2 #1).
+PARQUET_TERMINAL_UNVERIFIED = "terminal_date_unverified"
+PARQUET_ACTIVE = "active"            # bars run to the corpus end
+PARQUET_DATA_ENDED = "data_ended"    # live (bare) file that stops early: stale/missing, NOT a delisting
+PARQUET_MISSING = "missing_file"     # no file named exactly this security key
+PARQUET_EMPTY = "empty"              # file exists but has no bars
+#: Dated file whose last bar is not in its YYYYMM month (e.g. a truncated
+#: ``BSC-200805`` ending 2008-04-30). The stamp says the security ended; the
+#: file does not say when, so no terminal date is returned (PR #574 audit #4).
+PARQUET_STAMP_INCONSISTENT = "stamp_inconsistent"
+#: ``TICKER-YYYYMM`` whose YYYYMM is not a calendar month (``-200813``).
+PARQUET_INVALID_STAMP = "invalid_stamp"
+#: Metadata gives a terminal date the file contradicts: bars after it, or the
+#: file stopping more than ``stale_after_sessions`` sessions before it
+#: (truncated), or (dated files) a last bar outside the stamp month.
+PARQUET_TERMINAL_CONFLICT = "terminal_date_conflict"
+#: Statuses that need correction or authoritative metadata before use.
+PARQUET_INCONSISTENT_STATUSES = (PARQUET_STAMP_INCONSISTENT, PARQUET_INVALID_STAMP,
+                                 PARQUET_TERMINAL_CONFLICT)
+#: Statuses whose security is known to have terminated.
+PARQUET_TERMINAL_STATUSES = (PARQUET_DELISTED, PARQUET_TERMINAL_UNVERIFIED)
+
+
+def _valid_stamp(stamp: str) -> bool:
+    """True if *stamp* is a real ``YYYYMM`` month (1800-2199, month 1-12)."""
+    return (len(stamp) == 6 and stamp.isdigit() and 1800 <= int(stamp[:4]) <= 2199
+            and 1 <= int(stamp[4:]) <= 12)
+
+
+def _naive_day(value) -> pd.Timestamp:
+    """A date as a tz-naive midnight Timestamp. A tz-aware value is taken in
+    its own zone's calendar day (``2008-06-30 20:00-04:00`` is 2008-06-30)."""
+    ts = pd.Timestamp(value)
+    if ts.tz is not None:
+        ts = ts.tz_localize(None)
+    return ts.normalize()
+
+
+def load_terminal_dates(source) -> dict[str, pd.Timestamp]:
+    """Authoritative terminal dates, ``{security_key: Timestamp}`` (Phase 0A hook).
+
+    The hook for the Phase 0B terminal-event ledger: the only way a parquet
+    security gets a delisting date (see :func:`parquet_delisting_records`).
+    *source* is ``None`` (no metadata), a mapping ``{security_key: date}``, or
+    the path of a file: ``.json`` holding that mapping or a list of
+    ``{"security_key": ..., "terminal_date": ...}`` records, or ``.csv`` with
+    ``security_key`` and ``terminal_date`` columns. Keys are exact security
+    keys (``BSC-200805``), not tickers. A date that does not parse raises
+    ``ValueError``; a tz-aware date is taken as its own calendar day.
+    """
+    import json
+    import os
+
+    if source is None:
+        return {}
+    if isinstance(source, (str, os.PathLike)):
+        path = os.fspath(source)
+        if path.lower().endswith(".csv"):
+            frame = pd.read_csv(path, dtype=str)
+            missing = {"security_key", "terminal_date"} - set(frame.columns)
+            if missing:
+                raise ValueError(f"terminal-date file {path} is missing columns {sorted(missing)}")
+            source = dict(zip(frame["security_key"], frame["terminal_date"]))
+        elif path.lower().endswith(".json"):
+            with open(path, encoding="utf-8") as fh:
+                source = json.load(fh)
+            if isinstance(source, list):
+                try:
+                    source = {r["security_key"]: r["terminal_date"] for r in source}
+                except (KeyError, TypeError) as exc:
+                    raise ValueError(f"terminal-date file {path}: each record needs "
+                                     f"security_key and terminal_date") from exc
+        else:
+            raise ValueError(f"terminal-date file must be .json or .csv, got {path!r}")
+    if not isinstance(source, dict):
+        raise ValueError(f"terminal dates must be a mapping {{security_key: date}} or a "
+                         f".json/.csv path, got {type(source).__name__}")
+    out = {}
+    for key, value in source.items():
+        try:
+            day = _naive_day(value)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"terminal date for {key!r} is not a date: {value!r}") from exc
+        if pd.isna(day):
+            raise ValueError(f"terminal date for {key!r} is missing")
+        out[str(key)] = day
+    return out
+
+
+def parquet_delisting_records(symbols: list[str], config: dict, *,
+                              corpus_end=None, stale_after_sessions: int = 5,
+                              terminal_dates=None) -> dict[str, dict]:
+    """Terminal-date audit of parquet security keys (Phase 0A, private-strategies-2#2).
+
+    The Norgate-derived corpus names a delisted security ``TICKER-YYYYMM``
+    ("held this ticker until YYYYMM"); a live security is a bare ``TICKER``
+    file. Only the dated file is evidence that the security **ended**, and it
+    is evidence of that alone: the file's last bar is not evidence of the
+    date, because a file truncated inside its stamp month looks exactly like
+    a complete one (PR #574 round-2 #1). A bare file whose bars stop before
+    the corpus end is stale or truncated data, and a gap inside a file is
+    missing bars. Neither is a terminal event, and this adapter never reports
+    one as such.
+
+    A terminal **date** comes only from authoritative metadata,
+    *terminal_dates* (default ``config["parquet_terminal_dates"]``; see
+    :func:`load_terminal_dates`), the hook for the Phase 0B terminal-event
+    ledger. It is returned only if the file agrees: the last bar is on or
+    before the date and at most ``stale_after_sessions`` XNYS sessions before
+    it (a file stopping earlier is truncated), and a dated file's last bar is
+    in its stamp month. No date is ever inferred (not the last bar, not the
+    month end).
+
+    Each symbol is loaded by its exact file name (no dated-file fallback or
+    respelling, see ``services.parquet_service.find_parquet_identity_safe``),
+    so a bare ``CB`` is the live file only and ``CB-201601`` is Chubb Corp.
+
+    Parameters
+    ----------
+    symbols : security keys (``"AAPL"``, ``"BSC-200805"``).
+    config : CONFIG (``parquet_data_dir``, ``parquet_terminal_dates``).
+    corpus_end : last session of the corpus. Default: the latest bar among
+        the requested files (pass it explicitly when auditing a few names).
+    stale_after_sessions : a bare file ending more than this many XNYS
+        sessions before ``corpus_end`` is ``data_ended``; also the largest
+        gap allowed between a last bar and a confirmed terminal date.
+    terminal_dates : authoritative ``{security_key: date}`` mapping or file
+        path; overrides ``config["parquet_terminal_dates"]``.
+
+    Returns
+    -------
+    ``{symbol: record}`` with keys ``status`` (one of the ``PARQUET_*``
+    values), ``is_terminal`` (the security is known to have ended:
+    ``delisted`` or ``terminal_date_unverified``), ``terminal_date``
+    (``YYYY-MM-DD``, only for ``delisted``, i.e. confirmed by metadata; else
+    None), ``terminal_date_confirmed`` (the metadata date, whatever the
+    status, or None), ``terminal_date_source`` (``"metadata"`` or None),
+    ``stamp`` (``YYYYMM`` or None), ``stamp_consistent`` (last bar falls in
+    the stamp month; None for bare files and invalid stamps), ``first_bar``,
+    ``last_bar`` (informational, never a terminal date by itself),
+    ``sessions_after_last_bar`` (XNYS sessions from the last bar to
+    ``corpus_end``), ``gap_sessions`` / ``max_gap_sessions`` (XNYS sessions
+    with no bar between the first and last bar, total and longest run) and
+    ``file``.
+
+    Statuses of a dated file without metadata: ``terminal_date_unverified``
+    (last bar in the stamp month), ``stamp_inconsistent`` (last bar outside
+    it, PR #574 audit #4) or ``invalid_stamp`` (``-200813``, audit #9). With
+    metadata: ``delisted`` or ``terminal_date_conflict``. A tz-aware
+    ``corpus_end`` is taken as its own calendar day.
+    """
+    import os
+
+    from helpers.rule_based_universe import parse_security, resolve_parquet_dir
+    from helpers.target_weight_portfolio import xnys_sessions
+    from services.parquet_service import find_parquet_identity_safe
+
+    if terminal_dates is None:
+        terminal_dates = (config or {}).get("parquet_terminal_dates")
+    confirmed = load_terminal_dates(terminal_dates)
+    parquet_dir = resolve_parquet_dir(config)
+    loaded: dict[str, tuple] = {}
+    out: dict[str, dict] = {}
+    for symbol in symbols:
+        _, stamp = parse_security(str(symbol))
+        meta = confirmed.get(str(symbol))
+        record = {"status": PARQUET_MISSING, "is_terminal": False, "terminal_date": None,
+                  "terminal_date_confirmed": None if meta is None else str(meta.date()),
+                  "terminal_date_source": None,
+                  "stamp": stamp, "stamp_consistent": None, "first_bar": None,
+                  "last_bar": None, "sessions_after_last_bar": None, "gap_sessions": None,
+                  "max_gap_sessions": None, "file": None}
+        out[symbol] = record
+        path = find_parquet_identity_safe(str(symbol), parquet_dir)
+        if path is None:
+            continue
+        record["file"] = os.path.basename(path)
+        frame = pd.read_parquet(path)
+        close = next((c for c in frame.columns if str(c).lower() == "close"), None)
+        idx = frame.index if close is None else frame[close].dropna().index
+        idx = pd.DatetimeIndex(idx)
+        if idx.tz is not None:
+            idx = idx.tz_convert("UTC").tz_localize(None)
+        idx = idx.normalize().unique().sort_values()
+        if idx.empty:
+            record["status"] = PARQUET_EMPTY
+            continue
+        loaded[symbol] = (idx, stamp, meta)
+        record["first_bar"] = str(idx[0].date())
+        record["last_bar"] = str(idx[-1].date())
+    if not loaded:
+        return out
+    end = (_naive_day(corpus_end) if corpus_end is not None
+           else max(idx[-1] for idx, _, _ in loaded.values()))
+    first = min(idx[0] for idx, _, _ in loaded.values())
+    horizon = max([end, first] + [m for _, _, m in loaded.values() if m is not None])
+    sessions = xnys_sessions(first, horizon)
+    for symbol, (idx, stamp, meta) in loaded.items():
+        record = out[symbol]
+        inside = sessions[(sessions >= idx[0]) & (sessions <= idx[-1])]
+        missing = ~inside.isin(idx)
+        record["gap_sessions"] = int(missing.sum())
+        longest = run = 0
+        for m in missing:
+            run = run + 1 if m else 0
+            longest = max(longest, run)
+        record["max_gap_sessions"] = int(longest)
+        after = int(((sessions > idx[-1]) & (sessions <= end)).sum())
+        record["sessions_after_last_bar"] = after
+        valid = stamp is not None and _valid_stamp(stamp)
+        if valid:
+            record["stamp_consistent"] = idx[-1].strftime("%Y%m") == stamp
+        if stamp is not None and not valid:
+            record["status"] = PARQUET_INVALID_STAMP
+        elif meta is not None:
+            # Authoritative date: returned only if the file agrees with it.
+            lag = int(((sessions > idx[-1]) & (sessions <= meta)).sum())
+            agrees = (idx[-1] <= meta and lag <= stale_after_sessions
+                      and record["stamp_consistent"] is not False)
+            if agrees:
+                record["status"] = PARQUET_DELISTED
+                record["is_terminal"] = True
+                record["terminal_date"] = str(meta.date())
+                record["terminal_date_source"] = "metadata"
+            else:
+                record["status"] = PARQUET_TERMINAL_CONFLICT
+        elif stamp is not None:
+            if record["stamp_consistent"]:
+                record["status"] = PARQUET_TERMINAL_UNVERIFIED
+                record["is_terminal"] = True
+            else:
+                record["status"] = PARQUET_STAMP_INCONSISTENT
+        elif after > stale_after_sessions:
+            record["status"] = PARQUET_DATA_ENDED
+        else:
+            record["status"] = PARQUET_ACTIVE
+    return out
+
+
+def parquet_delisting_report(symbols: list[str], config: dict, *, corpus_end=None,
+                             stale_after_sessions: int = 5, terminal_dates=None) -> dict:
+    """Delisting dates plus the records that cannot give one (Phase 0A).
+
+    Returns ``{"dates": {symbol: "YYYY-MM-DD"}, "unverified": {symbol:
+    record}, "inconsistent": {symbol: record}, "data_ended": {symbol:
+    record}, "records": {symbol: record}}``. ``dates`` is exactly what
+    ``get_delisting_dates(..., "parquet")`` returns: dates confirmed by
+    authoritative metadata (*terminal_dates* or
+    ``config["parquet_terminal_dates"]``) and consistent with the file.
+    ``unverified`` holds dated files with no metadata: the security
+    terminated, its date is unknown (``last_bar`` is informational; PR #574
+    round-2 #1). ``inconsistent`` holds dated files whose last bar is outside
+    their stamp month, whose stamp is not a calendar month (audit #4, #9),
+    or whose metadata the file contradicts: they need a correction.
+    ``data_ended`` holds live files that stop early (never delistings).
+    """
+    records = parquet_delisting_records(symbols, config, corpus_end=corpus_end,
+                                        stale_after_sessions=stale_after_sessions,
+                                        terminal_dates=terminal_dates)
+    return {
+        "dates": {s: r["terminal_date"] for s, r in records.items()
+                  if r["status"] == PARQUET_DELISTED},
+        "unverified": {s: r for s, r in records.items()
+                       if r["status"] == PARQUET_TERMINAL_UNVERIFIED},
+        "inconsistent": {s: r for s, r in records.items()
+                         if r["status"] in PARQUET_INCONSISTENT_STATUSES},
+        "data_ended": {s: r for s, r in records.items() if r["status"] == PARQUET_DATA_ENDED},
+        "records": records,
+    }
+
+
+def _get_delisting_dates_parquet(symbols: list[str], config: dict) -> dict[str, str]:
+    """``{symbol: date}`` for metadata-confirmed terminal dates only.
+
+    A dated file proves the security terminated, not the date, so without
+    ``config["parquet_terminal_dates"]`` (the Phase 0B terminal-event ledger
+    hook) nothing is returned. Unverified, inconsistent and data-ended files
+    are logged, never returned; see :func:`parquet_delisting_report`.
+    """
+    report = parquet_delisting_report(symbols, config)
+    records = report["records"]
+    ended = sorted(report["data_ended"])
+    if ended:
+        logger.warning(
+            f"[WARNING] {len(ended)} live parquet file(s) stop before the corpus end without "
+            f"a delisting record (stale or missing bars, NOT treated as delisted): {ended[:20]}"
+        )
+    unverified = sorted(report["unverified"])
+    if unverified:
+        logger.warning(
+            f"[WARNING] {len(unverified)} dated parquet file(s) show the security terminated, "
+            f"but no authoritative terminal date confirms when (a file can be truncated inside "
+            f"its stamp month). They get NO delisting date; supply "
+            f"config['parquet_terminal_dates']: {unverified[:20]}"
+        )
+    bad = sorted(report["inconsistent"])
+    if bad:
+        detail = [f"{s} ({records[s]['status']}, last bar {records[s]['last_bar']})" for s in bad[:20]]
+        logger.warning(
+            f"[WARNING] {len(bad)} parquet file(s) have an invalid YYYYMM stamp, a last bar "
+            f"outside the stamp month, or a terminal date their bars contradict. They are NOT "
+            f"given a delisting date; correct them (survivorship.parquet_delisting_report): "
+            f"{detail}"
+        )
+    return dict(report["dates"])
 
 
 def adjust_for_survivorship(
