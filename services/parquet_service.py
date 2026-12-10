@@ -192,6 +192,42 @@ def _find_parquet_exact(symbol: str, parquet_dir: str) -> str | None:
     return None
 
 
+def identity_safe(config: dict | None) -> bool:
+    """True when ``config["identity_safe_loading"]`` is on (default off).
+
+    Phase 0A of private-strategies-2#2. In this mode a requested symbol is a
+    security key and is loaded only from the file of exactly that name. The
+    PIT layer skips ``PIT_TICKER_NORMALISATION`` successor aliases in the same
+    mode (see :mod:`helpers.point_in_time`).
+    """
+    return bool((config or {}).get("identity_safe_loading", False))
+
+
+def find_parquet_identity_safe(symbol: str, parquet_dir: str) -> str | None:
+    """The file named exactly *symbol* (``CB`` -> ``CB.parquet``,
+    ``CB-201601`` -> ``CB-201601.parquet``), or ``None``.
+
+    Only the filesystem-safe spellings of the same name are tried (the
+    reserved-name guard ``CON`` -> ``_CON``, ``I:VIX`` -> ``I_VIX``), each as
+    given and upper-cased. Unlike :func:`_find_parquet` there is no fallback
+    to a ``TICKER-YYYYMM`` file for a bare ticker, no dashed -> dotted share
+    class respelling and no case-insensitive directory scan: each of those can
+    hand back a different security than the one named.
+    """
+    if not os.path.isdir(parquet_dir):
+        logger.warning(f"Parquet data directory does not exist: {parquet_dir}")
+        return None
+    names = set(os.listdir(parquet_dir))
+    for safe in _filename_candidates(symbol):
+        for candidate in (f"{safe}.parquet", f"{safe.upper()}.parquet"):
+            # Membership in the listing, not os.path.isfile: on a
+            # case-insensitive filesystem isfile("cb.parquet") is True for
+            # CB.parquet, which is a respelling.
+            if candidate in names:
+                return os.path.join(parquet_dir, candidate)
+    return None
+
+
 def _normalise_columns(df: pd.DataFrame) -> pd.DataFrame:
     """
     Ensure the DataFrame has the canonical column names
@@ -356,12 +392,25 @@ def get_price_data(symbol: str, start_date: str, end_date: str | date | None, co
     UTC DatetimeIndex named 'Datetime', or None on any error / no data.
     """
     parquet_dir = _resolve_dir(config)
-    # Prefer the user's literal sanitized filename (I:VIX -> I_VIX.parquet),
-    # then fall back to the provider-normalized convention (I:VIX -> VIX).
-    # An index-prefixed request (I:VIX, ^VIX) never falls back to a bare
-    # equity file in a Norgate-convention corpus (#521).
     requested_symbol = symbol
-    filepath = _find_parquet(requested_symbol, parquet_dir)
+    if identity_safe(config):
+        # Phase 0A (private-strategies-2#2): the symbol IS the security key.
+        # Exactly that file or nothing: no dated-file fallback, no share-class
+        # or provider-normalised respelling, no index mapping.
+        filepath = find_parquet_identity_safe(requested_symbol, parquet_dir)
+        if filepath is None:
+            logger.warning(
+                f"identity_safe_loading: no file named exactly '{requested_symbol}' in "
+                f"{parquet_dir}. Not falling back to a dated or respelled file; request "
+                f"the security key (e.g. 'TICKER-YYYYMM') explicitly."
+            )
+            return None
+    else:
+        # Prefer the user's literal sanitized filename (I:VIX -> I_VIX.parquet),
+        # then fall back to the provider-normalized convention (I:VIX -> VIX).
+        # An index-prefixed request (I:VIX, ^VIX) never falls back to a bare
+        # equity file in a Norgate-convention corpus (#521).
+        filepath = _find_parquet(requested_symbol, parquet_dir)
     symbol = normalize_ticker(requested_symbol, "parquet")
     if filepath is None:
         canonical = _index_canonical(requested_symbol)

@@ -182,6 +182,24 @@ class UnifiedMarketDataProvider:
         out.index.name = "Datetime"
         return out
 
+    def get_price_data_exact(self, symbol, start_date=None, end_date=None):
+        """Engine-compatible OHLCV from the file named exactly *symbol*, or None.
+
+        Identity-safe read (Phase 0A, private-strategies-2#2): no respelling
+        and no fallback to another file sharing the bare ticker.
+        """
+        p = os.path.join(self.merged_dir, f"{symbol}.parquet")
+        if os.path.basename(p) not in set(os.listdir(self.merged_dir)):
+            logger.warning("identity_safe_loading: no merged file named exactly '%s'", symbol)
+            return None
+        df = self._slice(pd.read_parquet(p), start_date, end_date)
+        if df.empty:
+            return None
+        out = df[_CANON].rename(columns=_RENAME).copy()
+        out.index = pd.DatetimeIndex(out.index).normalize()
+        out.index.name = "Datetime"
+        return out
+
     def get_price_data_for_intervals(self, symbol, intervals, warmup_days=400,
                                      exit_buffer_days=10):
         """Resolve and combine the correct parquet file for each PIT spell."""
@@ -495,13 +513,28 @@ def _provider(config=None):
 
 
 def get_price_data(symbol, start_date=None, end_date=None, config=None):
-    """Module-level fetcher matching services.* signature."""
+    """Module-level fetcher matching services.* signature.
+
+    With ``config["identity_safe_loading"]`` (Phase 0A, private-strategies-2#2)
+    only the file named exactly *symbol* is read: no share-class respelling and
+    no date-aware choice among a recycled ticker's files.
+    """
+    if (config or {}).get("identity_safe_loading", False):
+        return _provider(config).get_price_data_exact(symbol, start_date, end_date)
     return _provider(config).get_price_data(symbol, start_date, end_date, config)
 
 
 def get_price_data_for_intervals(symbol, intervals, warmup_days=400,
-                                 exit_buffer_days=10):
-    """Module-level PIT spell fetcher for the merged provider."""
+                                 exit_buffer_days=10, config=None):
+    """Module-level PIT spell fetcher for the merged provider.
+
+    Refused under ``config["identity_safe_loading"]``: it resolves a file per
+    spell and concatenates them, which can splice two securities together.
+    """
+    if (config or {}).get("identity_safe_loading", False):
+        raise ValueError("get_price_data_for_intervals concatenates per-spell files and is "
+                         "refused under identity_safe_loading; load each security key with "
+                         "get_price_data instead")
     return _provider().get_price_data_for_intervals(
         symbol, intervals, warmup_days=warmup_days,
         exit_buffer_days=exit_buffer_days)
