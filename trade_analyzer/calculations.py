@@ -47,12 +47,12 @@ def calculate_sortino_ratio(
          return np.nan
     try:
         mar_daily = (1 + risk_free_rate)**(1 / trading_days_per_year) - 1
-        negative_returns = daily_returns[daily_returns < mar_daily]
-        if negative_returns.empty:
-             avg_daily_return_check = daily_returns.mean()
-             return np.inf if avg_daily_return_check > mar_daily else np.nan
-        downside_diff_sq = (negative_returns - mar_daily)**2
-        downside_deviation = np.sqrt(downside_diff_sq.mean())
+        # Downside deviation per Sortino & Price: the mean of squared shortfalls
+        # is taken over ALL observations; bars at/above the MAR contribute 0.
+        # (Averaging over only the below-MAR bars inflates the denominator by
+        # sqrt(N / N_below) and understates Sortino.)
+        shortfall = np.minimum(daily_returns - mar_daily, 0.0)
+        downside_deviation = np.sqrt((shortfall**2).mean())
         if downside_deviation < 1e-10:
             avg_daily_return_check = daily_returns.mean()
             return np.inf if avg_daily_return_check > mar_daily else np.nan
