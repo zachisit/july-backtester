@@ -120,6 +120,39 @@ risk-weight drift instead of signed exposure.
   A `price_only` run is refused unless `portfolio_allow_price_only=True`. In
   that case page 1 of the report carries a PRICE-ONLY flag.
 
+## Calendar-rebalanced universes (Phase 0A, private-strategies-2#2)
+
+Engine-level options of `simulate_target_weights` for a scheduled
+cross-sectional portfolio over a large, changing universe (e.g. 10 active names
+at 10% plus an equal-weight benchmark sleeve over the PIT S&P 500). They are
+**library arguments only**: the `--portfolio-strategy` runner and the plugin
+registry do not pass them yet. Every option defaults off, and with all of them
+off the engine is byte-for-byte the band engine above.
+
+| Argument | Effect |
+|---|---|
+| `rebalance_signal_dates=[...]` | Explicit calendar of **decision closes** (non-sessions snap to the prior session). The book is re-formed at the next open, and only then; band and product entry/exit triggers are off. Every position, retained ones included, is reset to its target. |
+| `eligible=<bool DataFrame>` + `pit_exit_policy` | PIT membership at each close. A non-member cannot be bought or topped up at the next open (capped at the holding; the freed weight stays in the cash sleeve). `"hold_through"`: a held name that leaves is kept until a rebalance, where the strategy's target applies (it can be kept or cut, never increased). `"force_exit"`: it is sold in full at the next open, on or off schedule (`Reason="pit_forced_exit"`). Needs `rebalance_signal_dates`. |
+| `allow_missing_prices=True` | Risk symbols may have NaN prices (not yet listed, ended, gaps). No Open = no trade that session (held: marked at last close; unheld: weight stays in the cash sleeve). A held symbol whose data has **ended** must be settled by a terminal event, else `MissingTerminalEvent`. Needs `rebalance_signal_dates`. |
+| `terminal_events={sym: TerminalEvent(date, cash_per_share, successor, ratio)}` | At the first session on/after `date`, held shares become settled cash and/or successor shares, at no trading cost. Covers cash deals, stock deals, mixed deals and zero-recovery bankruptcies. The security can never be bought again. |
+
+Supporting pieces:
+
+- `active_plus_sleeve_weights(selected, sleeve, slot_weight=0.10, n_slots=10)`
+  nets the active slots and the sleeve into one weight per symbol, so the
+  engine trades only the net change.
+- Costs for this use are plain notional: `cost_bps={s: 15 for s in symbols}`
+  (15 bp per side on every buy and sell, resizes and sleeve trades included;
+  no per-share commission). Use a constant-price `CASH` column (price 1.0,
+  cost 0) as the cash sleeve, and `settlement="immediate"` unless the study
+  models a cash account.
+- `result.events` logs terminal settlements, forced exits (and deferrals when
+  there is no Open), and blocked buys.
+- The ledger's `turnover` is two-way (buys + sells) / NAV, cash-sleeve trades
+  included; one-way turnover is computed from `fills`.
+
+Fixtures with hand-computed expectations: `tests/test_screener_engine_0a.py`.
+
 ## Config / CLI
 
 | Key | Default | Meaning |
