@@ -334,3 +334,100 @@ class TestGfvForcedExit:
         assert sell["Reason"] == "pit_forced_exit" and sell["Shares"] == pytest.approx(100)
         assert r.ledger.loc[D[4], "A_shares"] == 0.0
         assert r.ledger.loc[D[4], "unsettled"] == pytest.approx(1000)
+
+
+# ===========================================================================
+# PR #574 round-2 review (zachisit/july-backtester#574)
+# ===========================================================================
+
+# ---------------------------------------------------------------------------
+# R2-2. gfv restrictions and settlement funding inside the constrained solve
+# ---------------------------------------------------------------------------
+
+class TestRestrictedAllocationInTheSolve:
+    """Flat A, B (and C) at $10, CASH at $1, $1,000, gfv_aware, 3-session lag.
+    01-09: A = 50% (bought with CASH proceeds settling 01-12, so restricted).
+    01-10: A = 0%, B = 25%. A cannot be sold before 01-12; B is attainable by
+    selling CASH, and those proceeds fund B as a restricted purchase."""
+
+    SYMS = ["A", "B", "C"]
+    N = 6
+
+    def _run(self, second, fee=0.0):
+        p = {s: [(10, 10)] * self.N for s in self.SYMS}
+        opens, closes = _frames(p, self.N)
+        t = _targets({0: {"A": .5}, 1: second}, self.SYMS, self.N)
+        return _run(opens, closes, t, self.SYMS, settlement="gfv_aware",
+                    rebalance_signal_dates=[D[0], D[1]],
+                    cost_bps={"A": fee, "B": fee, "C": fee})
+
+    def test_restricted_floor_and_cash_funded_buy(self):
+        r = self._run({"B": .25})
+        row = r.ledger.loc[D[2]]
+        assert row["A_value"] == pytest.approx(500, rel=1e-12)
+        assert row["B_value"] == pytest.approx(250, rel=1e-12)
+        assert row[f"{CASH}_value"] == pytest.approx(250, rel=1e-12)
+        assert row["nav"] == pytest.approx(1000, rel=1e-12) and row["unsettled"] == pytest.approx(0, abs=1e-9)
+        f = r.fills[r.fills["Date"] == D[2]].set_index("Symbol")
+        assert "A" not in f.index                                   # restricted: never sold
+        assert f.loc[CASH, "Side"] == "SELL" and f.loc[CASH, "Notional"] == pytest.approx(250, rel=1e-12)
+        assert f.loc["B", "Side"] == "BUY" and f.loc["B", "Shares"] == pytest.approx(25, rel=1e-12)
+        # B was paid with the CASH sale's receivable -> restricted until it settles.
+        assert f.loc["B", "UnsettledFunding"] == pytest.approx(250, rel=1e-12)
+        assert f.loc["B", "RestrictedUntil"] == D[5]
+
+    def test_restricted_floor_with_15bp_fees(self):
+        r = self._run({"B": .25}, fee=15)
+        f = .0015
+        n1 = 1000 / (1 + f / 2)                  # 01-09: N = 1000 - f * N/2
+        a = n1 / 2                               # A bought 01-09, restricted
+        n2 = n1 / (1 + f / 4)                    # 01-10: N = n1 - f * N/4 (only B trades, CASH free)
+        b = n2 / 4
+        cash = n1 / 2 - b * (1 + f)              # CASH sold to fund B and its fee
+        assert a == pytest.approx(499.625281, abs=1e-6)
+        row = r.ledger.loc[D[2]]
+        assert row["A_value"] == pytest.approx(a, rel=1e-12)
+        assert row["B_value"] == pytest.approx(b, rel=1e-12)
+        assert row[f"{CASH}_value"] == pytest.approx(cash, rel=1e-12)
+        assert row["nav"] == pytest.approx(n2, rel=1e-12)
+        assert row["B_weight"] == pytest.approx(.25, rel=1e-10)
+        assert row["cost"] == pytest.approx(f * b, rel=1e-12)
+
+    def test_funding_limit_is_shared_proportionally(self):
+        # 01-10: B = C = 30% while A (50%) stays restricted. Only the $500 of
+        # CASH can fund them, so each gets half ($250), not B $300 / C $200.
+        r = self._run({"B": .3, "C": .3})
+        row = r.ledger.loc[D[2]]
+        assert row["A_value"] == pytest.approx(500, rel=1e-12)
+        assert row["B_value"] == pytest.approx(250, rel=1e-12)
+        assert row["C_value"] == pytest.approx(250, rel=1e-12)
+        assert row[f"{CASH}_value"] == pytest.approx(0, abs=1e-9)
+
+
+# ---------------------------------------------------------------------------
+# R2-3. The post-cost solve converges (or raises), at any accepted fee
+# ---------------------------------------------------------------------------
+
+class TestSolverConvergence:
+    def _run(self, **kw):
+        opens, closes = _frames({"A": [(10, 10)] * 3, "B": [(10, 10)] * 3}, 3)
+        return _run(opens, closes, _targets({0: {"A": .9, "B": .1}}, ["A", "B"], 3), ["A", "B"],
+                    rebalance_signal_dates=[D[0]], cost_bps={"A": 9900, "B": 9900}, **kw)
+
+    def test_9900_bps_reaches_the_exact_fixed_point(self):
+        r = self._run()
+        nav = 1000 / 1.99                        # N = 1000 - 0.99 N
+        assert nav == pytest.approx(502.512562814, abs=1e-9)
+        row = r.ledger.loc[D[1]]
+        assert row["nav"] == pytest.approx(nav, rel=1e-12)
+        assert row["A_weight"] == pytest.approx(.9, rel=1e-12)
+        assert row["B_weight"] == pytest.approx(.1, rel=1e-12)
+        f = _risk_fills(r, 1).set_index("Symbol")
+        assert f.loc["A", "Notional"] == pytest.approx(.9 * nav, rel=1e-12)
+        assert f.loc["B", "Notional"] == pytest.approx(.1 * nav, rel=1e-12)
+
+    def test_unconverged_solve_raises(self, monkeypatch):
+        import helpers.target_weight_portfolio as twp
+        monkeypatch.setattr(twp, "_SOLVE_RTOL", -1.0)       # nothing can satisfy it
+        with pytest.raises(twp.SolverConvergenceError):
+            self._run()

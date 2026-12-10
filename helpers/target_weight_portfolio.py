@@ -101,6 +101,19 @@ class FundingViolation(AssertionError):
     """Raised when a simulated account would borrow or hold a negative amount."""
 
 
+class SolverConvergenceError(RuntimeError):
+    """The Phase 0A post-cost NAV solve did not reach its tolerance.
+
+    Raised instead of trading on an unconverged allocation (PR #574 round-2
+    review #3). The default band engine never raises it.
+    """
+
+
+#: Relative tolerance of the Phase 0A post-cost NAV solve: |before - cost(N) - N|
+#: must be at most ``_SOLVE_RTOL x before``.
+_SOLVE_RTOL = 1e-9
+
+
 class MissingTerminalEvent(ValueError):
     """A held symbol's price data ended and no terminal event settles it.
 
@@ -470,6 +483,42 @@ def active_plus_sleeve_weights(selected, sleeve, slot_weight: float = 0.10,
     return out
 
 
+def _solve_post_cost_nav(gap, before, date=None) -> float:
+    """Post-cost NAV ``N`` with ``gap(N) = before - cost(N) - N = 0`` (Phase 0A).
+
+    ``cost`` is continuous in ``N`` with ``gap(0) >= 0`` (fees are below 100%,
+    so the trades cannot cost more than the account) and ``gap(before) <= 0``
+    (costs are non-negative), so ``[0, before]`` brackets a root. Bisection
+    keeps the low end affordable (``gap >= 0``) and halves the bracket until
+    it cannot shrink in floating point. The returned ``N`` must satisfy
+    ``|gap(N)| <= _SOLVE_RTOL x before``; otherwise
+    :class:`SolverConvergenceError` is raised rather than trading on an
+    unconverged answer (PR #574 round-2 review #3).
+    """
+    lo, hi = 0.0, float(before)
+    g_hi = gap(hi)
+    if g_hi >= 0:
+        root, resid = hi, g_hi
+    else:
+        g_lo = gap(lo)
+        for _ in range(2000):
+            mid = 0.5 * (lo + hi)
+            if not lo < mid < hi:
+                break
+            g_mid = gap(mid)
+            if g_mid >= 0:
+                lo, g_lo = mid, g_mid
+            else:
+                hi = mid
+        root, resid = lo, g_lo
+    if not (np.isfinite(resid) and abs(resid) <= _SOLVE_RTOL * before):
+        when = f"{pd.Timestamp(date).date()}: " if date is not None else ""
+        raise SolverConvergenceError(
+            f"{when}post-cost NAV solve did not converge: N={root!r}, residual {resid!r} "
+            f"> {_SOLVE_RTOL!r} x {before!r}")
+    return root
+
+
 def _pay_gfv(amount, cash, receivables, lots, unit_cost):
     """Fund a gfv_aware risk purchase: settled cash first, then receivables.
 
@@ -588,11 +637,24 @@ def simulate_target_weights(
         ``{symbol: TerminalEvent}``: settle a held security into cash and/or a
         successor at its effective date (see :class:`TerminalEvent`).
 
-    With any Phase 0A option, a rebalance's post-cost NAV is solved on the
-    basket that will actually trade: forced exits, no-price holds and blocked
-    buys are applied inside the solve, the weight they free stays in the cash
-    sleeve, and that cash-sleeve trade is charged at its own rate (PR #574
-    audit #6). The default band engine keeps its original solve.
+    With any Phase 0A option, a rebalance's post-cost NAV ``N`` is solved on
+    the basket that will actually trade (PR #574 audit #6, round-2 #2, #3).
+    Each risk name's value after the open is ``clip(w x N, floor, cap)``:
+    the floor is its gfv-restricted shares (unsellable before their free
+    date), the cap its holding when it is terminated or not a member, a
+    forced exit goes to its floor and a name with no Open stays as it is.
+    Purchases are limited to what the settlement mode can fund at this open
+    (settled cash; ``gfv_aware`` adds receivables and this open's sale
+    proceeds, ``immediate`` adds sale proceeds; both can also sell the cash
+    sleeve); a shortfall scales every purchase by the same factor. The
+    cash-sleeve trade is derived from those executable trades: under
+    ``gfv_aware`` / ``immediate`` the sleeve is sold only to fund purchases,
+    under ``settled_only`` it is sold to its residual target (its proceeds
+    settle for a later open); leftover settled cash is parked in it. Every
+    trade, the sleeve's included, is charged at its own rate. ``N`` solves
+    ``N = before - cost(N)`` by bisection on ``[0, before]`` and must meet
+    ``|residual| <= 1e-9 x before``, otherwise :class:`SolverConvergenceError`
+    is raised. The default band engine keeps its original solve.
 
     **Exhausted account** (audit #8, Phase 0A options only): if NAV at an
     open is zero (e.g. a zero-recovery terminal event on the whole book), the
@@ -826,33 +888,96 @@ def simulate_target_weights(
                 for j in np.flatnonzero(forced):
                     reasons[j] = "pit_forced_exit"
 
-            def _constrain(raw, log=False):
-                """Phase 0A trading constraints on a desired-value vector:
-                forced exits -> 0, no Open -> unchanged, no buys of terminated
-                or ineligible names. On a rebalance the weight they free stays
-                in the cash sleeve (audit #6)."""
-                out = raw.copy()
-                if forced is not None:
-                    out[:n_risk][forced] = 0.0
+            if extended:
+                # Phase 0A trading constraints as per-symbol bounds on the
+                # value held after this open (PR #574 audit #6, round-2 #2):
+                # no Open -> unchanged; gfv-restricted shares -> a floor (they
+                # cannot be sold yet); forced exit -> down to that floor; a
+                # terminated or ineligible name -> never above its holding.
+                lo = np.zeros(n_risk)
+                hi = np.full(n_risk, np.inf)
                 for j in range(n_risk):
                     if not tradable[i, j]:
-                        if log and out[j] != old[j]:
-                            event_log.append({"Date": date, "Symbol": symbols[j],
-                                              "Event": ("forced_exit_deferred" if reasons[j] != "rebalance"
-                                                        else "trade_blocked_no_price"),
-                                              "Detail": "no Open this session"})
-                        out[j] = old[j]
-                    elif out[j] > old[j] and (
-                            terminated[j] or (member is not None and i > 0 and not member[i - 1, j])):
-                        if log:
+                        lo[j] = hi[j] = old[j]
+                        continue
+                    if gfv and restricted[j]:
+                        locked = sum(shares for _, shares in restricted[j])
+                        lo[j] = min(locked, q[j]) * op[i, j]
+                    if forced is not None and forced[j]:
+                        hi[j] = lo[j]
+                    elif terminated[j] or (member is not None and i > 0 and not member[i - 1, j]):
+                        hi[j] = old[j]
+
+                def _plan(risk_values, nav_goal):
+                    """Executable trades for desired risk values within the
+                    bounds: (desired value per symbol, total cost).
+
+                    Purchases are limited by what this settlement mode can
+                    fund at this open (settled cash; plus receivables and this
+                    open's sale proceeds under gfv_aware; plus sale proceeds
+                    under immediate; plus, in both of those, selling the cash
+                    sleeve). A shortfall scales every purchase by one factor
+                    (proportional, not first-come). The cash-sleeve trade is
+                    derived from the executable risk trades: under gfv_aware /
+                    immediate the sleeve is sold only to fund purchases; under
+                    settled_only (whose sleeve proceeds cannot fund anything
+                    today) it is sold down to its residual target as before,
+                    so the cash is settled for a later open. Settled cash left
+                    over is parked in the sleeve, charged at its own rate."""
+                    risk_old = old[:n_risk]
+                    fr, fc, oc = fees[:n_risk], fees[-1], old[-1]
+                    buy = np.maximum(risk_values - risk_old, 0.0)
+                    sell = np.maximum(risk_old - risk_values, 0.0)
+                    need = float((buy * (1 + fr)).sum())
+                    proceeds = float((sell * (1 - fr)).sum())
+                    c0 = max(cash, 0.0)
+                    if settlement == IMMEDIATE:
+                        own = c0 + proceeds
+                    elif gfv:
+                        own = c0 + pending + proceeds
+                    else:
+                        own = c0
+                    sleeve_funds = settlement != SETTLED_ONLY
+                    cap = own + (oc * (1 - fc) if sleeve_funds else 0.0)
+                    if need > cap:
+                        buy = buy * (cap / need)
+                        need = cap
+                    if sleeve_funds:
+                        sleeve_sale = min(max(need - own, 0.0) / (1 - fc), oc)
+                    elif rebalance:
+                        sleeve_sale = max(oc - max(nav_goal - float(risk_values.sum()), 0.0), 0.0)
+                    else:
+                        sleeve_sale = 0.0
+                    if settlement == IMMEDIATE:
+                        left = own + sleeve_sale * (1 - fc) - need
+                    else:
+                        # gfv_aware spends settled cash before receivables;
+                        # settled_only spends settled cash only.
+                        left = c0 - need
+                    park = max(left, 0.0) / (1 + fc)
+                    out = np.empty(len(symbols))
+                    out[:n_risk] = risk_old - sell + buy
+                    out[-1] = oc - sleeve_sale
+                    return out, float((fr * (buy + sell)).sum()) + fc * (sleeve_sale + park)
+
+                def _log_blocks(raw):
+                    """Events for the trades the bounds refuse (raw = wanted risk values)."""
+                    want = raw.copy()
+                    if forced is not None:
+                        want[forced] = 0.0
+                    for j in range(n_risk):
+                        if not tradable[i, j]:
+                            if want[j] != old[j]:
+                                event_log.append({"Date": date, "Symbol": symbols[j],
+                                                  "Event": ("forced_exit_deferred" if reasons[j] != "rebalance"
+                                                            else "trade_blocked_no_price"),
+                                                  "Detail": "no Open this session"})
+                        elif want[j] > old[j] and (
+                                terminated[j] or (member is not None and i > 0 and not member[i - 1, j])):
                             event_log.append({"Date": date, "Symbol": symbols[j],
                                               "Event": ("buy_blocked_terminated" if terminated[j]
                                                         else "buy_blocked_ineligible"),
-                                              "Detail": f"desired={out[j]!r} held={old[j]!r}"})
-                        out[j] = old[j]
-                if rebalance:
-                    out[-1] = max(float(raw.sum()) - float(out[:n_risk].sum()), 0.0)
-                return out
+                                              "Detail": f"desired={want[j]!r} held={old[j]!r}"})
 
             if rebalance and not extended:
                 # Plan the allocation on post-cost NAV; purchases below are still
@@ -862,29 +987,36 @@ def simulate_target_weights(
                     after = before - float((fees * np.abs(weights * after - old)).sum())
                 desired_values = weights * after
             elif rebalance:
-                # Audit #6: solve post-cost NAV on the basket that will actually
-                # trade (constraints applied, freed weight in the cash sleeve,
-                # cash-sleeve trades charged), not on the unconstrained target.
-                after = before
-                for _ in range(100):
-                    nxt = before - float((fees * np.abs(_constrain(weights * after) - old)).sum())
-                    if nxt == after:
-                        break
-                    after = nxt
-                desired_values = _constrain(weights * after, log=True)
+                # Audit #6 / round-2 #2-#3: solve post-cost NAV N on the basket
+                # that will actually trade. N = before - cost(N), where cost(N)
+                # is the cost of _plan(clip(w N, lo, hi)): bounds, funding
+                # limits and the derived cash-sleeve trade included. cost is
+                # continuous in N, g(0) > 0 and g(before) <= 0, so bisection on
+                # g(N) = before - cost(N) - N brackets a root; the residual is
+                # then checked and an unconverged solve raises.
+                def _gap(n):
+                    return before - _plan(np.clip(weights[:n_risk] * n, lo, hi), n)[1] - n
+
+                after = _solve_post_cost_nav(_gap, before, date)
+                _log_blocks(weights[:n_risk] * after)
+                desired_values = _plan(np.clip(weights[:n_risk] * after, lo, hi), after)[0]
             else:
-                # Off-schedule forced exit: sell those names, leave the rest.
-                desired_values = _constrain(old, log=True)
+                # Off-schedule forced exit: sell those names (down to any
+                # gfv-restricted floor), leave the rest.
+                _log_blocks(old[:n_risk].copy())
+                desired_values = _plan(np.clip(old[:n_risk], lo, hi), before)[0]
             sells = np.maximum(old - desired_values, 0.0)
             for j, sale in enumerate(sells):
                 full_exit = bool(weights[j] == 0) if not extended else bool(desired_values[j] == 0)
                 if gfv and j < n_risk and restricted[j]:
                     # Shares bought with still-unsettled proceeds cannot be sold yet.
                     locked = sum(shares for _, shares in restricted[j])
-                    wanted = sale
                     sale = min(sale, max(q[j] - locked, 0.0) * op[i, j])
                     full_exit = False
-                    if extended and reasons[j] == "pit_forced_exit" and wanted - sale > tiny:
+                    # A forced exit wants every share; what the restriction
+                    # floor keeps is deferred (only when there is an Open).
+                    if (extended and reasons[j] == "pit_forced_exit" and tradable[i, j]
+                            and old[j] - sale > tiny):
                         event_log.append({"Date": date, "Symbol": symbols[j],
                                           "Event": "forced_exit_deferred",
                                           "Detail": (f"restricted shares={locked!r} until "
