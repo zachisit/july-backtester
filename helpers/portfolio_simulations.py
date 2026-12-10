@@ -304,7 +304,20 @@ def _stop_exit_reason(stop_config, fill, stop_level, side="long", pos=None):
 
 # Stop types whose level is fixed before the fill (not anchored to it), so the
 # fill can already be through them on the entry bar (#499).
-_STRUCTURAL_STOP_TYPES = frozenset({"atr", "signal_bar", "signal_bar_low"})
+_STRUCTURAL_STOP_TYPES = frozenset({"atr", "signal_bar", "signal_bar_low", "signal_column"})
+
+
+def _signal_column_name(stop_config):
+    """The strategy column a ``{"type": "signal_column", "column": ...}`` stop
+    reads (#548). Raises ValueError when it is missing or blank: there is no
+    sensible default, and silently reading nothing would take no trades."""
+    col = stop_config.get("column")
+    if not isinstance(col, str) or not col.strip():
+        raise ValueError(
+            "stop type 'signal_column' needs a 'column' key naming the strategy "
+            "column that holds the stop level, e.g. "
+            '{"type": "signal_column", "column": "StopPrice"} (#548)')
+    return col
 
 
 def _simple_atr(df, period):
@@ -520,8 +533,9 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
         Per-symbol extra columns the strategy returned next to ``Signal``,
         indexed like the signal series. Read: ``raw_low`` (the signal bar's
         UNADJUSTED low, for the ``signal_bar_low`` stop, #501, and the
-        as-traded share scale, #509) and ``entry_score`` (score-based entry
-        priority, #500). Only values at the signal bar are read.
+        as-traded share scale, #509), ``entry_score`` (score-based entry
+        priority, #500) and, for a ``signal_column`` stop, the column it
+        names (#548). Only values at the signal bar are read.
     split_events : dict[str, dict], optional
         ``{symbol: {"events": [(ex, ratio), ...], "from": "YYYY-MM-DD" | None}}``
         from :mod:`helpers.split_events` (#509): the symbol's split history, usable
@@ -593,6 +607,9 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
         a function so the rule is stated in one place (#501 QA round 2)."""
         return reason in _AT_OPEN_EXIT_REASONS
 
+    # signal_column (#548): fail fast on a config without its column.
+    _sigcol = (_signal_column_name(stop_config)
+               if stop_config.get("type") == "signal_column" else None)
     if stop_config.get("type") == "signal_bar_low" and any(
             (s == -2).any() for s in signals.values()):
         logger.warning("signal_bar_low is a long-only stop type: short entries in this "
@@ -1100,6 +1117,53 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
         # never touched it. 8 dp is far below any price tick.
         return round(stop_raw * (float(adj_low) / float(raw_low)), 8)
 
+    _sigcol_warned = set()
+
+    def _signal_column_level(symbol, df, signal_date, side="long"):
+        """Initial stop for ``{"type": "signal_column", "column": "StopPrice"}`` (#548).
+
+        The strategy's own level, read from its ``column`` at the SIGNAL bar
+        (signal_aux first, then a column of that name on the price frame). It
+        is on the engine's price scale as-is: the strategy computed it on the
+        same frame the engine fills on, so no adjustment factor is applied.
+
+        NaN -- and so no trade, see the entry blocks -- when the value is
+        missing, non-finite, non-positive, or on the wrong side of the signal
+        bar's Close (long: must be below it; short: above it). A level that is
+        valid at the signal bar but gapped through by the fill is the #499
+        entry-gap case and is handled by ``gap_below_stop_on_entry``.
+        """
+        if pd.isna(signal_date):
+            return np.nan
+        v = _aux_value(symbol, signal_date, _sigcol)
+        if pd.isna(v) and _sigcol in df.columns and signal_date in df.index:
+            v = df.at[signal_date, _sigcol]
+        try:
+            v = float(v)
+        except (TypeError, ValueError):
+            v = np.nan
+        ref = df.at[signal_date, 'Close'] if signal_date in df.index else np.nan
+        ok = (np.isfinite(v) and v > 0 and pd.notna(ref)
+              and (v < ref if side == "long" else v > ref))
+        return v if ok else np.nan
+
+    def _reject_signal_column_entry(symbol, side, signal_date, df):
+        """Count + warn for a signal_column entry that has no usable stop (#548)."""
+        v = _aux_value(symbol, signal_date, _sigcol)
+        if pd.isna(v) and _sigcol in df.columns and signal_date in df.index:
+            v = df.at[signal_date, _sigcol]
+        _d = signal_date.date() if hasattr(signal_date, "date") else signal_date
+        detail = f"{symbol} {side} {_d} {_sigcol}={v}"
+        _sizing_diag.record("no_signal_column_stop", symbol, detail=detail)
+        if symbol not in _sigcol_warned:
+            _sigcol_warned.add(symbol)
+            logger.warning("signal_column: no usable stop in column %r (%s); entry "
+                           "skipped -- the level must be set on the signal bar, "
+                           "below its Close for a long, above it for a short. "
+                           "Further skips for %s are counted, not logged (#548)",
+                           _sigcol, detail, symbol)
+        _cand(symbol, side, signal_date, False, "no_stop")
+
     def _sbl_trail_update(symbol, pos, date):
         """Ratchet a ``signal_bar_low`` trail after the bar's stop check (#501).
 
@@ -1235,6 +1299,13 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
             if pd.notna(_lvl) and (_lvl < entry_price or not guard):
                 stop_loss_level = _lvl
 
+        elif _stype == 'signal_column':
+            # #548: the strategy's own level from its signal frame. Same
+            # protective-side guard as signal_bar / signal_bar_low.
+            _lvl = _signal_column_level(symbol, df, signal_date, side="long")
+            if pd.notna(_lvl) and (_lvl < entry_price or not guard):
+                stop_loss_level = _lvl
+
         elif _stype == 'trailing_atr':
             # Sleeve A mechanic. Lock ATR at the breakout (signal) bar and keep it
             # fixed for the whole trade — stop, target, and trail all use this one
@@ -1357,6 +1428,17 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                            if _initial_risk_per_share > 0 and pos['shares'] > 0 else None)
             _pct = net_pnl / _pos_value if _pos_value > 0 else -1.0
 
+        # The assumption price can sit outside every bar (zero), so it counts
+        # toward the excursion along with the held bars.
+        _ep = pos['entry_price']
+        _held = portfolio_data[symbol].loc[pos['entry_date']:delisting_ts]
+        _lo = min(_held['Low'].min(), exit_price) if not _held.empty else exit_price
+        _hi = max(_held['High'].max(), exit_price) if not _held.empty else exit_price
+        if side == "short":
+            mae_pct, mfe_pct = (_hi - _ep) / _ep, (_ep - _lo) / _ep
+        else:
+            mae_pct, mfe_pct = (_lo - _ep) / _ep, (_hi - _ep) / _ep
+
         trade_counter += 1
         trade_log.append({
             'Symbol': symbol, 'Trade': f"{'Short' if side == 'short' else 'Long'} {trade_counter}",
@@ -1366,7 +1448,7 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
             'Shares': pos['shares'], 'PosSizeMult': pos.get('size_mult', 1.0),
             'is_win': 1 if net_pnl > 0 else 0,
             'HoldDuration': _hold_duration_days(pos['entry_date'], delisting_ts),
-            'MAE_pct': 0.0, 'MFE_pct': 0.0, 'ExitReason': "Delisting",
+            'MAE_pct': mae_pct, 'MFE_pct': mfe_pct, 'ExitReason': "Delisting",
             'InitialRisk': _initial_risk_per_share, 'RMultiple': _r_multiple,
             **pos.get('features', {}),
         })
@@ -2077,6 +2159,14 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                             _s_gap_lvl = _lvl
                         if _lvl is not None and _lvl > ep:
                             _s_stop = _lvl
+                elif _sc_type == 'signal_column':
+                    # #548: the strategy's level, above the signal-bar Close.
+                    # Same protective-side guard as signal_bar above.
+                    _lvl = _signal_column_level(symbol, df, sig_date, side="short")
+                    if pd.notna(_lvl):
+                        _s_gap_lvl = _lvl
+                        if _lvl > ep:
+                            _s_stop = _lvl
                 elif _sc_type == 'trailing_atr':
                     # Signal bar -- as above. This is the LOCKED ATR, fixed for
                     # the whole trade, so stop/target/trail all inherited the
@@ -2111,6 +2201,13 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                         _cand(symbol, "short", sig_date, False, "gap_below_stop")
                         continue
                     _s_gap_exit_now = True
+                # signal_column (#548): no usable strategy stop -> no trade,
+                # whatever the sizing method (a gapped entry under
+                # exit_at_open is taken and stopped at the fill, as #499 does).
+                if (_sc_type == 'signal_column' and pd.isna(_s_stop)
+                        and not _s_gap_exit_now):
+                    _reject_signal_column_entry(symbol, "short", sig_date, df)
+                    continue
                 # #550: risk is measured from the fill the short records, not the
                 # raw `ep`. The stop LEVEL stays anchored where it was set above;
                 # only the sizing/InitialRisk distance moves to the slipped fill.
@@ -2800,6 +2897,13 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                         _cand(symbol, "long", signal_date, False, "gap_below_stop")
                         continue
                     _gap_exit_now = True
+            # signal_column (#548): a missing / NaN / wrong-side strategy stop
+            # takes no trade under every sizing method, not only the risk ones.
+            if (stop_config.get("type") == "signal_column" and not _gap_exit_now
+                    and pd.isna(_initial_long_stop(symbol, df, signal_date,
+                                                   raw_entry_price, entry_price)[0])):
+                _reject_signal_column_entry(symbol, "long", signal_date, df)
+                continue
 
             # Equity buying power nets out collateral held by open shorts (#430);
             # futures buying power is governed by reserved_margin instead.
@@ -2925,10 +3029,11 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                                 sizing_kwargs["stop_distance_pct"] = (
                                     (raw_entry_price - _sb_lvl) / raw_entry_price)
 
-                # fixed_risk (#501) and any signal_bar_low sizing: take the
-                # distance from the SAME resolver that sets the position's stop
-                # rather than predicting it with another ladder (#391).
-                if sizing_method == "fixed_risk" or stop_config.get("type") == "signal_bar_low":
+                # fixed_risk (#501) and any signal_bar_low / signal_column (#548)
+                # sizing: take the distance from the SAME resolver that sets the
+                # position's stop rather than predicting it with another ladder (#391).
+                if (sizing_method == "fixed_risk"
+                        or stop_config.get("type") in ("signal_bar_low", "signal_column")):
                     _fr_stop = _initial_long_stop(symbol, df, signal_date,
                                                   raw_entry_price, entry_price)[0]
                     _fr_dist = (entry_price - _fr_stop) if pd.notna(_fr_stop) else np.nan

@@ -1,0 +1,76 @@
+name: Discord PR activity
+
+# Posts one line per PR/issue event to the private #pr-activity Discord channel.
+# pull_request_target is used so fork PRs (outside contributors) also notify: it runs
+# in the base repo with the secret. This workflow never checks out or runs PR code,
+# and every user-controlled string (titles, bodies, logins) is passed as an env var
+# and JSON-encoded by jq, never interpolated into the shell script.
+
+on:
+  pull_request_target:
+    types: [opened, reopened, synchronize, ready_for_review, review_requested, closed]
+  pull_request_review:
+    types: [submitted]
+  issue_comment:
+    types: [created]
+  issues:
+    types: [opened, closed, reopened]
+
+permissions: {}
+
+jobs:
+  notify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Post to Discord
+        env:
+          WEBHOOK: ${{ secrets.DISCORD_PR_WATCH_WEBHOOK_URL }}
+          EVENT: ${{ github.event_name }}
+          ACTION: ${{ github.event.action }}
+          REPO: ${{ github.event.repository.name }}
+          ACTOR: ${{ github.actor }}
+          PR_NUM: ${{ github.event.pull_request.number }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          PR_MERGED: ${{ github.event.pull_request.merged }}
+          PR_SHA: ${{ github.event.pull_request.head.sha }}
+          REVIEW_STATE: ${{ github.event.review.state }}
+          REVIEW_URL: ${{ github.event.review.html_url }}
+          REQUESTED: ${{ github.event.requested_reviewer.login }}
+          ISSUE_NUM: ${{ github.event.issue.number }}
+          ISSUE_TITLE: ${{ github.event.issue.title }}
+          ISSUE_URL: ${{ github.event.issue.html_url }}
+          ISSUE_IS_PR: ${{ github.event.issue.pull_request != null }}
+          COMMENT_URL: ${{ github.event.comment.html_url }}
+        run: |
+          set -euo pipefail
+          if [ -z "${WEBHOOK}" ]; then
+            echo "::warning::DISCORD_PR_WATCH_WEBHOOK_URL is not available to this run (for example a review on a fork PR); skipping."
+            exit 0
+          fi
+          case "$EVENT/$ACTION" in
+            pull_request_target/opened)            what="🆕 PR opened";            num=$PR_NUM; title=$PR_TITLE; url=$PR_URL ;;
+            pull_request_target/reopened)          what="♻️ PR reopened";          num=$PR_NUM; title=$PR_TITLE; url=$PR_URL ;;
+            pull_request_target/synchronize)       what="⬆️ pushed ${PR_SHA:0:8}"; num=$PR_NUM; title=$PR_TITLE; url=$PR_URL ;;
+            pull_request_target/ready_for_review)  what="👀 ready for review";     num=$PR_NUM; title=$PR_TITLE; url=$PR_URL ;;
+            pull_request_target/review_requested)  what="📨 review requested from ${REQUESTED:-a team}"; num=$PR_NUM; title=$PR_TITLE; url=$PR_URL ;;
+            pull_request_target/closed)
+              if [ "$PR_MERGED" = "true" ]; then what="✅ PR merged"; else what="✖️ PR closed"; fi
+              num=$PR_NUM; title=$PR_TITLE; url=$PR_URL ;;
+            pull_request_review/submitted)
+              case "$REVIEW_STATE" in approved) what="✅ approved";; changes_requested) what="🛑 changes requested";; *) what="💬 review";; esac
+              num=$PR_NUM; title=$PR_TITLE; url=$REVIEW_URL ;;
+            issue_comment/created)
+              if [ "$ISSUE_IS_PR" = "true" ]; then what="💬 PR comment"; else what="💬 issue comment"; fi
+              num=$ISSUE_NUM; title=$ISSUE_TITLE; url=$COMMENT_URL ;;
+            issues/*)  what="📌 issue ${ACTION}"; num=$ISSUE_NUM; title=$ISSUE_TITLE; url=$ISSUE_URL ;;
+            *) echo "unhandled $EVENT/$ACTION"; exit 0 ;;
+          esac
+          title=${title:0:120}
+          payload=$(jq -n --arg repo "$REPO" --arg num "$num" --arg what "$what" --arg actor "$ACTOR" \
+                          --arg title "$title" --arg url "$url" \
+            '{content: ("**\($repo)** #\($num) · \($what) by `\($actor)`\n\($title)\n<\($url)>"),
+              allowed_mentions: {parse: []}}')
+          curl -fsS -m 20 -H 'Content-Type: application/json' -d "$payload" "$WEBHOOK" >/dev/null
+          echo "posted: $REPO #$num $what"
