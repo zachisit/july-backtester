@@ -6,6 +6,9 @@ Dates are GitHub release dates; v1.6.1 and v1.7.0, which have tags but no GitHub
 
 ### Fixes
 
+- **Sortino ratio calculation corrected** (#573). `calculate_sortino_ratio` averaged the squared shortfalls over only the bars below the minimum acceptable return, instead of over all bars (bars at or above it count as 0, per Sortino & Price). The downside deviation was too large by sqrt(N / N_below), so Sortino was too low by the same factor. **Results change (PDF tearsheet and text report only):** the Sortino on the PDF KPI tile and in the text report. `main.py`'s terminal output and `overall_portfolio_summary.csv` are unchanged.
+  - **Size:** returns +2%, +2%, +2%, −2% at a 0% target: 7.94 → 15.87 (×2.0). With about half the bars below target the old value was about 29% too low (new/old ≈ 1.41).
+  - Tests: `tests/test_sortino_downside_deviation.py`.
 - **The tearsheet's SPY comparison is computed again, over the run's period, on the run's price basis** (#564). "SPY Buy & Hold Return", "Beta vs SPY" and "Alpha vs SPY" in `report.py`'s text report and PDF metrics. **Report-only:** `main.py`'s terminal output, `overall_portfolio_summary.csv` and `llm_verdict.json` are unchanged.
   - **N/A on every engine run since 2026-04-27 (`9c2ea8f`).** The report measures the strategy on the run's `_equity.csv`, which every provider but Norgate stamps in UTC, while the yfinance benchmark is tz-naive. The two indexes shared no dates, so all three lines printed `N/A` with no warning. The SPY chart overlays strip the timezone themselves and were unaffected. The curve is now read on wall-time dates, like the trades and `metrics_v3`.
   - **Same period as the strategy.** The benchmark was downloaded from the first trade's entry, not the curve's first bar (the run's start), so the buy-and-hold window could be months shorter than the strategy's. It now spans the curve, or the trade span when there is no curve.
