@@ -230,6 +230,23 @@ class TestWorkerInjection:
         assert got["Close"].notna().all()
         pd.testing.assert_frame_equal(got, efa.reindex(data["AAA"].index, method="ffill"))
 
+    def test_raw_df_is_the_unfilled_download(self):
+        data = {"AAA": _frame(START, END)}
+        efa = _frame("2020-06-01", END, base=50.0).iloc[::2]  # sparser -> filled copy repeats closes
+        seen = []
+        _run_task(data, "Toy", _probe(seen), extra_map={"Toy": {"efa": "EFA"}},
+                  extra_dfs={"EFA": efa})
+        raw = seen[0]["efa_raw_df"]
+        pd.testing.assert_frame_equal(raw, efa)          # only real bars, no ffill
+        assert not raw.index.equals(seen[0]["efa_df"].index)  # filled copy sits on the symbol's days
+
+    def test_raw_df_not_leaked_to_another_strategy(self):
+        data = {"AAA": _frame(START, END)}
+        seen = []
+        _run_task(data, "Other", _probe(seen), extra_map={"Toy": {"efa": "EFA"}},
+                  extra_dfs={"EFA": _frame(START, END)})
+        assert "efa_raw_df" not in seen[0]
+
     def test_not_leaked_to_another_strategy(self):
         data = {"AAA": _frame(START, END)}
         seen = []

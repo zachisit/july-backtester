@@ -457,6 +457,10 @@ def run_single_simulation(args):
                 extra_df = _extra_dfs.get(extra_symbol)
                 if extra_df is not None:
                     kwargs[f'{extra_key}_df'] = extra_df.reindex(df.index, method='ffill')
+                    # Unfilled copy as downloaded: only the days the symbol really
+                    # printed. Lets a plugin tell a stale (forward-filled) price
+                    # from a live one without reaching into engine globals.
+                    kwargs[f'{extra_key}_raw_df'] = extra_df
 
             if strategy_params:
                 kwargs.update(strategy_params)
