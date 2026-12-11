@@ -192,6 +192,56 @@
       }
     ]
   },
+  "futures_long_risk_parity": {
+    "equity_curve": [
+      100000.0,
+      99982.5,
+      100157.5,
+      100332.5,
+      100507.5,
+      100682.5,
+      100840.0,
+      100840.0,
+      100840.0,
+      100840.0
+    ],
+    "equity_len": 10,
+    "scalars": {
+      "Trades": 1,
+      "avg_recovery_days": 1.0,
+      "avg_trade_duration": 7.0,
+      "calmar_ratio": 1829.488001,
+      "initial_capital": 100000.0,
+      "max_drawdown": 0.000175,
+      "max_recovery_days": 1,
+      "pnl_percent": 0.0084,
+      "profit_factor": null,
+      "sharpe_ratio": 12.609566,
+      "win_rate": 1.0
+    },
+    "trade_log": [
+      {
+        "EntryDate": "2023-01-03T00:00:00",
+        "EntryPrice": 1005.0,
+        "ExitDate": "2023-01-10T00:00:00",
+        "ExitPrice": 1030.0,
+        "ExitReason": "Strategy Exit",
+        "HoldDuration": 7,
+        "InitialRisk": 50.25,
+        "MAE_pct": -0.01,
+        "MFE_pct": 0.035124,
+        "PosSizeMult": 1.0,
+        "Profit": 840.0,
+        "ProfitPct": 0.023881,
+        "RMultiple": 0.477612,
+        "Shares": 7.0,
+        "Symbol": "MESM6",
+        "Trade": "Long 1",
+        "VolumeImpact_bps": 0.0,
+        "is_win": 1
+      }
+    ]
+  },
   "futures_margin_bound_commission": {
     "equity_curve": [
       100000.0,

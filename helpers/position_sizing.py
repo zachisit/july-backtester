@@ -69,6 +69,13 @@ def calculate_position_size(
         - Kelly: win_rate, avg_win, avg_loss
         - Risk parity: stop_distance_pct
         - Risk-pct capped: stop_distance_points, point_value
+        - sizing_info (any method, optional): a dict this call writes to.
+          ``vol_parity`` / ``risk_parity`` set ``sizing_info["risk_budget"] =
+          True`` when the returned count is their risk budget at point_value 1
+          (one ATR / the stop distance costs ``target_risk_per_trade`` of
+          equity). It stays unset when they fall back to fixed allocation, a
+          dollar amount, so the engine converts that fallback to futures
+          contracts through margin exactly as it converts ``fixed``.
 
     Returns
     -------

@@ -642,13 +642,14 @@ class TestShortSideHonoursTheSizingMethod:
         out = self._book(method, instrument=instrument)
         if out.get("LNG") is None or out.get("SRT") is None:
             pytest.skip("no trade produced")
-        # Whole contracts: the legs may differ by one floor step. The long
-        # sizes risk_parity off a stop distance anchored to the slipped fill,
-        # the futures short off the raw open (#332), so 15.96 vs 16.0 raw
-        # contracts floor to 15 / 16 here.
-        tol = ({"abs": 1.0} if (instrument, method) == ("futures", "risk_parity")
-               else {"rel": 0.01})
-        assert out["SRT"] == pytest.approx(out["LNG"], **tol), (
+        if (instrument, method) == ("futures", "risk_parity"):
+            # Pinned exactly, not by tolerance: the long sizes risk_parity off
+            # a stop distance anchored to the slipped fill (5% of 100.25 =
+            # 5.0125 pt), the futures short off the raw open (5.0 pt; #332).
+            # floor(400 / (5.0125 * $5)) = 15 and 400 / (5.0 * $5) = 16.
+            assert (out["LNG"], out["SRT"]) == (15.0, 16.0), out
+            return
+        assert out["SRT"] == pytest.approx(out["LNG"], rel=0.01), (
             method, instrument, out)
 
     @staticmethod

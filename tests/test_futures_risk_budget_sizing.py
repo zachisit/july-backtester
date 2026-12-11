@@ -52,9 +52,13 @@ def _frame():
                          "Volume": 1e9, "ATR_14": ATR}, index=idx)
 
 
-def _run(symbol, method, stop, side, monkeypatch):
+def _run(symbol, method, stop, side, monkeypatch, atr=ATR, instruments=None):
     monkeypatch.setitem(ps.CONFIG, "position_sizing_method", method)
+    if instruments:
+        monkeypatch.setitem(ps.CONFIG, "instruments",
+                            {**ps.CONFIG["instruments"], **instruments})
     df = _frame()
+    df["ATR_14"] = atr
     entry = 1 if side == "long" else -2
     sig = pd.Series([0, entry, 0, -1, 0, 0], index=df.index)
     result = ps.run_portfolio_simulation(
@@ -114,3 +118,68 @@ def test_futures_fallback_to_fixed_sizes_like_fixed(settings, monkeypatch, metho
         {"MESM6": df}, {"MESM6": sig}, EQUITY, 0.10, None, None, None, NO_STOP)
     trade, = result["trade_log"]
     assert trade["Shares"] == 40.0
+
+
+# ---------------------------------------------------------------------------
+# PR #576 review: the other stop types, costs, a binding margin clamp and a
+# margined future with point_value 1. Every count is the risk budget
+# 0.02 * $1M = $20,000 divided by the per-contract dollar risk; before the
+# fix each was 1/initial_margin_pct (10x) larger, or rejected by heat.
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("side", ["long", "short"])
+@pytest.mark.parametrize("stop,distance_pts", [
+    ({"type": "atr", "multiplier": 2.0}, 2.0 * ATR),   # 100 pt -> 40
+    ({"type": "points", "value": 25.0}, 25.0),          #  25 pt -> 160
+    ({"type": "none"}, 3.0 * ATR),                      # 3xATR proxy, 150 pt -> 26
+])
+def test_futures_risk_parity_other_stop_types(settings, monkeypatch, side, stop, distance_pts):
+    trade = _run("MESM6", "risk_parity", stop, side, monkeypatch)
+    assert trade["Shares"] == np.floor(TARGET_RISK * EQUITY / (distance_pts * PV))
+
+
+COSTS = {"futures_commission_per_contract": 2.50, "futures_slippage_ticks": 1.0}
+
+
+@pytest.mark.parametrize("side", ["long", "short"])
+def test_futures_vol_parity_with_costs(settings, monkeypatch, side):
+    """vol_parity's count is ATR/price-invariant, so a one-tick slipped fill
+    and commission leave it at 80 contracts."""
+    trade = _run("MESM6", "vol_parity", NO_STOP, side, monkeypatch, instruments=COSTS)
+    assert trade["Shares"] == 80.0
+
+
+@pytest.mark.parametrize("side,expected", [
+    # Long: the ATR-stop fraction (100 / 5000 signal close) is applied to the
+    # slipped fill 5000.25, so 100.005 pt -> floor(39.998) = 39. Short: the
+    # stop is anchored to the raw open, 100 pt -> 40 (#332 anchor split).
+    ("long", 39.0), ("short", 40.0),
+])
+def test_futures_risk_parity_with_costs(settings, monkeypatch, side, expected):
+    trade = _run("MESM6", "risk_parity", {"type": "atr", "multiplier": 2.0},
+                 side, monkeypatch, instruments=COSTS)
+    assert trade["Shares"] == expected
+
+
+@pytest.mark.parametrize("side", ["long", "short"])
+@pytest.mark.parametrize("commission,expected", [
+    (0.0, 400.0),   # $1M / ($5000 * $5 * 10%) margin per contract
+    (2.5, 399.0),   # floor($1M / ($2500 + $2.50))
+])
+def test_futures_vol_parity_free_margin_clamp_binds(settings, monkeypatch, side,
+                                                    commission, expected):
+    """ATR 5 asks for 0.02 * 1e6 / (5 * $5) = 800 contracts, twice what the
+    free margin holds, so the clamp sets the size on each leg."""
+    trade = _run("MESM6", "vol_parity", NO_STOP, side, monkeypatch, atr=5.0,
+                 instruments={"futures_commission_per_contract": commission})
+    assert trade["Shares"] == expected
+
+
+@pytest.mark.parametrize("side", ["long", "short"])
+def test_margined_future_with_point_value_one(settings, monkeypatch, side):
+    """A margined future whose point_value is 1.0 still takes the risk-budget
+    conversion: 0.02 * 1e6 / (250 pt * $1) = 80 contracts (800 before)."""
+    trade = _run("XYZ", "risk_parity", PCT_STOP, side, monkeypatch,
+                 instruments={"overrides": {"XYZ": {"asset_class": "future",
+                                                    "point_value": 1.0}}})
+    assert trade["Shares"] == 80.0

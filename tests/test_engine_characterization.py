@@ -342,8 +342,11 @@ def _scenario(name):
         #
         # vol_parity because the short leg is INERT rather than merely
         # different, and vol_parity's response to ATR is the clearest way to
-        # show that: swept over ATR the long leg tracks 197/198/100/50 while the
-        # short stays pinned at 19. (@shardul0701 on #392.)
+        # show that: swept over ATR the long leg tracked 197/198/100/50 while the
+        # short stayed pinned at 19. (@shardul0701 on #392.) Those were the
+        # pre-#386 counts, still inflated by 1/initial_margin_pct; since
+        # vol_parity converts by point_value this scenario sizes 20 contracts
+        # = 0.02 * 100k / (20 ATR * $5/pt) (PR #576).
         df = _df([1000 - 5 * i for i in range(10)], atr=[20.0] * 10)
         sig = _sig(df, {1: -2, 6: -1})
         return ({"MESM6": df}, {"MESM6": sig},
@@ -517,6 +520,27 @@ def _scenario(name):
                                  "overrides": {}}},
                 {"type": "none"}, {})
 
+    if name == "futures_long_risk_parity":
+        # PR #576 review: the LONG leg's futures risk_parity sizing, end to end.
+        # Entry fills at the signal close, 1005, so the 5% stop is 50.25 points:
+        # floor(0.02 * 100k / (50.25 * $5/pt)) = 7 contracts. Before #576 the
+        # margin conversion sized 79 (10x the risk budget at 10% margin).
+        # Commission on, slippage ticks off so the stop distance is exactly
+        # 50 points (a slipped fill moves the long's anchor, #332).
+        df = _df([1000 + 5 * i for i in range(10)],
+                 opens=[1000 + 5 * i for i in range(10)], atr=[20.0] * 10)
+        sig = _sig(df, {1: 1, 6: -1})
+        return ({"MESM6": df}, {"MESM6": sig},
+                {"position_sizing_method": "risk_parity",
+                 "target_risk_per_trade": 0.02,
+                 "max_portfolio_heat": 1.0, "max_pct_adv": 0.0,
+                 "instruments": {"default_asset_class": "equity",
+                                 "futures_initial_margin_pct": 0.10,
+                                 "futures_commission_per_contract": 2.50,
+                                 "futures_slippage_ticks": 0.0,
+                                 "overrides": {}}},
+                {"type": "percentage", "value": 0.05}, {})
+
     if name == "kelly_short_with_history":
         # #386, kelly. Every other short scenario completes no trades before
         # its short entry, and kelly needs >= 10 completed trades before it
@@ -641,6 +665,8 @@ SCENARIOS = [
     "equity_short_non_fixed_method", "futures_short_non_fixed_method",
     "size_mults_both_legs", "kelly_short_with_history",
     "futures_margin_bound_commission",
+    # PR #576 -- the long leg's futures risk_parity conversion end to end.
+    "futures_long_risk_parity",
 ]
 
 
