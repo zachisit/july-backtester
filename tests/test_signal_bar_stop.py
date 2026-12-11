@@ -642,7 +642,13 @@ class TestShortSideHonoursTheSizingMethod:
         out = self._book(method, instrument=instrument)
         if out.get("LNG") is None or out.get("SRT") is None:
             pytest.skip("no trade produced")
-        assert out["SRT"] == pytest.approx(out["LNG"], rel=0.01), (
+        # Whole contracts: the legs may differ by one floor step. The long
+        # sizes risk_parity off a stop distance anchored to the slipped fill,
+        # the futures short off the raw open (#332), so 15.96 vs 16.0 raw
+        # contracts floor to 15 / 16 here.
+        tol = ({"abs": 1.0} if instrument == "futures"
+               else {"rel": 0.01})
+        assert out["SRT"] == pytest.approx(out["LNG"], **tol), (
             method, instrument, out)
 
     @staticmethod
@@ -748,7 +754,10 @@ class TestShortSideHonoursTheSizingMethod:
         return None, None
 
     @pytest.mark.parametrize("atr,mult", [
-        (205.0, 0.6),   # fractional contracts: floor(floor(x)*m) < floor(x*m)
+        # fractional contracts: floor(floor(x)*m) < floor(x*m). ATR 20.5 gives
+        # x = 3.9 contracts (0.004 * 100k / (20.5 * $5/pt)); it was 205.0 while
+        # vol_parity converted through margin, which inflated x by 1/0.10.
+        (20.5, 0.6),
         (0.2, 0.5),     # free-margin clamp binds at mult 1.0 but not at 0.5
     ])
     def test_futures_size_mults_apply_where_the_long_applies_them(self, atr, mult):
@@ -806,7 +815,10 @@ class TestShortSideHonoursTheSizingMethod:
         and the two legs then disagreed on the shrink (1800 / 1900). Both now
         take the largest count whose margin AND commission fit:
         floor(100,000 / (50 + 2.50)) = 1904."""
-        cfg = {"instruments": {"default_asset_class": "equity",
+        # target_risk 0.02 sizes vol_parity at 2000 contracts
+        # (0.02 * 100k / (0.2 * $5/pt)), over the 1904 the margin allows.
+        cfg = {"target_risk_per_trade": 0.02,
+               "instruments": {"default_asset_class": "equity",
                                "futures_initial_margin_pct": 0.10,
                                "futures_commission_per_contract": 2.50,
                                "futures_slippage_ticks": 0.0, "overrides": {}}}

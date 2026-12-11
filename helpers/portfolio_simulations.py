@@ -306,6 +306,12 @@ def _stop_exit_reason(stop_config, fill, stop_level, side="long", pos=None):
 # fill can already be through them on the entry bar (#499).
 _STRUCTURAL_STOP_TYPES = frozenset({"atr", "signal_bar", "signal_bar_low", "signal_column"})
 
+# Sizing methods whose share count is a risk budget at point_value 1 (one ATR
+# or the stop distance costs target_risk_per_trade of equity), not a dollar
+# allocation. They convert to instrument units by point_value only, never via
+# margin_required(), which would scale their risk by 1/initial_margin_pct.
+_RISK_BUDGET_SIZING_METHODS = frozenset({"vol_parity", "risk_parity"})
+
 
 def _signal_column_name(stop_config):
     """The strategy column a ``{"type": "signal_column", "column": ...}`` stop
@@ -2411,8 +2417,12 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                     # notional, which for a leveraged contract eventually floors
                     # to 0 forever as price appreciates.
                     _s_per_contract_margin = _inst.margin_required(inst_se, 1, ep)
-                    if _s_sizing_method not in ("risk_pct_capped",
-                                                "fixed_contracts", "fixed_risk"):
+                    # vol_parity / risk_parity are risk budgets, not dollar
+                    # allocations: convert by point_value (see the long leg).
+                    if _s_sizing_method in _RISK_BUDGET_SIZING_METHODS:
+                        shares = shares / inst_se.point_value
+                    elif _s_sizing_method not in ("risk_pct_capped",
+                                                  "fixed_contracts", "fixed_risk"):
                         shares = ((shares * _s_entry_fill)
                                   / _s_per_contract_margin
                                   if _s_per_contract_margin > 0 else 0.0)
@@ -3135,6 +3145,15 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                 # rather than duplication, so it survives #384 as an explicit gate.
                 if sizing_method in ("risk_pct_capped", "fixed_contracts", "fixed_risk"):
                     pass
+                # vol_parity / risk_parity answer in RISK-BUDGETED units at
+                # point_value 1 (one ATR / the stop distance costs
+                # target_risk_per_trade of equity), not a dollar allocation.
+                # Converting them through margin_required() like ``fixed``
+                # multiplied the contract count by 1/initial_margin_pct (10x
+                # at the default) and so the configured risk; dividing by
+                # point_value keeps the risk budget on every instrument.
+                elif sizing_method in _RISK_BUDGET_SIZING_METHODS:
+                    shares = shares / inst.point_value
                 # Convert equity-equivalent shares to futures contracts: use
                 # their dollar target for margined instruments, otherwise
                 # normalize by point_value (pv=1 for ordinary equities).

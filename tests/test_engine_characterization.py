@@ -504,8 +504,11 @@ def _scenario(name):
         return ({"MESM6": df_l, "MESZ6": df_s},
                 {"MESM6": _sig(df_l, {1: 1, 3: -1}),
                  "MESZ6": _sig(df_s, {5: -2, 7: -1})},
+                # target_risk 0.02 (was 0.004): vol_parity now converts by
+                # point_value, not margin, so 0.02 is what puts the order
+                # (2000 contracts) back over the margin bound this pins.
                 {"position_sizing_method": "vol_parity",
-                 "target_risk_per_trade": 0.004, "max_portfolio_heat": 1.0,
+                 "target_risk_per_trade": 0.02, "max_portfolio_heat": 1.0,
                  "max_pct_adv": 0.0,
                  "instruments": {"default_asset_class": "equity",
                                  "futures_initial_margin_pct": 0.10,
