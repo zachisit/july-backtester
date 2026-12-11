@@ -41,3 +41,35 @@ def test_sortino_with_extra_winning_bars_matches_textbook():
     padded = pd.Series(base + [0.01] * 20)
     got = calculations.calculate_sortino_ratio(padded, 0.0, 252)
     assert got == pytest.approx(_textbook_sortino(padded, 0.0, 252), rel=1e-9)
+
+def test_sortino_hand_computed_with_positive_mar():
+    # trading_days=1 -> MAR per period equals rf exactly (1% here).
+    # returns: +3%, -1%, +2%, -3%  -> mean = +0.25%, excess over MAR = -0.75%
+    # shortfalls vs MAR: [0, -2%, 0, -4%] -> squares sum = 0.0020
+    # DD = sqrt(0.0020 / 4) = sqrt(0.0005) = 0.0223606797749979
+    # Sortino = -0.0075 / 0.0223606797749979 = -0.33541019662496845
+    r = pd.Series([0.03, -0.01, 0.02, -0.03])
+    got = calculations.calculate_sortino_ratio(r, 0.01, 1)
+    assert got == pytest.approx(-0.33541019662496845, rel=1e-9)
+
+
+def test_sortino_all_bars_above_mar_is_inf():
+    r = pd.Series([0.01, 0.02, 0.03])
+    assert calculations.calculate_sortino_ratio(r, 0.0, 252) == np.inf
+
+
+def test_sortino_too_few_bars_is_nan():
+    assert np.isnan(calculations.calculate_sortino_ratio(pd.Series(dtype=float), 0.0, 252))
+    assert np.isnan(calculations.calculate_sortino_ratio(pd.Series([0.01]), 0.0, 252))
+
+
+def test_sortino_constant_zero_returns_is_nan():
+    r = pd.Series([0.0, 0.0, 0.0, 0.0])
+    assert np.isnan(calculations.calculate_sortino_ratio(r, 0.0, 252))
+
+
+def test_sortino_ignores_nan_bars():
+    r = pd.Series([0.02, 0.02, 0.02, -0.02])
+    with_nan = pd.Series([0.02, np.nan, 0.02, 0.02, -0.02])
+    assert calculations.calculate_sortino_ratio(with_nan, 0.0, 252) == pytest.approx(
+        calculations.calculate_sortino_ratio(r, 0.0, 252), rel=1e-9)
