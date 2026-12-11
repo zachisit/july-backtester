@@ -60,17 +60,12 @@ def _dependency_warning_for_failed_fetch(symbol: str, dependencies: dict) -> str
 def _comparison_fetch_symbol(symbol: str, provider: str) -> str:
     """The spelling main.py passes to the fetcher for a comparison/dependency symbol.
 
-    Parquet gets the symbol UNCHANGED (#521, PR #522 review). The parquet
-    reader resolves index prefixes itself (``I:VIX`` -> ``I_VIX`` -> ``$VIX``,
-    and bare only when ``parquet_bare_index_files`` is set). Pre-normalising
-    here stripped ``I:`` and handed it a bare ``VIX``, which it then took as a
-    plain ticker: VIX the stock, not the index. Every other provider keeps
-    the provider spelling it always got.
+    Parquet gets the symbol UNCHANGED (#521, PR #522 review); see
+    :func:`helpers.extra_symbols.fetch_spelling`, which strategy extra symbols
+    (#569) share so both fetches spell a symbol identically.
     """
-    from helpers.ticker_normalizer import normalize_ticker
-    if str(provider).lower() == "parquet":
-        return symbol
-    return normalize_ticker(symbol, provider)
+    from helpers.extra_symbols import fetch_spelling
+    return fetch_spelling(symbol, provider)
 
 
 def _pick_reference_df(comparison_dfs: dict) -> pd.DataFrame:
@@ -96,18 +91,23 @@ delisting_dates_global = None
 pit_member_masks_global = None
 intrabar_data_global = None
 split_events_global = None   # {symbol: {"events", "from"}} for as-traded whole units (#509)
+# Per-strategy extra symbols (#569): {strategy name: {key: symbol}} and {symbol: df}.
+extra_symbol_map_global = None
+extra_symbol_dfs_global = None
 
 # --------------------------------------------------------------------
 # --- WORKER INITIALIZER FOR MULTIPROCESSING ---
 # --------------------------------------------------------------------
-def init_worker(comparison_dfs_dict, benchmark_returns_dict, dependency_map_dict, portfolio_data_for_worker, delisting_dates_for_worker=None, pit_member_masks_dict=None, intrabar_data_for_worker=None, config_for_worker=None, split_events_for_worker=None):
+def init_worker(comparison_dfs_dict, benchmark_returns_dict, dependency_map_dict, portfolio_data_for_worker, delisting_dates_for_worker=None, pit_member_masks_dict=None, intrabar_data_for_worker=None, config_for_worker=None, split_events_for_worker=None, extra_symbol_map_dict=None, extra_symbol_dfs_dict=None):
     """
     Initializer for the multiprocessing pool.
     Makes comparison ticker DataFrames, benchmark returns, dependency symbol map,
     the current portfolio's data, delisting dates, optional PIT membership masks,
     and optional intraday (sub-bar) data globally available to each worker process.
+    ``extra_symbol_map_dict`` / ``extra_symbol_dfs_dict`` carry the per-strategy
+    extra symbols (#569): ``{strategy name: {key: symbol}}`` and ``{symbol: df}``.
     """
-    global comparison_dfs_global, benchmark_returns_global, dependency_map_global, portfolio_data_global, delisting_dates_global, pit_member_masks_global, intrabar_data_global, split_events_global
+    global comparison_dfs_global, benchmark_returns_global, dependency_map_global, portfolio_data_global, delisting_dates_global, pit_member_masks_global, intrabar_data_global, split_events_global, extra_symbol_map_global, extra_symbol_dfs_global
     if config_for_worker is not None:
         # Spawned workers import config.py afresh rather than inheriting CLI
         # overrides. Update the shared dict in place so helpers see the same
@@ -123,6 +123,8 @@ def init_worker(comparison_dfs_dict, benchmark_returns_dict, dependency_map_dict
     pit_member_masks_global = pit_member_masks_dict
     intrabar_data_global = intrabar_data_for_worker
     split_events_global = split_events_for_worker
+    extra_symbol_map_global = extra_symbol_map_dict
+    extra_symbol_dfs_global = extra_symbol_dfs_dict
 
 
 def _load_split_events(symbols, config):
@@ -359,11 +361,10 @@ def _warmup_fetch_start(start_date, config):
     Indicators need history before ``start_date``; the simulation, benchmarks and
     WFA dates all stay anchored to ``start_date`` (see ``_trim_to_start``).
     ``pit_warmup_days`` of 0/None disables warm-up (fetch from ``start_date``).
+    Shared with the strategy extra-symbol fetch (#569).
     """
-    days = config.get("pit_warmup_days") or 0
-    if days <= 0:
-        return start_date
-    return (pd.Timestamp(start_date) - pd.Timedelta(days=int(days))).strftime("%Y-%m-%d")
+    from helpers.extra_symbols import warmup_fetch_start
+    return warmup_fetch_start(start_date, config)
 
 
 def _trim_to_start(obj, start_date):
@@ -428,6 +429,10 @@ def run_single_simulation(args):
     try:
         _nm = _task_naming(name, stop_config, _naming)
         strat_name = _nm.pop("strat_name")
+        # Extra symbols declared by THIS strategy only (#569), keyed by the
+        # registered name so a param-sweep variant gets its base's symbols.
+        _extras = (extra_symbol_map_global or {}).get(_nm.get("base_strategy"), {})
+        _extra_dfs = extra_symbol_dfs_global or {}
 
         base_signals_with_dfs = {}
         for symbol, df in portfolio_data.items():
@@ -447,11 +452,28 @@ def run_single_simulation(args):
                     dep_df = comparison_dfs_global[dep_symbol]
                     kwargs[f'{dep_key}_df'] = dep_df.reindex(df.index, method='ffill')
 
+            # Per-strategy extra symbols (#569), injected exactly like dependencies.
+            for extra_key, extra_symbol in _extras.items():
+                extra_df = _extra_dfs.get(extra_symbol)
+                if extra_df is not None:
+                    kwargs[f'{extra_key}_df'] = extra_df.reindex(df.index, method='ffill')
+                    # Unfilled copy as downloaded: only the days the symbol really
+                    # printed. Lets a plugin tell a stale (forward-filled) price
+                    # from a live one without reaching into engine globals.
+                    kwargs[f'{extra_key}_raw_df'] = extra_df
+
             if strategy_params:
                 kwargs.update(strategy_params)
 
             if len(dependencies) > 0 and any(dep + '_df' not in kwargs for dep in dependencies):
                 tqdm.write(f"\n-> WARNING for '{symbol}': Skipping strategy '{name}' due to missing dependency data.")
+                base_signals_with_dfs[symbol] = df.copy().assign(Signal=0)
+                continue
+
+            _missing_extras = [k for k in _extras if k + '_df' not in kwargs]
+            if _missing_extras:
+                tqdm.write(f"\n-> WARNING for '{symbol}': Skipping strategy '{name}' due to missing "
+                           f"extra symbol data ({', '.join(k + '_df' for k in _missing_extras)}).")
                 base_signals_with_dfs[symbol] = df.copy().assign(Signal=0)
                 continue
 
@@ -729,14 +751,22 @@ def _correlation_csv_path(run_folder_name, portfolio_name):
 
 
 
-def build_config_snapshot(config: dict) -> dict:
+def build_config_snapshot(config: dict, extra_symbols: dict | None = None) -> dict:
     """The run's config plus the module defaults it fell back to (#475 review).
 
     A key left unset is not in CONFIG, so a later default change (such as
     ``universe_min_price``, #474) would silently change what re-running an old
     config means. ``_resolved_defaults`` records the value each such key
-    actually resolved to; a ``None`` falls back to the default, as the module does."""
+    actually resolved to; a ``None`` falls back to the default, as the module does.
+
+    ``extra_symbols`` (#569) is the :func:`helpers.extra_symbols.snapshot_record`
+    of the selected strategies' extra symbols, stored under
+    ``_strategy_extra_symbols``. Omitted (key absent) when no selected strategy
+    declares any, so such snapshots are unchanged."""
     snapshot = dict(config)
+    if extra_symbols:
+        from helpers.extra_symbols import SNAPSHOT_KEY
+        snapshot[SNAPSHOT_KEY] = extra_symbols
     try:
         from helpers.rule_based_universe import DEFAULTS as rbu_defaults
     except Exception:  # never lose the snapshot over this extra record
@@ -747,6 +777,24 @@ def build_config_snapshot(config: dict) -> dict:
         },
     }
     return snapshot
+
+
+def _extra_symbol_requests_for_run(config: dict) -> dict:
+    """``{strategy name: {key: symbol}}`` for the strategies selected for this run (#569).
+
+    Target-weight mode: the selected ``portfolio_strategy`` only. Otherwise the
+    signal strategies :func:`get_active_strategies` returns (``CONFIG["strategies"]``).
+    Never raises (an unresolvable selection is reported by its own code path).
+    """
+    from helpers.extra_symbols import collect_extra_symbol_requests
+    try:
+        if config.get("portfolio_strategy"):
+            from helpers.target_weight_runner import resolve_strategy
+            name, entry = resolve_strategy(config)
+            return collect_extra_symbol_requests({name: entry})
+        return collect_extra_symbol_requests(get_active_strategies())
+    except Exception:
+        return {}
 
 def main():
     # --- ARGUMENT PARSING (full parser, applied before any CONFIG reads) ---
@@ -853,13 +901,18 @@ def main():
             return obj.isoformat()
         return str(obj)
 
-    try:
-        _snapshot_path = os.path.join(run_base_dir, "config_snapshot.json")
-        _snapshot = build_config_snapshot(CONFIG)
-        with open(_snapshot_path, "w", encoding="utf-8") as _f:
-            _json.dump(_snapshot, _f, indent=2, default=_config_serializer)
-    except Exception as _e:
-        print(f"[WARNING] Could not write config_snapshot.json: {_e}")
+    from helpers.extra_symbols import snapshot_record as _extra_snapshot_record
+
+    def _write_config_snapshot(extra_record=None):
+        try:
+            _snapshot_path = os.path.join(run_base_dir, "config_snapshot.json")
+            _snapshot = build_config_snapshot(CONFIG, extra_symbols=extra_record)
+            with open(_snapshot_path, "w", encoding="utf-8") as _f:
+                _json.dump(_snapshot, _f, indent=2, default=_config_serializer)
+        except Exception as _e:
+            print(f"[WARNING] Could not write config_snapshot.json: {_e}")
+
+    _write_config_snapshot()
     # --- END C1 ---
 
     logging.basicConfig(
@@ -870,6 +923,13 @@ def main():
             logging.FileHandler(os.path.join(run_base_dir, "logs", f"run_{timestamp}.log"), encoding="utf-8"),
         ],
     )
+
+    # Extra symbols the selected strategies declare (#569): recorded in the
+    # snapshot now (so a --dry-run folder has them too) and rewritten with the
+    # fetch outcome once they are fetched.
+    _extra_requests = _extra_symbol_requests_for_run(CONFIG)
+    if _extra_requests:
+        _write_config_snapshot(_extra_snapshot_record(_extra_requests, config=CONFIG))
 
     # --- TARGET-WEIGHT PORTFOLIO MODE (#487) ---
     # An explicit, separate path: a fully funded multi-asset basket with its own
@@ -1049,6 +1109,27 @@ def main():
     except Exception as e:
         logger.error(f"FATAL: Could not fetch dependency data: {e}")
         return
+
+    # --- STRATEGY EXTRA SYMBOLS (#569) ---
+    # Declared per strategy via extra_symbols=..., fetched only for the strategies
+    # selected for this run, the same way as comparison-ticker dependencies. Not
+    # benchmarks: they do not affect the data period or the B&H columns.
+    from helpers.extra_symbols import fetch_extra_symbols, failed_fetch_warning
+    extra_symbol_dfs = {}
+    if _extra_requests:
+        _dep_fetched = {s: comparison_dfs[s] for s in _dependency_symbols if s in comparison_dfs}
+        extra_symbol_dfs, _extra_failed = fetch_extra_symbols(
+            _extra_requests, CONFIG, data_fetcher, already_fetched=_dep_fetched)
+        for _sname, _extras in _extra_requests.items():
+            logger.info(f"Extra symbols for '{_sname}': "
+                        + ", ".join(f"{k}_df <- {v}" for k, v in _extras.items()))
+        for _sym in _extra_failed:
+            logger.warning(f"Failed to fetch data for extra symbol '{_sym}' "
+                           f"(normalized: '{_comparison_fetch_symbol(_sym, CONFIG['data_provider'])}')")
+            logger.warning(failed_fetch_warning(_sym, _extra_requests))
+        _write_config_snapshot(_extra_snapshot_record(
+            _extra_requests, extra_symbol_dfs, _extra_failed, config=CONFIG))
+    # --- END STRATEGY EXTRA SYMBOLS ---
 
     # --- WFA SPLIT DATE ---
     _wfa_ratio = CONFIG.get("wfa_split_ratio")
@@ -1506,7 +1587,7 @@ def main():
 
         # Pass comparison data, portfolio data, delisting dates, PIT masks, and
         # optional intraday data and the resolved runtime config at initialization.
-        init_args = (comparison_dfs, benchmark_returns, comparison_config["dependencies"], portfolio_data, delisting_dates, _pit_member_masks, _intrabar_data, dict(CONFIG), split_events)
+        init_args = (comparison_dfs, benchmark_returns, comparison_config["dependencies"], portfolio_data, delisting_dates, _pit_member_masks, _intrabar_data, dict(CONFIG), split_events, _extra_requests, extra_symbol_dfs)
 
         # _n_workers caps at the actual task count (not always cpu_count()): with
         # intrabar_resolution on, each worker gets its own pickled copy of the full

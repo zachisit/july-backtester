@@ -74,6 +74,7 @@ _MUL = CONFIG.get("timeframe_multiplier", 1)
 @register_strategy(
     name="My Strategy Name",
     dependencies=[],               # add "spy" and/or "vix" if needed
+    # extra_symbols={"efa": "EFA"}, # other inputs -> kwargs["efa_df"]; see below
     params={
         "length": get_bars_for_period("20d", _TF, _MUL),
     },
@@ -92,6 +93,11 @@ def my_strategy(df, **kwargs):
     df.loc[df['Close'] <= df['SMA'], 'Signal'] = -1
     return df
 ```
+
+#### Dependencies and extra symbols
+
+- `dependencies=["spy", "vix"]` injects `spy_df` / `vix_df`. The keys resolve through `comparison_tickers` entries with role `"dependency"` / `"both"` in `config.py`.
+- `extra_symbols={"efa": "EFA"}` (or `["EFA"]`) is for any other symbol your strategy needs. The engine fetches it only when your strategy is selected for the run, with the same provider, price adjustment and dates as `comparison_tickers`, injects it as `kwargs["efa_df"]` into your strategy only, and records it in the run's `config_snapshot.json`. Do not edit `comparison_tickers` or mutate `CONFIG` from a plugin to get extra data: that changes every other run and is not recorded in the snapshot.
 
 ### Step 3: Verify discovery
 

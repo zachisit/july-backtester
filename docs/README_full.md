@@ -1360,7 +1360,11 @@ def my_strategy(df, **kwargs):
 
 ### Strategies that need SPY or VIX data
 
-Declare `dependencies=["spy"]`, `dependencies=["vix"]`, or `dependencies=["spy", "vix"]`. The engine automatically injects `spy_df` and/or `vix_df` into `**kwargs` at runtime.
+Declare `dependencies=["spy"]`, `dependencies=["vix"]`, or `dependencies=["spy", "vix"]`. The engine automatically injects `spy_df` and/or `vix_df` into `**kwargs` at runtime. These keys resolve through `comparison_tickers` entries with role `"dependency"` or `"both"`.
+
+### Strategies that need other symbols
+
+Declare them on the strategy with `extra_symbols={"efa": "EFA", "gld": "GLD"}` (key -> symbol) or a list such as `extra_symbols=["EFA", "GLD"]` (keys `efa`, `gld`). The engine fetches them only when the strategy is selected for the run, with the same provider, price adjustment and date range as `comparison_tickers`, and injects `efa_df` / `gld_df` (aligned to the symbol's bars, forward-filled) into that strategy only, plus `efa_raw_df` / `gld_raw_df` (the downloaded bars as-is, only the days the symbol really traded) for plugins that must tell a stale price from a live one. They are not benchmarks and never change `CONFIG`. The run's `config_snapshot.json` records them under `_strategy_extra_symbols`. If one cannot be fetched, a warning names the strategy and that strategy is skipped (zero trades). Rotation plugins receive them as `<key>_df` ranking-function keywords; target-weight plugins get them merged into `signal_symbols`.
 
 ### Timeframe-agnostic bar counts
 

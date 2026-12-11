@@ -26,6 +26,7 @@ config.py                          # All settings — edit this before running
 main.py                            # Single entry point (--name, --verbose, --dry-run, --init)
 helpers/indicators.py              # All strategy signal logic — do not touch
 helpers/registry.py                # Strategy registry: register_strategy decorator, load_strategies, get_active_strategies
+helpers/extra_symbols.py           # Per-strategy extra_symbols (#569): validate, collect for selected strategies, fetch, snapshot record
 helpers/simulations.py             # Single-asset trade simulation engine
 helpers/portfolio_simulations.py   # Multi-asset portfolio simulation engine
 helpers/monte_carlo.py             # Monte Carlo resampling (Do-Not-Touch); legacy scoring kept for mc_score_legacy
@@ -303,7 +304,9 @@ def my_strategy(df, **kwargs):
 
 3. Run `python main.py --dry-run` — the strategy appears in `Strategies: N` with no other changes needed.
 
-**If the strategy needs SPY or VIX data:** declare `dependencies=["spy"]` or `dependencies=["vix"]`. The engine injects `spy_df` / `vix_df` into `**kwargs` automatically. No wrapper function needed — the decorated function IS the wrapper.
+**If the strategy needs SPY or VIX data:** declare `dependencies=["spy"]` or `dependencies=["vix"]`. The engine injects `spy_df` / `vix_df` into `**kwargs` automatically. No wrapper function needed — the decorated function IS the wrapper. String dependencies resolve only through `comparison_tickers` entries with role `dependency` / `both`.
+
+**If the strategy needs any other symbol (#569):** declare `extra_symbols={"efa": "EFA"}` (or a list, keys derived like dependency keys) on `register_strategy` / `register_rotation` / `register_target_weight`. Never edit `comparison_tickers` or mutate `CONFIG` from a plugin for this. `helpers/extra_symbols.py`: `main.py` collects the extras of the strategies `get_active_strategies()` returns (selected only), fetches each unique symbol once with the comparison-ticker call shape (`fetch_spelling`, `warmup_fetch_start`, reusing an already fetched dependency), passes `{strategy name: {key: symbol}}` + `{symbol: df}` to the workers (`init_worker(..., extra_symbol_map_dict, extra_symbol_dfs_dict)`), and `run_single_simulation` injects `<key>_df` (reindex + ffill) for that strategy only, keyed by `base_strategy` so sweep variants get them. Missing data skips the strategy (Signal=0) with a warning; a failed fetch logs `failed_fetch_warning`. Not benchmarks: no B&H, no effect on the data period. `config_snapshot.json` gets `_strategy_extra_symbols` (`requested`, `fetch`, `fetched`, `failed`), written after logging setup and rewritten after the fetch; the key is absent when no selected strategy declares extras. Rotation: `run_rotation_from_config(data, config, fetcher=None)` passes them to the ranking function as `<key>_df` (full frame; gates do not receive them) and returns `None` with a warning if one cannot be fetched. Target-weight: merged into `signal_symbols` (`data[key]`). Tests: `tests/test_strategy_extra_symbols.py`.
 
 **Active strategies public API:** `from helpers.registry import get_active_strategies` — returns `{name: {logic, dependencies, params}}`. This is what `main.py` uses instead of the old `STRATEGIES` dict.
 
