@@ -29,7 +29,7 @@ import logging
 import os
 import re
 from datetime import datetime
-from numbers import Integral
+from numbers import Integral, Number
 
 import pandas as pd
 import requests
@@ -142,10 +142,15 @@ def get_price_data(symbol, start_date, end_date, config):
         "limit": _LIMIT,
     }
     end = _cli_date(end_date)
-    if isinstance(end, (str, Integral)) and re.fullmatch(r"[+-]?[0-9]+", str(end)):
+    # Count epoch digits without a sign or leading zeros.
+    if isinstance(end, (str, Integral)) and re.fullmatch(r"[+-]?0*[1-9][0-9]{15,}", str(end)):
         params["window_start.lte"] = str(end)  # An exact Unix nanosecond bound.
     elif end is not None:
         try:
+            if isinstance(end, Number) or (
+                isinstance(end, str) and pd.notna(pd.to_numeric(end, errors="coerce"))
+            ):
+                raise ValueError("a nanosecond end must be an integer with at least 16 digits")
             stamp = pd.Timestamp(end)
             if pd.isna(stamp):
                 raise ValueError("missing end date")

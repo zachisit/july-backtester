@@ -13,7 +13,7 @@ All network calls are mocked. Verifies the SignalDeck-derived gotchas:
 
 import os
 import sys
-from unittest.mock import patch, MagicMock
+from unittest.mock import MagicMock, call, patch
 
 import pandas as pd
 import pytest
@@ -68,6 +68,9 @@ class TestApiKey:
     (pd.Timestamp("2026-12-02 19:30-05:00"), {"window_start.lt": "2026-12-04"}),
     (None, {}),
     ("9999-12-31", {}),
+    (1796691600000000000, {"window_start.lte": "1796691600000000000"}),
+    (1000000000000000, {"window_start.lte": "1000000000000000"}),
+    ("-1000000000000000", {"window_start.lte": "-1000000000000000"}),
     (1796691600000000001, {"window_start.lte": "1796691600000000001"}),
     ("1796691600000000001", {"window_start.lte": "1796691600000000001"}),
 ])
@@ -78,6 +81,49 @@ def test_polygon_futures_window_bounds(monkeypatch, start, end, upper):
     params = get.call_args.kwargs["params"]
     bounds = {k: v for k, v in params.items() if k.startswith("window_start")}
     assert bounds == {"window_start.gte": "2026-12-01", **upper}
+
+
+@pytest.mark.parametrize("end", [
+    "20261202", "2026", 2026, 1796691600000000000.0, 0.0, 1.5,
+    "-999999999999999", "0000000000002026", "2026.12", True,
+    "abc", "2026-02-30", pd.NaT,
+])
+def test_invalid_futures_end_skips_request(monkeypatch, caplog, end):
+    monkeypatch.setenv("POLYGON_API_KEY", "k")
+    with patch.object(fs.requests, "get", return_value=_resp([])) as get:
+        result = fs.get_price_data("ESZ6", "2026-12-01", end, _CFG)
+    assert result is None
+    get.assert_not_called()
+    assert any(
+        record.levelname == "WARNING" and "Invalid futures end date" in record.getMessage()
+        for record in caplog.records
+    )
+
+
+@pytest.mark.parametrize("timeframe, resolution, last_bar, expected_index", [
+    ("D", "1session", "2026-12-02 21:00", "2026-12-02"),
+    ("MIN", "1min", "2026-12-02 23:59", "2026-12-02 23:59"),
+])
+def test_calendar_end_returns_final_day_bars(monkeypatch, timeframe, resolution,
+                                            last_bar, expected_index):
+    monkeypatch.setenv("POLYGON_API_KEY", "k")
+    rows = [{"window_start": _ns(last_bar), "close": 105},
+            {"window_start": _ns("2026-12-03 00:00"), "close": 110}]
+
+    def aggregate_response(url, *, params):
+        assert params["resolution"] == resolution
+        selected = rows
+        if "window_start.lt" in params:
+            selected = [r for r in selected if r["window_start"] < _ns(params["window_start.lt"])]
+        if "window_start.lte" in params:
+            selected = [r for r in selected if r["window_start"] <= _ns(params["window_start.lte"])]
+        return _resp(selected)
+
+    monkeypatch.setattr(fs.requests, "get", aggregate_response)
+    result = fs.get_price_data("ESZ6", "2026-12-01", "2026-12-02", {"timeframe": timeframe})
+    assert result is not None
+    assert result.index.tolist() == [pd.Timestamp(expected_index, tz="UTC")]
+    assert result["Close"].tolist() == [105]
 
 
 class TestParsing:
@@ -118,16 +164,19 @@ class TestParsing:
 
 
 class TestPagination:
-    def test_next_url_reattaches_apikey(self, monkeypatch):
+    @pytest.mark.parametrize("end, bound", [
+        ("2023-02-01", "window_start.lt"), (_ns("2023-02-01"), "window_start.lte"),
+    ])
+    def test_next_url_reattaches_apikey(self, monkeypatch, end, bound):
         monkeypatch.setenv("POLYGON_API_KEY", "SECRET")
+        next_url = "https://api.polygon.io/futures/v1/aggs/ESM6?cursor=abc"
         page1 = _resp([{"window_start": _ns("2023-01-03"), "open": 1, "high": 1, "low": 1,
-                        "close": 10, "volume": 1}], next_url="https://api.polygon.io/futures/v1/aggs/ESM6?cursor=abc")
+                        "close": 10, "volume": 1}], next_url=next_url)
         page2 = _resp([{"window_start": _ns("2023-01-04"), "open": 1, "high": 1, "low": 1,
                         "close": 11, "volume": 1}], next_url=None)
         with patch("services.futures_service.requests.get", side_effect=[page1, page2]) as mock_get:
-            df = fs.get_price_data("ESM6", "2023-01-01", "2023-02-01", _CFG)
+            df = fs.get_price_data("ESM6", "2023-01-01", end, _CFG)
         assert len(df) == 2
         assert mock_get.call_count == 2
-        # Second (cursor) call must carry the apiKey even though next_url dropped it.
-        _, kwargs = mock_get.call_args_list[1]
-        assert kwargs["params"].get("apiKey") == "SECRET"
+        assert bound in mock_get.call_args_list[0].kwargs["params"]
+        assert mock_get.call_args_list[1] == call(next_url, params={"apiKey": "SECRET"})
