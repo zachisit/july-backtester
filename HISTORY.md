@@ -6,6 +6,8 @@ Dates are GitHub release dates; v1.6.1 and v1.7.0, which have tags but no GitHub
 
 ### Fixes
 
+- **Polygon futures includes the full final UTC date in intraday backtests** (#568). Hourly and minute runs now receive the bars after midnight on the end date, which can change backtest results, including intrabar stop fills. Daily runs using Polygon's midnight-stamped session bars produce the same results.
+
 - **The tearsheet's SPY comparison is computed again, over the run's period, on the run's price basis** (#564). "SPY Buy & Hold Return", "Beta vs SPY" and "Alpha vs SPY" in `report.py`'s text report and PDF metrics. **Report-only:** `main.py`'s terminal output, `overall_portfolio_summary.csv` and `llm_verdict.json` are unchanged.
   - **N/A on every engine run since 2026-04-27 (`9c2ea8f`).** The report measures the strategy on the run's `_equity.csv`, which every provider but Norgate stamps in UTC, while the yfinance benchmark is tz-naive. The two indexes shared no dates, so all three lines printed `N/A` with no warning. The SPY chart overlays strip the timezone themselves and were unaffected. The curve is now read on wall-time dates, like the trades and `metrics_v3`.
   - **Same period as the strategy.** The benchmark was downloaded from the first trade's entry, not the curve's first bar (the run's start), so the buy-and-hold window could be months shorter than the strategy's. It now spans the curve, or the trade span when there is no curve.
