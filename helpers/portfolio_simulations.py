@@ -2378,6 +2378,7 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                     # _s_ir (initial risk in POINTS) is computed above,
                     # before this dispatch -- unlike the long path, the short
                     # path sets its stop before sizing. See #391.
+                    _s_sizing_info = {}
                     shares = calculate_position_size(
                         method=_s_sizing_method,
                         equity=total_equity,
@@ -2396,6 +2397,7 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                         # apply the contract cap to equities at that point.
                         margined=(inst_se.margin_mode
                                   == _inst.INITIAL_MARGIN),
+                        sizing_info=_s_sizing_info,
                         **{k: v for k, v in _s_sizing_kwargs_base.items()
                            if k in ("win_rate", "avg_win", "avg_loss", "diagnostics",
                                     "diagnostic_symbol", "stop_type")},
@@ -2410,8 +2412,10 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                     shares = shares * _s_size_mult
 
                     # Unit-vs-dollar conversion, mirroring the long path's gate.
-                    # risk_pct_capped and fixed_contracts answer in CONTRACTS and
-                    # skip it; the other four answer in dollars and size off
+                    # risk_pct_capped, fixed_contracts and fixed_risk answer in
+                    # CONTRACTS and skip it; vol_parity / risk_parity (when they
+                    # sized off their risk budget) convert by point_value; fixed
+                    # and kelly answer in dollars and size off
                     # margin capacity rather than full notional -- dividing the
                     # target dollar amount by point_value treats it as unlevered
                     # notional, which for a leveraged contract eventually floors
@@ -2419,7 +2423,8 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                     _s_per_contract_margin = _inst.margin_required(inst_se, 1, ep)
                     # vol_parity / risk_parity are risk budgets, not dollar
                     # allocations: convert by point_value (see the long leg).
-                    if _s_sizing_method in _RISK_BUDGET_SIZING_METHODS:
+                    if (_s_sizing_method in _RISK_BUDGET_SIZING_METHODS
+                            and _s_sizing_info.get("risk_budget")):
                         shares = shares / inst_se.point_value
                     elif _s_sizing_method not in ("risk_pct_capped",
                                                   "fixed_contracts", "fixed_risk"):
@@ -3109,10 +3114,12 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                         # from (#550), so notional x fraction == units x distance.
                         sizing_kwargs["stop_distance_pct"] = _rp_stop_dist_pts / entry_price
 
+                _sizing_info = {}
                 shares = calculate_position_size(
                     method=sizing_method,
                     equity=total_equity,
                     price=entry_price,
+                    sizing_info=_sizing_info,
                     # Slice to the SIGNAL bar, not the fill bar (#324 review).
                     # Both consumers take .iloc[-1] of this frame:
                     # _volatility_parity (position_sizing.py) and the
@@ -3135,9 +3142,10 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                 _adv_cut = False                  # the ADV cap reduced this order
                 _cash_whole = False               # cash bound under the whole-unit rule (#507)
 
-                # risk_pct_capped and fixed_contracts already answer in UNITS
-                # (contracts/shares); the other four return equity-equivalent
-                # share counts at entry_price. Only those counts get converted
+                # risk_pct_capped, fixed_contracts and fixed_risk already answer
+                # in UNITS (contracts/shares); fixed and kelly return
+                # equity-equivalent dollar allocations at entry_price, and
+                # vol_parity / risk_parity risk-budgeted counts (below). Only those counts get converted
                 # below -- putting an instrument-unit count through margin or
                 # point_value conversion re-scales a
                 # number that is already in the right units. This method check is
@@ -3147,12 +3155,15 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                     pass
                 # vol_parity / risk_parity answer in RISK-BUDGETED units at
                 # point_value 1 (one ATR / the stop distance costs
-                # target_risk_per_trade of equity), not a dollar allocation.
+                # target_risk_per_trade of equity), not a dollar allocation --
+                # unless they fell back to fixed allocation (no ATR / stop),
+                # which sizing_info reports and which then converts like fixed.
                 # Converting them through margin_required() like ``fixed``
                 # multiplied the contract count by 1/initial_margin_pct (10x
                 # at the default) and so the configured risk; dividing by
                 # point_value keeps the risk budget on every instrument.
-                elif sizing_method in _RISK_BUDGET_SIZING_METHODS:
+                elif (sizing_method in _RISK_BUDGET_SIZING_METHODS
+                      and _sizing_info.get("risk_budget")):
                     shares = shares / inst.point_value
                 # Convert equity-equivalent shares to futures contracts: use
                 # their dollar target for margined instruments, otherwise

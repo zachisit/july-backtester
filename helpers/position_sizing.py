@@ -86,6 +86,12 @@ def calculate_position_size(
     ...     win_rate=0.55, avg_win=0.10, avg_loss=0.05
     ... )
     """
+    # Optional out-parameter. vol_parity / risk_parity set
+    # ``sizing_info["risk_budget"] = True`` only when they sized off their risk
+    # budget (a count in risk units at point_value 1). When they fall back to
+    # fixed allocation the flag stays unset, so the engine converts that
+    # fallback to futures contracts the way it converts ``fixed`` (via margin).
+    sizing_info = kwargs.pop("sizing_info", None)
     if method == "fixed":
         return _fixed_allocation(equity, price, config, allocation_pct=allocation_pct)
 
@@ -93,10 +99,12 @@ def calculate_position_size(
         return _kelly_criterion(equity, price, config, **kwargs)
 
     elif method == "vol_parity":
-        return _volatility_parity(equity, price, symbol_data, config)
+        return _volatility_parity(equity, price, symbol_data, config,
+                                  sizing_info=sizing_info)
 
     elif method == "risk_parity":
-        return _risk_parity(equity, price, symbol_data, config, **kwargs)
+        return _risk_parity(equity, price, symbol_data, config,
+                            sizing_info=sizing_info, **kwargs)
 
     elif method == "risk_pct_capped":
         return _risk_pct_capped(equity, config, price=price,
@@ -235,7 +243,8 @@ def _kelly_criterion(equity: float, price: float, config: dict, **kwargs) -> flo
     return shares
 
 
-def _volatility_parity(equity: float, price: float, symbol_data: pd.DataFrame, config: dict) -> float:
+def _volatility_parity(equity: float, price: float, symbol_data: pd.DataFrame, config: dict,
+                       sizing_info: dict | None = None) -> float:
     """
     Volatility parity sizing: allocate inversely proportional to volatility.
 
@@ -264,6 +273,8 @@ def _volatility_parity(equity: float, price: float, symbol_data: pd.DataFrame, c
     target_risk = config.get("target_risk_per_trade", 0.02)
     shares = (equity * target_risk) / (price * atr_pct) if atr_pct > 0 else 0.0
 
+    if sizing_info is not None:
+        sizing_info["risk_budget"] = True
     return shares
 
 
@@ -354,6 +365,9 @@ def _risk_parity(equity: float, price: float, symbol_data: pd.DataFrame, config:
             "risk_parity: stop distance resolved to %r; taking no position.",
             stop_distance_pct)
         return 0.0
+    sizing_info = kwargs.get("sizing_info")
+    if sizing_info is not None:
+        sizing_info["risk_budget"] = True
     return (equity * target_risk) / (price * stop_distance_pct)
 
 

@@ -96,3 +96,21 @@ def test_futures_fixed_still_sizes_off_margin(settings, monkeypatch):
     10% of $1M committed as margin / ($5000 * 5 * 10%) = 40 contracts."""
     trade = _run("MESM6", "fixed", NO_STOP, "long", monkeypatch)
     assert trade["Shares"] == 40.0
+
+
+@pytest.mark.parametrize("method", ["vol_parity", "risk_parity"])
+@pytest.mark.parametrize("side", ["long", "short"])
+def test_futures_fallback_to_fixed_sizes_like_fixed(settings, monkeypatch, method, side):
+    """With no usable ATR (and, for risk_parity, no stop) both methods fall
+    back to fixed allocation, a DOLLAR amount. That fallback must keep the
+    margin conversion ``fixed`` gets, not the risk-budget one: 40 contracts,
+    the same as ``fixed`` itself."""
+    monkeypatch.setitem(ps.CONFIG, "position_sizing_method", method)
+    df = _frame()
+    df["ATR_14"] = np.nan
+    entry = 1 if side == "long" else -2
+    sig = pd.Series([0, entry, 0, -1, 0, 0], index=df.index)
+    result = ps.run_portfolio_simulation(
+        {"MESM6": df}, {"MESM6": sig}, EQUITY, 0.10, None, None, None, NO_STOP)
+    trade, = result["trade_log"]
+    assert trade["Shares"] == 40.0
