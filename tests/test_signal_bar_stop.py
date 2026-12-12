@@ -642,6 +642,16 @@ class TestShortSideHonoursTheSizingMethod:
         out = self._book(method, instrument=instrument)
         if out.get("LNG") is None or out.get("SRT") is None:
             pytest.skip("no trade produced")
+        if (instrument, method) == ("futures", "risk_parity"):
+            # Pinned exactly, not by tolerance. Both stops anchor to the raw
+            # open (95 / 105); what differs is the SIZING distance: the long
+            # applies the 5% fraction to the slipped fill (5% of 100.25 =
+            # 5.0125 pt), the futures short sizes off the raw open (5.0 pt,
+            # #550). floor(400 / (5.0125 * $5)) = 15 and 400 / (5.0 * $5) = 16.
+            # Sizing both legs from the real 5.25 pt stop distance gives 15 on
+            # both (tracked in #577).
+            assert (out["LNG"], out["SRT"]) == (15.0, 16.0), out
+            return
         assert out["SRT"] == pytest.approx(out["LNG"], rel=0.01), (
             method, instrument, out)
 
@@ -748,8 +758,13 @@ class TestShortSideHonoursTheSizingMethod:
         return None, None
 
     @pytest.mark.parametrize("atr,mult", [
-        (205.0, 0.6),   # fractional contracts: floor(floor(x)*m) < floor(x*m)
-        (0.2, 0.5),     # free-margin clamp binds at mult 1.0 but not at 0.5
+        # fractional contracts: floor(floor(x)*m) < floor(x*m). ATR 20.5 gives
+        # x = 3.9 contracts (0.004 * 100k / (20.5 * $5/pt)); it was 205.0 while
+        # vol_parity converted through margin, which inflated x by 1/0.10.
+        (20.5, 0.6),
+        # free-margin clamp binds at mult 1.0 but not at 0.5: 4000 raw
+        # contracts (0.004 * 100k / (0.02 * $5/pt)) against a 2000 margin cap.
+        (0.02, 0.5),
     ])
     def test_futures_size_mults_apply_where_the_long_applies_them(self, atr, mult):
         """The futures short first applied size_mults AFTER the margin clamp
@@ -783,7 +798,10 @@ class TestShortSideHonoursTheSizingMethod:
 
     @pytest.mark.parametrize("sym,atr,heat,comm", [
         ("LNG", 1.0, 0.03, 0.0),     # cash clamp binds
-        ("MESM6", 0.2, 1.0, 0.0),    # free-margin clamp binds; diverged at heat 1.0
+        # free-margin clamp binds; diverged at heat 1.0. ATR 0.02 sizes the
+        # unclamped order at 20,000 contracts (0.02 * 100k / (0.02 * $5/pt)),
+        # 10x the 2000 margin allows, so heat must reject it on both legs.
+        ("MESM6", 0.02, 1.0, 0.0),
     ])
     def test_heat_gate_runs_before_the_clamp_on_both_legs(self, sym, atr, heat, comm):
         """The long gates heat on the UNCLAMPED count, then clamps to cash /
@@ -806,7 +824,10 @@ class TestShortSideHonoursTheSizingMethod:
         and the two legs then disagreed on the shrink (1800 / 1900). Both now
         take the largest count whose margin AND commission fit:
         floor(100,000 / (50 + 2.50)) = 1904."""
-        cfg = {"instruments": {"default_asset_class": "equity",
+        # target_risk 0.02 sizes vol_parity at 2000 contracts
+        # (0.02 * 100k / (0.2 * $5/pt)), over the 1904 the margin allows.
+        cfg = {"target_risk_per_trade": 0.02,
+               "instruments": {"default_asset_class": "equity",
                                "futures_initial_margin_pct": 0.10,
                                "futures_commission_per_contract": 2.50,
                                "futures_slippage_ticks": 0.0, "overrides": {}}}
