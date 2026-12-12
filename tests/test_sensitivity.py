@@ -183,6 +183,84 @@ class TestBuildParamGridEdgeCases:
         vals = sorted(g["fast"] for g in grid)
         assert vals == [90, 100, 110], f"Got {vals}"
 
+
+# ---------------------------------------------------------------------------
+# min_val floors periods only
+# ---------------------------------------------------------------------------
+
+class TestMinValFloorsPeriodsOnly:
+    """
+    sensitivity_sweep_min_val (default 2) exists so a period/lookback can't
+    reach 0. It used to be applied to every numeric param, so thresholds,
+    band widths and negative levels were replaced by 2 in every variant.
+    The param shapes below are taken from shipped strategies.
+    """
+
+    @staticmethod
+    def _values(params, key, pct=0.20, steps=2, min_val=2):
+        grid = build_param_grid(params, pct=pct, steps=steps, min_val=min_val)
+        return sorted({g[key] for g in grid})
+
+    def test_negative_float_threshold_swept_around_base(self):
+        # Chaikin Money Flow: sell_threshold=-0.05
+        vals = self._values({"sell_threshold": -0.05}, "sell_threshold")
+        assert vals == pytest.approx([-0.07, -0.06, -0.05, -0.04, -0.03])
+
+    def test_negative_int_level_swept_around_base(self):
+        # Williams %R Oversold Bounce: oversold=-80
+        vals = self._values({"oversold": -80}, "oversold")
+        assert vals == [-112, -96, -80, -64, -48]
+
+    def test_small_positive_float_not_raised_to_floor(self):
+        # Chaikin Money Flow (20d/0.05/0.05): buy_threshold=0.05
+        vals = self._values({"buy_threshold": 0.05}, "buy_threshold")
+        assert vals == pytest.approx([0.03, 0.04, 0.05, 0.06, 0.07])
+
+    def test_float_near_floor_keeps_lower_side(self):
+        # Bollinger std_dev=2.0: 1.2 and 1.6 used to be clamped up to 2.0
+        vals = self._values({"std_dev": 2.0}, "std_dev")
+        assert vals == pytest.approx([1.2, 1.6, 2.0, 2.4, 2.8])
+
+    def test_zero_base_is_not_varied(self):
+        # 0.0 +/- 20% is 0.0, not 2.0
+        vals = self._values({"buy_threshold": 0.0}, "buy_threshold")
+        assert vals == [0.0]
+
+    def test_cmf_grid_thresholds_stay_reachable(self):
+        """
+        Full Chaikin Money Flow (10d) params. CMF lives in [-1, 1], so a
+        threshold of 2.0 is never crossed and the variant takes no trades.
+        Before the fix every non-base grid point had both thresholds at 2.0.
+        """
+        params = {"length": 10, "buy_threshold": 0.0, "sell_threshold": -0.05}
+        grid = build_param_grid(params, pct=0.20, steps=2, min_val=2)
+        assert len(grid) == 25
+        for g in grid:
+            assert g["buy_threshold"] == 0.0
+            assert -0.07 - 1e-9 <= g["sell_threshold"] <= -0.03 + 1e-9
+
+    def test_float_variants_have_no_float_noise(self):
+        # -0.05 * 1.4 is -0.06999999999999999 in raw float math; the label
+        # (and the strategy name built from it) should read -0.07
+        base = {"sell_threshold": -0.05}
+        vals = self._values(base, "sell_threshold")
+        assert vals == [-0.07, -0.06, -0.05, -0.04, -0.03]
+        assert label_for_params(base, {"sell_threshold": vals[0]}) == "sell_threshold=-0.07"
+
+    def test_positive_int_period_still_floored(self):
+        # 3 * 0.6 = 1.8 -> 2 and 3 * 0.8 = 2.4 -> 2; nothing below min_val
+        vals = self._values({"length": 3}, "length")
+        assert vals == [2, 3, 4]
+
+    def test_unfloored_param_never_crosses_zero(self):
+        # pct * steps >= 1 would otherwise produce 0 or a flipped sign
+        for params in ({"std_dev": 2.0}, {"sell_threshold": -0.05}, {"oversold": -80}):
+            key = next(iter(params))
+            base = params[key]
+            vals = self._values(params, key, pct=0.50, steps=3)
+            assert base in vals
+            assert all(v * base > 0 for v in vals), f"{key}: {vals}"
+
 # ---------------------------------------------------------------------------
 # TestLabelForParams
 # ---------------------------------------------------------------------------
