@@ -491,6 +491,29 @@ The Parquet reader includes every bar on the final UTC date, including daily bar
 
 Under `data_provider = "parquet"`, an index-prefixed request (`I:VIX`, `$I:VIX`, `^VIX`, `^GSPC`) with no file under its literal spelling (`I_VIX.parquet`) tries the Norgate index spelling `$<CANONICAL>` (`$VIX`, `$SPX`). It reads the bare `<CANONICAL>.parquet` as the index **only** with `parquet_bare_index_files: True` (default `False`), the user's statement that the folder stores indices under bare names (the CSV convention). This is never inferred from the folder: a subset of the Norgate corpus has no `$` files either, and its `VIX.parquet` is still the stock. In the Norgate corpus a bare file is another security: `VIX.parquet` is VIX the stock (from 2018, closes ~150), and `TNX.parquet` is an equity too. Before #521 the default `I:VIX` / `I:TNX` dependencies silently loaded those, so VIX-gated parquet runs before this fix read the wrong series. The corpus has no `$TNX`, so `I:TNX` now returns None with a warning rather than an equity: use another provider for TNX-gated strategies, and do not expect any 10-year-yield file in the corpus (Polygon's `I:TNX` starts 2023-02-14, #261). **Results-changing:** VIX-gated parquet backtests from 2018 on, and TNX-gated ones throughout, differ from pre-#521 runs; list this under results-changing in the next HISTORY entry. Bare requests (`VIX`) and literal `$VIX` are unchanged. `main.py` passes comparison/dependency symbols to the parquet reader **unchanged** (`_comparison_fetch_symbol`). Pre-normalising there stripped `I:` and handed the reader a bare `VIX`, which brought the bug back during real runs (PR #522 review). Other providers still get `normalize_ticker`'s spelling. Tests: `tests/test_parquet_service.py::TestIndexPrefixNeverLoadsBareEquity`, and `tests/test_main_parquet_index_deps.py` through `main.main()`.
 
+### Parquet: exact security identity in dated-file fallback
+
+Norgate-style dated-file lookup matches only the requested
+security's filename spelling followed by a six-digit delisting
+suffix (`TICKER-YYYYMM.parquet`), case-insensitively.
+
+Unrelated hyphenated security names, such as `ALL-B.parquet`
+or `ALL-B-201512.parquet`, must not be treated as dated
+history for `ALL`.
+
+The shared `_dated_parquet_files()` helper applies this rule
+consistently to fallback lookup, masked-history warnings,
+and ambiguity diagnostics.
+
+Exact-file precedence, share-class aliases, and refusal to
+merge multiple genuine dated securities remain unchanged.
+
+**Results-changing:** affected Parquet backtests may previously
+have loaded another security's prices or incorrectly dropped
+valid historical data.
+
+**Tests:** `tests/test_parquet_security_identity.py`.
+
 ### Wiring
 
 Both providers are wired in `services/__init__.py` (`get_data_service` factory — the one actually used by `main.py`) and `services/services.py` (the caching wrapper, not currently called by main but kept consistent). New `elif provider == "yahoo"` and `elif provider == "csv"` branches import from the new modules via lazy local imports.

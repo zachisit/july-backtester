@@ -98,6 +98,12 @@ def _find_parquet(symbol: str, parquet_dir: str) -> str | None:
     return found
 
 
+def _dated_parquet_files(listing: list[str], safe: str) -> list[str]:
+    """Return files for this exact ticker with a six-digit delisting suffix."""
+    pattern = re.compile(rf"{re.escape(safe)}-\d{{6}}\.parquet", re.IGNORECASE)
+    return sorted(fname for fname in listing if pattern.fullmatch(fname))
+
+
 def _find_parquet_exact(symbol: str, parquet_dir: str) -> str | None:
     """
     Find the Parquet file for *symbol* with case-insensitive lookup.
@@ -158,11 +164,7 @@ def _find_parquet_exact(symbol: str, parquet_dir: str) -> str | None:
         # filed under date-suffixed names for the same bare ticker (e.g. ABI
         # resolves to a 228-bar live file while ABI-199908/ABI-200811 sit
         # right next to it, silently dropped). Warn so this is visible.
-        prefix = exact_safe.upper() + "-"
-        masked = sorted(
-            fname for fname in listing
-            if fname.upper().startswith(prefix) and fname.upper().endswith(".PARQUET")
-        )
+        masked = _dated_parquet_files(listing, exact_safe)
         if masked:
             candidates = [os.path.splitext(f)[0] for f in masked]
             logger.warning(
@@ -176,11 +178,7 @@ def _find_parquet_exact(symbol: str, parquet_dir: str) -> str | None:
 
     # Fallback: Norgate date-suffixed files e.g. ALTR-201512.parquet
     for safe in spellings:
-        prefix = safe.upper() + "-"
-        dated = sorted(
-            fname for fname in listing
-            if fname.upper().startswith(prefix) and fname.upper().endswith(".PARQUET")
-        )
+        dated = _dated_parquet_files(listing, safe)
         if len(dated) == 1:
             return os.path.join(parquet_dir, dated[0])
         if len(dated) > 1:
@@ -389,11 +387,7 @@ def get_price_data(symbol: str, start_date: str, end_date: str | date | None, co
     # series) — refuse rather than guess.
     if filepath.startswith("_multi_|"):
         _, fdir, safe = filepath.split("|", 2)
-        prefix = safe.upper() + "-"
-        parts = sorted(
-            f for f in os.listdir(fdir)
-            if f.upper().startswith(prefix) and f.upper().endswith(".PARQUET")
-        )
+        parts = _dated_parquet_files(os.listdir(fdir), safe)
         candidates = [os.path.splitext(f)[0] for f in parts]
         logger.error(
             f"'{symbol}' is ambiguous: {len(candidates)} distinct delisted "
