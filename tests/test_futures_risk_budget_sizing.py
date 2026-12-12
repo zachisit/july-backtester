@@ -151,8 +151,9 @@ def test_futures_vol_parity_with_costs(settings, monkeypatch, side):
 
 @pytest.mark.parametrize("side,expected", [
     # Long: the ATR-stop fraction (100 / 5000 signal close) is applied to the
-    # slipped fill 5000.25, so 100.005 pt -> floor(39.998) = 39. Short: the
-    # stop is anchored to the raw open, 100 pt -> 40 (#332 anchor split).
+    # slipped fill 5000.25, so 100.005 pt -> floor(39.998) = 39. Short: sizes
+    # off the raw open, 100 pt -> 40. A sizing-distance split, not a stop-level
+    # one (tracked in #577).
     ("long", 39.0), ("short", 40.0),
 ])
 def test_futures_risk_parity_with_costs(settings, monkeypatch, side, expected):

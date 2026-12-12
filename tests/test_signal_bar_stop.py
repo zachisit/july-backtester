@@ -643,10 +643,13 @@ class TestShortSideHonoursTheSizingMethod:
         if out.get("LNG") is None or out.get("SRT") is None:
             pytest.skip("no trade produced")
         if (instrument, method) == ("futures", "risk_parity"):
-            # Pinned exactly, not by tolerance: the long sizes risk_parity off
-            # a stop distance anchored to the slipped fill (5% of 100.25 =
-            # 5.0125 pt), the futures short off the raw open (5.0 pt; #332).
-            # floor(400 / (5.0125 * $5)) = 15 and 400 / (5.0 * $5) = 16.
+            # Pinned exactly, not by tolerance. Both stops anchor to the raw
+            # open (95 / 105); what differs is the SIZING distance: the long
+            # applies the 5% fraction to the slipped fill (5% of 100.25 =
+            # 5.0125 pt), the futures short sizes off the raw open (5.0 pt,
+            # #550). floor(400 / (5.0125 * $5)) = 15 and 400 / (5.0 * $5) = 16.
+            # Sizing both legs from the real 5.25 pt stop distance gives 15 on
+            # both (tracked in #577).
             assert (out["LNG"], out["SRT"]) == (15.0, 16.0), out
             return
         assert out["SRT"] == pytest.approx(out["LNG"], rel=0.01), (

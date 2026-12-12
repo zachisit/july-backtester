@@ -525,8 +525,9 @@ def _scenario(name):
         # Entry fills at the signal close, 1005, so the 5% stop is 50.25 points:
         # floor(0.02 * 100k / (50.25 * $5/pt)) = 7 contracts. Before #576 the
         # margin conversion sized 79 (10x the risk budget at 10% margin).
-        # Commission on, slippage ticks off so the stop distance is exactly
-        # 50 points (a slipped fill moves the long's anchor, #332).
+        # Commission on, slippage ticks off so the fill is exactly the 1005
+        # close and the stop distance exactly 50.25 points (a slipped fill
+        # would move the long's sizing distance; see #577).
         df = _df([1000 + 5 * i for i in range(10)],
                  opens=[1000 + 5 * i for i in range(10)], atr=[20.0] * 10)
         sig = _sig(df, {1: 1, 6: -1})

@@ -308,8 +308,12 @@ _STRUCTURAL_STOP_TYPES = frozenset({"atr", "signal_bar", "signal_bar_low", "sign
 
 # Sizing methods whose share count is a risk budget at point_value 1 (one ATR
 # or the stop distance costs target_risk_per_trade of equity), not a dollar
-# allocation. They convert to instrument units by point_value only, never via
-# margin_required(), which would scale their risk by 1/initial_margin_pct.
+# allocation. When they size off that budget (sizing_info["risk_budget"]) they
+# convert to instrument units by point_value only, never via margin_required(),
+# which would scale their risk by 1/initial_margin_pct. When they fall back to
+# fixed allocation (no ATR / no stop) the flag is unset and the fallback, a
+# dollar amount like fixed's, still converts through margin: the flag is what
+# tells the two apart, so it is not redundant with this set.
 _RISK_BUDGET_SIZING_METHODS = frozenset({"vol_parity", "risk_parity"})
 
 
