@@ -62,12 +62,10 @@ data/market_data/audit/*.csv
 data/market_data/audit/*.txt
 data_cache/
 
-# Private strategies (belt & suspenders - submodule handles this, but safety first)
-# This prevents accidental commits if someone copies files instead of using the submodule
-custom_strategies/private/*.py
-!custom_strategies/private/_TEMPLATE_strategy.py
-custom_strategies/private/**/*.py
-!custom_strategies/private/.gitkeep
+# Local strategy folder: never committed. Put strategies you want to keep out of
+# this repo here, or clone your own strategies repository into it. Loaded
+# automatically; see docs/external_strategies.md.
+custom_strategies/private/
 
 # Local 1-min FX cache built by scripts/fetch_fx_minute.py (multi-GB)
 fx_minute_cache/

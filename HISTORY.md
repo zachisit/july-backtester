@@ -4,6 +4,10 @@ Dates are GitHub release dates; v1.6.1 and v1.7.0, which have tags but no GitHub
 
 ## [Unreleased]
 
+### Changes
+
+- **Strategies kept outside this repo load from `custom_strategies/private/` and `STRATEGY_PATHS`, not a submodule.** The last private submodule is gone: the repo now has no `.gitmodules`, so `git clone --recurse-submodules` works for everyone. `custom_strategies/private/` is gitignored as a whole and still loads automatically. The new `STRATEGY_PATHS` setting (environment or `.env`, separated by `os.pathsep`) adds more folders. A file in an extra folder that fails to import is logged and skipped. A folder whose name is already in use is skipped with a warning, since a module's import name comes from its folder name. The rotation and target-weight loaders scan the same folders. Guide: [docs/external_strategies.md](docs/external_strategies.md). Removed `PRIVATE_STRATEGIES.md` and `INTERN_MINING_GUIDE.md`, which documented a private workflow. An existing checkout in `custom_strategies/private/` keeps working after you pull: leave it in place. Tests: `tests/test_external_strategy_dirs.py`.
+
 ### Fixes
 
 - **The tearsheet's SPY comparison is computed again, over the run's period, on the run's price basis** (#564). "SPY Buy & Hold Return", "Beta vs SPY" and "Alpha vs SPY" in `report.py`'s text report and PDF metrics. **Report-only:** `main.py`'s terminal output, `overall_portfolio_summary.csv` and `llm_verdict.json` are unchanged.

@@ -34,13 +34,7 @@ For Polygon data, add your API key to `.env` (copy `.env.example` to get started
 POLYGON_API_KEY=your_key_here
 ```
 
-**For interns with private strategies**: After cloning, initialize the private strategies submodule:
-
-```bash
-git submodule update --init --recursive
-```
-
-See [PRIVATE_STRATEGIES.md](PRIVATE_STRATEGIES.md) for the full guide.
+**Keeping your own strategies out of this repo:** put them in `custom_strategies/private/` (gitignored), or point `STRATEGY_PATHS` in `.env` at any other folder. Both are loaded automatically. See [docs/external_strategies.md](docs/external_strategies.md).
 
 ---
 
@@ -166,6 +160,8 @@ See [examples/](examples/) for ready-to-use config files and annotated strategy 
 ## Writing Strategies
 
 Drop a `.py` file in `custom_strategies/` and decorate your function with `@register_strategy`. The engine discovers and runs it automatically — no other files need editing.
+
+Strategies you don't want in this repo can live in another folder or repository: see [docs/external_strategies.md](docs/external_strategies.md).
 
 ### Signal convention
 
