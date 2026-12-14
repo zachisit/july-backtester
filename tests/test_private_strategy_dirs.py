@@ -147,7 +147,8 @@ def test_broken_public_module_still_raises(tmp_path):
 # --- the public repo names no private repo ----------------------------------
 
 def _tracked_text_files():
-    out = subprocess.run(["git", "ls-files"], cwd=ROOT, capture_output=True, text=True)
+    out = subprocess.run(["git", "ls-files"], cwd=ROOT, capture_output=True,
+                         encoding="utf-8", errors="replace", timeout=60)
     if out.returncode != 0:
         pytest.skip("not a git checkout")
     for rel in out.stdout.splitlines():
@@ -163,7 +164,8 @@ def _tracked_text_files():
 def test_no_gitmodules_entry_or_gitlink_for_private_strategies():
     assert not os.path.exists(os.path.join(ROOT, ".gitmodules"))
     out = subprocess.run(["git", "ls-files", "-s", "custom_strategies"],
-                         cwd=ROOT, capture_output=True, text=True)
+                         cwd=ROOT, capture_output=True,
+                         encoding="utf-8", errors="replace", timeout=60)
     if out.returncode != 0:
         pytest.skip("not a git checkout")
     assert not [ln for ln in out.stdout.splitlines() if ln.startswith("160000")]
@@ -239,7 +241,8 @@ class TestPrivateReposSync:
     @pytest.fixture
     def origin(self, tmp_path):
         def git(*a, cwd):
-            subprocess.run(["git", *a], cwd=cwd, check=True, capture_output=True)
+            subprocess.run(["git", *a], cwd=cwd, check=True, capture_output=True,
+                           encoding="utf-8", errors="replace", timeout=60)
         src = tmp_path / "origin"
         src.mkdir()
         git("init", "-q", "-b", "main", cwd=src)
@@ -269,6 +272,7 @@ class TestPrivateReposSync:
 
     def test_detached_head_fails(self, tmp_path, monkeypatch, origin):
         _, mount = self._sync(tmp_path, monkeypatch, [("private", str(origin), None)])
-        subprocess.run(["git", "checkout", "-q", "--detach"], cwd=mount / "private", check=True)
+        subprocess.run(["git", "checkout", "-q", "--detach"], cwd=mount / "private",
+                       check=True, encoding="utf-8", errors="replace", timeout=60)
         rc, _ = self._sync(tmp_path, monkeypatch, [("private", str(origin), None)])
         assert rc == 1

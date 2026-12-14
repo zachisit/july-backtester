@@ -70,7 +70,7 @@ def current_branch(dest: str) -> str | None:
     """The checked-out branch in *dest*, or None when HEAD is detached."""
     out = subprocess.run(
         ["git", "symbolic-ref", "--quiet", "--short", "HEAD"],
-        cwd=dest, capture_output=True, text=True,
+        cwd=dest, capture_output=True, encoding="utf-8", errors="replace", timeout=60,
     )
     if out.returncode != 0:
         return None
