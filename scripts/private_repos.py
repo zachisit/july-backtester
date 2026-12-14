@@ -36,29 +36,38 @@ def parse_config(path: str) -> list[tuple[str, str, str | None]]:
     """Return ``(folder, url, branch)`` for each entry; raise ValueError on a bad line."""
     entries: list[tuple[str, str, str | None]] = []
     seen: set[str] = set()
-    with open(path, encoding="utf-8") as fh:
-        for lineno, line in enumerate(fh, 1):
-            line = line.split("#", 1)[0].strip()
-            if not line:
-                continue
-            parts = line.split()
-            if len(parts) not in (2, 3):
-                raise ValueError(f"{path}:{lineno}: expected 'folder url [branch]'")
-            folder, url = parts[0], parts[1]
-            branch = parts[2] if len(parts) == 3 else None
-            if not folder.startswith(PREFIX) or not folder.isidentifier():
-                raise ValueError(
-                    f"{path}:{lineno}: folder {folder!r} must start with {PREFIX!r} "
-                    "and use only letters, digits and underscores"
-                )
-            if url.startswith("-"):
-                raise ValueError(f"{path}:{lineno}: url {url!r} must not start with '-'")
-            if branch is not None and branch.startswith("-"):
-                raise ValueError(f"{path}:{lineno}: branch {branch!r} must not start with '-'")
-            if folder in seen:
-                raise ValueError(f"{path}:{lineno}: folder {folder!r} is listed twice")
-            seen.add(folder)
-            entries.append((folder, url, branch))
+    try:
+        # utf-8-sig also accepts the BOM PowerShell's -Encoding UTF8 writes.
+        with open(path, encoding="utf-8-sig") as fh:
+            lines = fh.readlines()
+    except UnicodeDecodeError:
+        raise ValueError(
+            f"{path}: not UTF-8 text. PowerShell's '>' and Out-File write UTF-16; "
+            "save it as UTF-8 instead, e.g. "
+            "Set-Content private_repos.local \"private <url>\""
+        ) from None
+    for lineno, line in enumerate(lines, 1):
+        line = line.split("#", 1)[0].strip()
+        if not line:
+            continue
+        parts = line.split()
+        if len(parts) not in (2, 3):
+            raise ValueError(f"{path}:{lineno}: expected 'folder url [branch]'")
+        folder, url = parts[0], parts[1]
+        branch = parts[2] if len(parts) == 3 else None
+        if not folder.startswith(PREFIX) or not folder.isidentifier():
+            raise ValueError(
+                f"{path}:{lineno}: folder {folder!r} must start with {PREFIX!r} "
+                "and use only letters, digits and underscores"
+            )
+        if url.startswith("-"):
+            raise ValueError(f"{path}:{lineno}: url {url!r} must not start with '-'")
+        if branch is not None and branch.startswith("-"):
+            raise ValueError(f"{path}:{lineno}: branch {branch!r} must not start with '-'")
+        if folder in seen:
+            raise ValueError(f"{path}:{lineno}: folder {folder!r} is listed twice")
+        seen.add(folder)
+        entries.append((folder, url, branch))
     return entries
 
 
@@ -85,11 +94,11 @@ def sync(entries: list[tuple[str, str, str | None]]) -> int:
             on = current_branch(dest)
             if on is None:
                 print(f"[{folder}] HEAD is detached; check out a branch first "
-                      f"(git -C {dest} checkout {branch or 'main'}). Skipping.")
+                      f"(git -C \"{dest}\" checkout {branch or 'main'}). Skipping.")
                 rc = 1
             elif branch and on != branch:
                 print(f"[{folder}] on branch {on!r} but private_repos.local says "
-                      f"{branch!r}; switch with 'git -C {dest} checkout {branch}' "
+                      f"{branch!r}; switch with 'git -C \"{dest}\" checkout {branch}' "
                       "or change the file. Skipping.")
                 rc = 1
             else:
@@ -115,7 +124,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if not os.path.isfile(CONFIG_FILE):
         print(f"No {os.path.basename(CONFIG_FILE)} found. Create it at the repo root; "
-              "see the top of this script for the format.")
+              "see docs/external_strategies.md for the format.")
         return 1
     try:
         entries = parse_config(CONFIG_FILE)

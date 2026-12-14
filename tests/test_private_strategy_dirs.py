@@ -2,8 +2,7 @@
 
 The public repo must not record which private repos anyone uses, so the
 registry finds them by the ``private*`` folder prefix under
-``custom_strategies/`` and by the ``JULY_PRIVATE_STRATEGY_DIRS`` environment
-variable.
+``custom_strategies/`` and by ``STRATEGY_PATHS`` (environment or ``.env``).
 """
 import importlib.util
 import os
@@ -32,8 +31,9 @@ private_repos = _load_script("private_repos")
 
 @pytest.fixture(autouse=True)
 def _isolated(monkeypatch):
-    """No env var, and sys.path / sys.modules / the registry restored after."""
-    monkeypatch.delenv(PRIVATE_DIRS_ENV, raising=False)
+    """STRATEGY_PATHS empty (an empty environment value also hides any real
+    ``.env``), and sys.path / sys.modules / the registry restored after."""
+    monkeypatch.setenv(PRIVATE_DIRS_ENV, "")
     path, modules = list(sys.path), set(sys.modules)
     reg = dict(registry._REGISTRY)
     yield
@@ -97,7 +97,10 @@ def test_symlink_alias_of_a_found_folder_is_skipped(tmp_path, monkeypatch, caplo
     real = _mk(tmp_path / "cs" / "private")
     alias = tmp_path / "elsewhere" / "zz_alias"
     alias.parent.mkdir()
-    alias.symlink_to(real, target_is_directory=True)
+    try:
+        alias.symlink_to(real, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("cannot create symlinks here")
     monkeypatch.setenv(PRIVATE_DIRS_ENV, str(alias))
     with caplog.at_level("WARNING"):
         assert private_strategy_dirs(str(tmp_path / "cs")) == [real]
@@ -116,6 +119,50 @@ def test_folder_named_like_an_importable_package_is_skipped(
 
 def test_missing_directory_returns_nothing(tmp_path):
     assert private_strategy_dirs(str(tmp_path / "absent")) == []
+
+
+def test_capitalised_private_folder_warns_and_is_not_loaded(tmp_path, caplog):
+    good = _mk(tmp_path / "private")
+    _mk(tmp_path / "Private_zz_caps")
+    with caplog.at_level("WARNING"):
+        assert private_strategy_dirs(str(tmp_path)) == [good]
+    assert "Private_zz_caps" in caplog.text and "lowercase" in caplog.text
+
+
+def test_listed_folder_that_does_not_exist_warns(tmp_path, monkeypatch, caplog):
+    monkeypatch.setenv(PRIVATE_DIRS_ENV, str(tmp_path / "zz_missing"))
+    with caplog.at_level("WARNING"):
+        assert private_strategy_dirs(str(tmp_path / "cs")) == []
+    assert "is not a directory" in caplog.text
+
+
+def test_relative_entries_resolve_against_the_repo_root(tmp_path, monkeypatch):
+    target = _mk(tmp_path / "zz_rel" / "zz_strats")
+    monkeypatch.setattr(registry, "_REPO_ROOT", str(tmp_path))
+    monkeypatch.chdir(tmp_path / "zz_rel")  # cwd must not matter
+    monkeypatch.setenv(PRIVATE_DIRS_ENV, os.path.join("zz_rel", "zz_strats"))
+    assert private_strategy_dirs(str(tmp_path / "cs")) == [target]
+
+
+def test_dotenv_is_read_when_the_environment_is_unset(tmp_path, monkeypatch):
+    pytest.importorskip("dotenv")
+    target = _mk(tmp_path / "zz_from_dotenv")
+    (tmp_path / ".env").write_text(f"OTHER=1\nSTRATEGY_PATHS={target}\n")
+    monkeypatch.setattr(registry, "_REPO_ROOT", str(tmp_path))
+    monkeypatch.delenv(PRIVATE_DIRS_ENV, raising=False)
+    monkeypatch.delenv("OTHER", raising=False)
+    assert private_strategy_dirs(str(tmp_path / "cs")) == [target]
+    assert "OTHER" not in os.environ  # .env is read, not loaded
+
+
+def test_environment_overrides_dotenv(tmp_path, monkeypatch):
+    pytest.importorskip("dotenv")
+    from_env = _mk(tmp_path / "zz_env")
+    _mk(tmp_path / "zz_dotenv")
+    (tmp_path / ".env").write_text(f"STRATEGY_PATHS={tmp_path / 'zz_dotenv'}\n")
+    monkeypatch.setattr(registry, "_REPO_ROOT", str(tmp_path))
+    monkeypatch.setenv(PRIVATE_DIRS_ENV, from_env)
+    assert private_strategy_dirs(str(tmp_path / "cs")) == [from_env]
 
 
 # --- loading --------------------------------------------------------------
@@ -201,6 +248,45 @@ def test_report_treats_every_non_public_plugin_as_private(tmp_path):
     assert D.is_public({"logic": fn}, public_dir)
 
 
+def test_hide_private_report_names_no_private_strategy_or_folder(tmp_path):
+    """End to end: the real script under --hide-private, both discovery routes,
+    one loaded and one skipped folder on each. Nothing private may reach
+    stdout or stderr (#588 review: names, then skipped-folder paths)."""
+    import uuid
+    tag = uuid.uuid4().hex[:8]
+    cs = os.path.join(ROOT, "custom_strategies")
+    prefix_ok = os.path.join(cs, f"private_zz_e2e_{tag}")
+    prefix_skip = os.path.join(cs, f"private-zz-skip-{tag}")
+    env_ok = tmp_path / f"zz_env_e2e_{tag}"
+    env_skip = tmp_path / f"zz-env-skip-{tag}"
+    secrets = [f"SECRET_PREFIX_{tag}", f"SECRET_ENV_{tag}"]
+    corpus = tmp_path / "corpus"
+    corpus.mkdir()
+    try:
+        for folder, name in ((prefix_ok, secrets[0]), (str(env_ok), secrets[1])):
+            os.makedirs(folder)
+            with open(os.path.join(folder, "s.py"), "w", encoding="utf-8") as fh:
+                fh.write(GOOD.format(name=name))
+        os.makedirs(prefix_skip)
+        env_skip.mkdir()
+        env = dict(os.environ, STRATEGY_PATHS=os.pathsep.join([str(env_ok), str(env_skip)]))
+        out = subprocess.run(
+            [sys.executable, os.path.join(ROOT, "scripts", "entry_trigger_delta.py"),
+             "--hide-private", "--corpus", str(corpus)],
+            cwd=ROOT, env=env, capture_output=True,
+            encoding="utf-8", errors="replace", timeout=600,
+        )
+    finally:
+        import shutil
+        for folder in (prefix_ok, prefix_skip):
+            shutil.rmtree(folder, ignore_errors=True)
+    assert out.returncode == 0, out.stderr[-2000:]
+    both = out.stdout + out.stderr
+    for leaked in secrets + [tag]:
+        assert leaked not in both, f"{leaked!r} leaked under --hide-private"
+    assert "private (not named)" in out.stdout
+
+
 # --- scripts/private_repos.py ----------------------------------------------
 
 class TestPrivateReposConfig:
@@ -228,6 +314,17 @@ class TestPrivateReposConfig:
         cfg = tmp_path / "private_repos.local"
         cfg.write_text(line + "\n")
         with pytest.raises(ValueError):
+            private_repos.parse_config(str(cfg))
+
+    def test_accepts_a_utf8_bom(self, tmp_path):
+        cfg = tmp_path / "private_repos.local"
+        cfg.write_bytes("\ufeffprivate a.git\n".encode("utf-8"))
+        assert private_repos.parse_config(str(cfg)) == [("private", "a.git", None)]
+
+    def test_utf16_file_gets_a_clear_error(self, tmp_path):
+        cfg = tmp_path / "private_repos.local"
+        cfg.write_bytes("private a.git\n".encode("utf-16"))
+        with pytest.raises(ValueError, match="not UTF-8"):
             private_repos.parse_config(str(cfg))
 
     def test_rejects_duplicate_folder(self, tmp_path):

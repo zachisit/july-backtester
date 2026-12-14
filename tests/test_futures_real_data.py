@@ -3,7 +3,7 @@
 Real-data verification for the futures engine against the MNQ 1-minute continuous
 dataset from a private strategies repo, PR #32 (merged).
 
-These tests run only when the private submodule data is checked out; they skip
+These tests run only when the private futures data is checked out; they skip
 cleanly in CI / on machines without it, so they never break the public suite.
 
 Proves the implementation works end-to-end on the *actual* delivered format:

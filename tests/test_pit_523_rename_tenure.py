@@ -432,7 +432,7 @@ def _synthetic_chains(n, seed=523):
     return out
 
 
-def test_chain_following_agrees_with_norgate_data_reference(renames):
+def test_chain_following_agrees_with_data_repo_reference(renames):
     queries = [pd.Timestamp(f"{y}-{md}") for y in range(2003, 2028) for md in ("01-15", "06-01", "09-15")]
     checked = disagreements = 0
     for chain in _synthetic_chains(400):
@@ -556,7 +556,7 @@ class TestMalformedOldSince:
         assert not _malformed_warnings(caplog)
 
 
-def test_malformed_entries_agree_with_norgate_data_reference():
+def test_malformed_entries_agree_with_data_repo_reference():
     """Where the reference raises on a corrupt record, the resolver returns None."""
     import random
 

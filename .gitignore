@@ -65,7 +65,7 @@ data_cache/
 # Private strategy repos: clone each one into custom_strategies/private*/
 # (e.g. custom_strategies/private, custom_strategies/private_bonds). The
 # registry finds them by that prefix, so their names never appear in this repo.
-# See PRIVATE_STRATEGIES.md. The list of repos to clone lives in the untracked
+# See docs/external_strategies.md. The list of repos to clone lives in the untracked
 # private_repos.local file read by scripts/private_repos.py.
 custom_strategies/private*
 private_repos.local

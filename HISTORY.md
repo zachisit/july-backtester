@@ -4,6 +4,16 @@ Dates are GitHub release dates; v1.6.1 and v1.7.0, which have tags but no GitHub
 
 ## [Unreleased]
 
+### Changes
+
+- **Strategies kept outside this repo load from `custom_strategies/private*` folders and `STRATEGY_PATHS`, not a submodule** (#585, #588; supersedes #586). The repo now has no `.gitmodules`, so `git clone --recurse-submodules` works for everyone, and no tracked file names a private repository.
+  - **Folders:** every folder under `custom_strategies/` whose name starts with `private` is gitignored and loaded, and `STRATEGY_PATHS` (environment or `.env`, separated by `os.pathsep`) adds others.
+  - **Skipped with a warning:** a file in one of these folders that fails to import, and a folder whose name is not an identifier, is a duplicate, is already an importable package, or is a symlink to one already loaded.
+  - **`scripts/private_repos.py`** clones or pulls the repositories listed in a gitignored `private_repos.local`.
+  - **`entry_trigger_delta.py --hide-private`** now treats every non-bundled strategy as private.
+  - **Docs:** guide in [docs/external_strategies.md](docs/external_strategies.md). `PRIVATE_STRATEGIES.md` and `INTERN_MINING_GUIDE.md`, which documented a private team workflow, are removed.
+  - **Migration:** an existing checkout in `custom_strategies/private/` keeps working after you pull. Git's `unable to rmdir` warning is expected; leave the folder in place.
+
 ### Fixes
 
 - **The tearsheet's SPY comparison is computed again, over the run's period, on the run's price basis** (#564). "SPY Buy & Hold Return", "Beta vs SPY" and "Alpha vs SPY" in `report.py`'s text report and PDF metrics. **Report-only:** `main.py`'s terminal output, `overall_portfolio_summary.csv` and `llm_verdict.json` are unchanged.

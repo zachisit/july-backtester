@@ -267,12 +267,36 @@ def register_rotation(
 # public repo carries no record of anyone's private repos:
 #   * every directory directly under ``custom_strategies/`` whose name starts
 #     with ``private`` (``private``, ``private2``, ``private_bonds`` ...), and
-#   * every directory listed in the ``JULY_PRIVATE_STRATEGY_DIRS`` environment
-#     variable (``os.pathsep``-separated), for clones that live elsewhere.
-# ``custom_strategies/private*/`` is git-ignored: clone any private repo there.
-# Import failures in private folders are logged and skipped rather than raised.
+#   * every directory listed in ``STRATEGY_PATHS`` (environment, or ``.env``;
+#     ``os.pathsep``-separated; relative entries resolve against the repo
+#     root), for folders that live elsewhere.
+# ``custom_strategies/private*`` is git-ignored: clone any private repo there.
+# Import failures in these folders are logged and skipped rather than raised.
+# Guide: docs/external_strategies.md.
 PRIVATE_DIR_PREFIX = "private"
-PRIVATE_DIRS_ENV = "JULY_PRIVATE_STRATEGY_DIRS"
+PRIVATE_DIRS_ENV = "STRATEGY_PATHS"
+
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def _strategy_paths_setting() -> str:
+    """Return the raw ``STRATEGY_PATHS`` value from the environment or ``.env``.
+
+    The process environment wins. ``.env`` is read without loading it into
+    ``os.environ`` (no side effects on other settings), and only if
+    python-dotenv is installed.
+    """
+    raw = os.environ.get(PRIVATE_DIRS_ENV)
+    if raw is not None:
+        return raw
+    env_file = os.path.join(_REPO_ROOT, ".env")
+    if not os.path.isfile(env_file):
+        return ""
+    try:
+        from dotenv import dotenv_values  # noqa: PLC0415
+    except ImportError:
+        return ""
+    return dotenv_values(env_file).get(PRIVATE_DIRS_ENV) or ""
 
 
 def private_strategy_dirs(directory: str = "custom_strategies") -> list[str]:
@@ -291,14 +315,29 @@ def private_strategy_dirs(directory: str = "custom_strategies") -> list[str]:
     if os.path.isdir(directory):
         for name in sorted(os.listdir(directory)):
             path = os.path.join(directory, name)
-            if name.startswith(PRIVATE_DIR_PREFIX) and os.path.isdir(path):
+            if not os.path.isdir(path):
+                continue
+            if name.startswith(PRIVATE_DIR_PREFIX):
                 found.append(path)
-    for raw in os.environ.get(PRIVATE_DIRS_ENV, "").split(os.pathsep):
+            elif name.lower().startswith(PRIVATE_DIR_PREFIX):
+                # Git-ignored on a case-insensitive filesystem, but not loaded.
+                logger.warning(
+                    "Strategy folder %s is not loaded: only folders whose names "
+                    "start with lowercase %r are. Rename it.", path, PRIVATE_DIR_PREFIX,
+                )
+    for raw in _strategy_paths_setting().split(os.pathsep):
         raw = raw.strip()
-        if raw:
-            path = os.path.abspath(os.path.expanduser(raw))
-            if os.path.isdir(path) and path not in found:
-                found.append(path)
+        if not raw:
+            continue
+        path = os.path.expanduser(raw)
+        if not os.path.isabs(path):
+            path = os.path.join(_REPO_ROOT, path)
+        path = os.path.abspath(path)
+        if not os.path.isdir(path):
+            logger.warning("%s: %s is not a directory; skipping it.", PRIVATE_DIRS_ENV, path)
+            continue
+        if path not in found:
+            found.append(path)
 
     usable: list[str] = []
     seen_names: dict[str, str] = {}
@@ -363,6 +402,16 @@ def _load_private_dirs(directory: str) -> None:
         load_strategies(private_dir, private=True)
 
 
+def _load_all(directory: str) -> None:
+    """Load *directory*, then every private strategy folder found for it.
+
+    The one entry point for the signal, rotation and target-weight loaders,
+    so the three cannot drift apart.
+    """
+    load_strategies(directory)
+    _load_private_dirs(directory)
+
+
 def load_strategies(directory: str, private: bool = False) -> int:
     """Dynamically import every ``*.py`` file in *directory*.
 
@@ -398,7 +447,7 @@ def load_strategies(directory: str, private: bool = False) -> int:
 
     # Ensure the *parent* directory is on sys.path so that
     #   ``import <pkg_name>.<module>`` resolves correctly in worker processes.
-    # A private folder's parent can be any directory (JULY_PRIVATE_STRATEGY_DIRS),
+    # A private folder's parent can be any directory (STRATEGY_PATHS),
     # so it goes at the END of sys.path: its sibling folders must never take
     # precedence over real packages.
     parent = os.path.dirname(directory)
@@ -441,7 +490,7 @@ def load_strategies(directory: str, private: bool = False) -> int:
                 _logging.getLogger(__name__).warning(
                     "load_strategies: skipping private module '%s': %s — "
                     "check that your private strategy clone is up to date "
-                    "(see PRIVATE_STRATEGIES.md).",
+                    "(see docs/external_strategies.md).",
                     module_path, exc,
                 )
             else:
@@ -464,7 +513,7 @@ def get_active_strategies(directory: str = "custom_strategies") -> dict:
 
     **Private strategies**: every private strategy folder found by
     :func:`private_strategy_dirs` (``custom_strategies/private*/`` plus any in
-    ``JULY_PRIVATE_STRATEGY_DIRS``) is also scanned automatically.
+    ``STRATEGY_PATHS``) is also scanned automatically.
     This allows interns to keep proprietary strategies in a separate private repo.
 
     The returned set is then filtered by ``CONFIG["strategies"]``:
@@ -487,11 +536,8 @@ def get_active_strategies(directory: str = "custom_strategies") -> dict:
         Each value has the shape ``{"logic": callable, "dependencies": list,
         "params": dict}`` — identical to the old ``STRATEGIES`` dict format.
     """
-    # Load public strategies
-    load_strategies(directory)
-
-    # Load every private strategy folder found under *directory*
-    _load_private_dirs(directory)
+    # Load the bundled strategies, then every private strategy folder.
+    _load_all(directory)
 
     # Signal-kind only: the legacy per-symbol pipeline (main.py) must never be
     # handed a rotation plugin (different call signature). Rotation plugins are
@@ -544,8 +590,7 @@ def get_rotation_strategies(directory: str = "custom_strategies") -> dict:
     Not filtered by ``CONFIG["strategies"]`` — rotation selection is driven by
     ``CONFIG["rotation"]["rank_strategy"]`` instead.
     """
-    load_strategies(directory)
-    _load_private_dirs(directory)
+    _load_all(directory)
 
     return {
         n: e for n, e in _REGISTRY.items() if e.get("kind", SIGNAL) == ROTATION
@@ -644,8 +689,7 @@ def get_target_weight_strategies(directory: str = "custom_strategies") -> dict:
     entries. Selection is by ``CONFIG["portfolio_strategy"]``, not
     ``CONFIG["strategies"]``.
     """
-    load_strategies(directory)
-    _load_private_dirs(directory)
+    _load_all(directory)
     return {
         n: e for n, e in _REGISTRY.items() if e.get("kind", SIGNAL) == TARGET_WEIGHT
     }

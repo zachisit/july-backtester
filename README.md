@@ -34,9 +34,7 @@ For Polygon data, add your API key to `.env` (copy `.env.example` to get started
 POLYGON_API_KEY=your_key_here
 ```
 
-**Private strategies**: clone any private strategy repo into a folder under `custom_strategies/` whose name starts with `private` (for example `git clone <your-repo-url> custom_strategies/private`). Those folders are git-ignored and loaded automatically, and you can mount several.
-
-See [PRIVATE_STRATEGIES.md](PRIVATE_STRATEGIES.md) for the full guide.
+**Keeping your own strategies out of this repo:** clone them into a `custom_strategies/private*` folder (gitignored), or point `STRATEGY_PATHS` in `.env` at any other folder. Both are loaded automatically. See [docs/external_strategies.md](docs/external_strategies.md).
 
 ---
 

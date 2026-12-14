@@ -11,7 +11,7 @@ under each. Nothing else changes between the two runs:
 * a strategy with zero trades in both modes is reported as NOT EXERCISED rather
   than counted as "unchanged" -- 0 == 0 says nothing about the semantics.
 
-Strategies from the private submodule are tagged so a public reader can see
+Strategies from private strategy folders are tagged so a public reader can see
 which rows they can reproduce, and a public-only total is printed beside the
 combined one.
 
@@ -174,13 +174,14 @@ def main():
         vix = load(args.corpus, "VIX")
     with _hide_plugin_output(args.hide_private):
         strats = load_strats(args.private_dir)
-    # The registry loads every discovered private folder (custom_strategies/
-    # private*, JULY_PRIVATE_STRATEGY_DIRS), so all of them are private whatever
-    # --private-dir says. A plugin is public only if its file sits directly in
-    # custom_strategies/.
-    from helpers.registry import private_strategy_dirs
-    public_dir = os.path.join(ROOT, "custom_strategies")
-    private_dirs = private_strategy_dirs(public_dir) + [args.private_dir]
+        # The registry loads every discovered private folder (custom_strategies/
+        # private*, STRATEGY_PATHS), so all of them are private whatever
+        # --private-dir says. A plugin is public only if its file sits directly
+        # in custom_strategies/. Discovery logs the path of every folder it
+        # skips, so it must run inside the hide block (#588 review).
+        from helpers.registry import private_strategy_dirs
+        public_dir = os.path.join(ROOT, "custom_strategies")
+        private_dirs = private_strategy_dirs(public_dir) + [args.private_dir]
     _orig_trigger = C.CONFIG.get("entry_trigger", "edge")
 
     rows, errors, idle, sig_fail = [], [], [], {}
