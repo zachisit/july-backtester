@@ -121,7 +121,7 @@ risk-weight drift instead of signed exposure.
   A `price_only` run is refused unless `portfolio_allow_price_only=True`. In
   that case page 1 of the report carries a PRICE-ONLY flag.
 
-## Calendar-rebalanced universes (Phase 0A, private-strategies-2#2)
+## Calendar-rebalanced universes (Phase 0A)
 
 Engine-level options of `simulate_target_weights` for a scheduled
 cross-sectional portfolio over a large, changing universe (e.g. 10 active names

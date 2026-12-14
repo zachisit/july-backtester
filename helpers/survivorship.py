@@ -60,7 +60,7 @@ def get_delisting_dates(symbols: list[str], data_provider: str, config: dict) ->
     elif data_provider == "polygon":
         return _get_delisting_dates_polygon(symbols, config)
     elif data_provider == "parquet" and _parquet_delisting_flag(config):
-        # Opt-in (Phase 0A, private-strategies-2#2): default keeps the
+        # Opt-in (Phase 0A): default keeps the
         # "unknown provider" path below, so existing parquet runs are unchanged.
         return _get_delisting_dates_parquet(symbols, config)
     elif data_provider in ("yahoo", "csv"):
@@ -274,7 +274,7 @@ def load_terminal_dates(source) -> dict[str, pd.Timestamp]:
 def parquet_delisting_records(symbols: list[str], config: dict, *,
                               corpus_end=None, stale_after_sessions: int = 5,
                               terminal_dates=None) -> dict[str, dict]:
-    """Terminal-date audit of parquet security keys (Phase 0A, private-strategies-2#2).
+    """Terminal-date audit of parquet security keys (Phase 0A).
 
     The Norgate-derived corpus names a delisted security ``TICKER-YYYYMM``
     ("held this ticker until YYYYMM"); a live security is a bare ``TICKER``

@@ -338,7 +338,7 @@ CONFIG = {
     # "zero" — assume total loss (conservative, stress-test scenario)
     "delisting_price_assumption": "last_close",
 
-    # Opt-in parquet delisting adapter (Phase 0A, private-strategies-2#2).
+    # Opt-in parquet delisting adapter (Phase 0A).
     # True = get_delisting_dates() audits the corpus: a dated TICKER-YYYYMM
     # file proves the security TERMINATED but not WHEN (a file can be
     # truncated inside its stamp month, PR #574 round-2), so it gets a date
@@ -356,7 +356,7 @@ CONFIG = {
     # (survivorship.load_terminal_dates).
     "parquet_terminal_dates": None,
 
-    # Identity-safe loading (Phase 0A, private-strategies-2#2). True = a symbol
+    # Identity-safe loading (Phase 0A). True = a symbol
     # is a security key: parquet/merged load exactly the file of that name (no
     # dated-file fallback, respelling or per-spell concatenation) and PIT
     # rosters skip the undated PIT_TICKER_NORMALISATION successor aliases

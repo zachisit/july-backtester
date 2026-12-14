@@ -232,7 +232,7 @@ def clear_listing_cache() -> None:
 def identity_safe(config: dict | None) -> bool:
     """True when ``config["identity_safe_loading"]`` is on (default off).
 
-    Phase 0A of private-strategies-2#2. In this mode a requested symbol is a
+    Phase 0A. In this mode a requested symbol is a
     security key and is loaded only from the file of exactly that name. The
     PIT layer skips ``PIT_TICKER_NORMALISATION`` successor aliases in the same
     mode (see :mod:`helpers.point_in_time`).
@@ -432,7 +432,7 @@ def get_price_data(symbol: str, start_date: str, end_date: str | date | None, co
     parquet_dir = _resolve_dir(config)
     requested_symbol = symbol
     if identity_safe(config):
-        # Phase 0A (private-strategies-2#2): the symbol IS the security key.
+        # Phase 0A (Phase 0A): the symbol IS the security key.
         # Exactly that file or nothing: no dated-file fallback, no share-class
         # or provider-normalised respelling, no index mapping.
         filepath = find_parquet_identity_safe(requested_symbol, parquet_dir)

@@ -40,8 +40,7 @@ Integration status (so callers don't assume more than is live):
     buys) is NOT available in this classic path: the engine reads one
     ``_pit_member`` flag for both entry gating and liquidation. It is available
     in the target-weight engine as ``simulate_target_weights(eligible=...,
-    pit_exit_policy="hold_through" | "force_exit")`` (Phase 0A,
-    private-strategies-2#2).
+    pit_exit_policy="hold_through" | "force_exit")`` (Phase 0A).
   * ``identity_safe_loading`` (config) makes ``_norm`` keep the roster ticker
     instead of applying the undated ``PIT_TICKER_NORMALISATION`` alias.
 """

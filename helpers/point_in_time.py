@@ -127,9 +127,8 @@ def normalise_pit_ticker(symbol: str, date: str | None = None, *,
     ``date`` is accepted for future date-aware mappings; current mappings are
     stable aliases used by the available PIT repositories.
 
-    ``identity_safe=True`` (``config["identity_safe_loading"]``, Phase 0A of
-    private-strategies-2#2) skips :data:`PIT_TICKER_NORMALISATION`: the alias
-    ignores the date, so ``CHK`` in 2015 would get ``EXE``'s bars (the
+    ``identity_safe=True`` (``config["identity_safe_loading"]``, Phase 0A)
+    skips :data:`PIT_TICKER_NORMALISATION`: the alias ignores the date, so ``CHK`` in 2015 would get ``EXE``'s bars (the
     post-bankruptcy equity, first bar 2021-02-10). Only the spelling is
     normalised.
     """
@@ -1145,7 +1144,7 @@ class CorpusRenames(dict):
         """Follow the file from *first*'s target through later hops.
 
         ``require_dated`` (identity-safe resolution, PR #574 audit #3): every
-        hop, *first* included, must be a dated (post norgate-data#60) entry;
+        hop, *first* included, must be a dated (post data-repo#60) entry;
         a chain with an unbounded legacy hop is refused (``_RefusedRename``).
 
         A dated hop after a dated hop is taken only if it is strictly later
