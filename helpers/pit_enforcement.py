@@ -36,6 +36,14 @@ Integration status (so callers don't assume more than is live):
     enforcement currently applies to all PIT portfolios unconditionally), and
     the ``trim_to_membership`` / ``mask_signal`` helpers. Tested utilities
     pending a future integration PR.
+  * Hold-through (keep a held name through an index removal, gate only new
+    buys) is NOT available in this classic path: the engine reads one
+    ``_pit_member`` flag for both entry gating and liquidation. It is available
+    in the target-weight engine as ``simulate_target_weights(eligible=...,
+    pit_exit_policy="hold_through" | "force_exit")`` (Phase 0A,
+    private-strategies-2#2).
+  * ``identity_safe_loading`` (config) makes ``_norm`` keep the roster ticker
+    instead of applying the undated ``PIT_TICKER_NORMALISATION`` alias.
 """
 from __future__ import annotations
 
@@ -47,10 +55,10 @@ from pathlib import Path
 logger = logging.getLogger(__name__)
 
 
-def _norm(t):
+def _norm(t, identity_safe: bool = False):
     try:
         from helpers.point_in_time import normalise_pit_ticker
-        return normalise_pit_ticker(t)
+        return normalise_pit_ticker(t, identity_safe=identity_safe)
     except Exception:
         return str(t).strip().upper()
 
@@ -66,7 +74,8 @@ def _kind(value: str) -> str | None:
 
 # ----------------------------------------------------------------- intervals ---
 def _yaml_change_intervals(start: str, end: str, yaml_dir: "Path",
-                           file_prefix: str, seed_year: int = 2004) -> dict:
+                           file_prefix: str, seed_year: int = 2004,
+                           identity_safe: bool = False) -> dict:
     """Build per-ticker membership spells from a change-event YAML timeline.
 
     Shared by S&P 500 and Nasdaq-100 — both use the same YAML schema
@@ -117,17 +126,17 @@ def _yaml_change_intervals(start: str, end: str, yaml_dir: "Path",
     open_spell: dict[str, "pd.Timestamp"] = {}
     intervals: dict[str, list] = {}
     for t in current:
-        open_spell[_norm(t)] = start_ts
+        open_spell[_norm(t, identity_safe)] = start_ts
 
     while i < len(events) and events[i][0] <= end:
         d, a, r = events[i]
         d_ts = pd.Timestamp(d)
         for t in r:                       # removals close the open spell
-            n = _norm(t)
+            n = _norm(t, identity_safe)
             if n in open_spell:
                 intervals.setdefault(n, []).append((open_spell.pop(n), d_ts))
         for t in a:                       # additions open a new spell
-            n = _norm(t)
+            n = _norm(t, identity_safe)
             open_spell.setdefault(n, d_ts)
         i += 1
     for n, s in open_spell.items():       # still a member at period end
@@ -159,7 +168,7 @@ def _nq100_intervals_from_yaml(start: str, end: str, repo: str) -> dict:
 
 
 def _nq100_intervals(start: str, end: str, parquet_path: str,
-                     gap_days: int = 10) -> dict:
+                     gap_days: int = 10, identity_safe: bool = False) -> dict:
     """Per-ticker membership spells from the NQ100 daily snapshot parquet.
 
     Consecutive member dates are grouped into a spell; a gap larger than
@@ -181,7 +190,7 @@ def _nq100_intervals(start: str, end: str, parquet_path: str,
             continue
         ts = pd.Timestamp(d)
         for t in tickers:
-            per.setdefault(_norm(t), []).append(ts)
+            per.setdefault(_norm(t, identity_safe), []).append(ts)
 
     tol = pd.Timedelta(days=gap_days)
     out: dict[str, list] = {}
@@ -223,20 +232,23 @@ def membership_intervals(value: str, config: dict | None = None) -> dict:
             raise
         yaml_dir = None  # no YAML roster at all: keep the legacy fallbacks below
 
+    from helpers.config_validator import config_flag
+    safe = config_flag(config, "identity_safe_loading")
     if kind == "sp500":
-        return _yaml_change_intervals(start, end, yaml_dir, prefix) if yaml_dir else {}
+        return (_yaml_change_intervals(start, end, yaml_dir, prefix, identity_safe=safe)
+                if yaml_dir else {})
 
     # nq100: prefer the survivorship-free change-event YAML roster. Fall back to
     # the legacy daily-snapshot parquet only when no YAML roster exists, so users
     # without the data repo see unchanged behaviour.
     if yaml_dir is not None:
-        yaml_intervals = _yaml_change_intervals(start, end, yaml_dir, prefix)
+        yaml_intervals = _yaml_change_intervals(start, end, yaml_dir, prefix, identity_safe=safe)
         if yaml_intervals:
             return yaml_intervals
     parquet = config.get("nq100_pit_path") or os.path.join(
         os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
         "data", "nq100_membership.parquet")
-    return _nq100_intervals(start, end, parquet)
+    return _nq100_intervals(start, end, parquet, identity_safe=safe)
 
 
 def _tz_coercer(tz):
