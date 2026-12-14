@@ -1,6 +1,6 @@
 """Stage the frozen PR #179 inputs as per-symbol Parquet for the engine (issue #487).
 
-The VIX eVRP study (private-strategies PR #179) froze its inputs as CSV panels.
+The private VIX eVRP study froze its inputs as CSV panels.
 This converts them, unchanged, into ``{SYMBOL}.parquet`` files that the normal
 ``parquet`` data provider reads, so the parity run replays the exact frozen
 prices rather than fresh vendor data.
@@ -13,7 +13,7 @@ before anything is written.
 Usage::
 
     python scripts/vix_evrp_stage_frozen_inputs.py \\
-        --study-dir <private-strategies>/research/vix_evrp_dual_signal
+        --study-dir <private strategies checkout>/research/vix_evrp_dual_signal
 
 The frozen panel carries only Open/Close. High/Low are set to max/min(Open,
 Close) and Volume to 0 purely to satisfy the provider schema; the
@@ -102,7 +102,7 @@ def stage(study: Path, out: Path) -> dict:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--study-dir", type=Path, required=True,
-                        help="research/vix_evrp_dual_signal in the private-strategies checkout")
+                        help="research/vix_evrp_dual_signal in your private strategies checkout")
     parser.add_argument("--out", type=Path,
                         default=Path(PROJECT_ROOT) / "output" / "frozen_inputs" / "vix_evrp_pr179")
     args = parser.parse_args()

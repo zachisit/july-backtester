@@ -44,7 +44,7 @@ Clone each one into its own `private*` folder:
 git clone <second-repo-url> custom_strategies/private_bonds
 ```
 
-Folder names must start with `private` and use only letters, digits and underscores (they are imported as Python packages). Strategy names must be unique across all folders.
+Folder names must start with `private` and use only letters, digits and underscores, because they are imported as Python packages. A folder is skipped, with a warning, if its name is already an importable package (`helpers`, `json`, ...) or if it is the same folder as one already loaded (for example through a symlink). Strategy names must be unique across all folders.
 
 To keep the list in one place, write it to `private_repos.local` at the repo root (git-ignored), one `folder url [branch]` per line, then clone or update them all:
 
@@ -52,6 +52,8 @@ To keep the list in one place, write it to `private_repos.local` at the repo roo
 python scripts/private_repos.py          # clone missing repos, pull the rest
 python scripts/private_repos.py --list   # show what is configured
 ```
+
+`scripts/private_repos.py` refuses to pull a clone whose checked-out branch differs from the one in `private_repos.local`, or whose HEAD is detached, and tells you how to fix it.
 
 A private repo cloned somewhere else on disk can be loaded with an environment variable (separate several paths with `:` on macOS/Linux, `;` on Windows):
 

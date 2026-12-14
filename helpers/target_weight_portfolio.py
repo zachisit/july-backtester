@@ -66,7 +66,7 @@ above. :func:`active_plus_sleeve_weights` builds netted "N active slots +
 equal-weight benchmark sleeve" targets.
 
 The trade loop is a generalisation of the frozen standalone ledger in
-private-strategies PR #179 (``sgov_study.simulate_funded``); arithmetic order
+the private VIX eVRP study (``sgov_study.simulate_funded``); arithmetic order
 is preserved so that a run on the same inputs reproduces it to machine
 precision (see ``scripts/vix_evrp_parity.py``).
 """

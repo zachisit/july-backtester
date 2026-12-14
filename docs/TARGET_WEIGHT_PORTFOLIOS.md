@@ -349,13 +349,13 @@ peak)`; "Sharpe vs cash sleeve" is annualised mean excess return over the
 cash-sleeve product divided by excess volatility. The single-asset
 tearsheet's calendar-day CAGR is not used here.
 
-## Reproducing private-strategies PR #179
+## Reproducing the private VIX eVRP study
 
 The frozen inputs are licensed and private. Stage them into the git-ignored
 `output/` tree and never commit them.
 
 ```sh
-STUDY=<private-strategies checkout>/research/vix_evrp_dual_signal
+STUDY=<private strategies checkout>/research/vix_evrp_dual_signal
 
 # 1. Stage the frozen CSV panels as per-symbol parquet (verifies SHA256SUMS first).
 #    The indices are written as $VIX.parquet / $VIX3M.parquet, which is where the

@@ -71,7 +71,7 @@ def load_strats(private_dir):
         from helpers.registry import get_active_strategies, load_strategies
         strats = get_active_strategies(os.path.join(ROOT, "custom_strategies"))
         if private_dir and os.path.isdir(private_dir):
-            load_strategies(private_dir)
+            load_strategies(private_dir, private=True)
             strats = get_active_strategies(os.path.join(ROOT, "custom_strategies"))
         return strats
     finally:
@@ -110,6 +110,20 @@ def is_private(meta, private_dirs):
     src = os.path.realpath(src)
     return any(src.startswith(os.path.realpath(d) + os.sep)
                for d in private_dirs if d)
+
+
+def is_public(meta, public_dir):
+    """True only for a plugin whose source file sits directly in *public_dir*
+    (``custom_strategies/``). Everything else -- any private folder, however it
+    was found, or an unknown origin -- is treated as private (#588 review)."""
+    import inspect
+    try:
+        src = inspect.getsourcefile(meta["logic"])
+    except TypeError:
+        src = None
+    if not src:
+        return False
+    return os.path.dirname(os.path.realpath(src)) == os.path.realpath(public_dir)
 
 
 def signals_for(meta, data, spy, vix):
@@ -160,9 +174,13 @@ def main():
         vix = load(args.corpus, "VIX")
     with _hide_plugin_output(args.hide_private):
         strats = load_strats(args.private_dir)
-    # The registry ALWAYS loads custom_strategies/private when it exists, so it
-    # is private whatever --private-dir says.
-    private_dirs = [os.path.join(ROOT, "custom_strategies", "private"), args.private_dir]
+    # The registry loads every discovered private folder (custom_strategies/
+    # private*, JULY_PRIVATE_STRATEGY_DIRS), so all of them are private whatever
+    # --private-dir says. A plugin is public only if its file sits directly in
+    # custom_strategies/.
+    from helpers.registry import private_strategy_dirs
+    public_dir = os.path.join(ROOT, "custom_strategies")
+    private_dirs = private_strategy_dirs(public_dir) + [args.private_dir]
     _orig_trigger = C.CONFIG.get("entry_trigger", "edge")
 
     rows, errors, idle, sig_fail = [], [], [], {}
@@ -176,7 +194,8 @@ def main():
             sigs, failed = signals_for(meta, data, spy, vix)
         if failed:
             sig_fail[name] = failed
-        tag = "private" if is_private(meta, private_dirs) else "public"
+        tag = ("public" if is_public(meta, public_dir)
+               and not is_private(meta, private_dirs) else "private")
         if not sigs:
             errors.append((name, tag, "no symbol produced signals"))
             continue

@@ -943,7 +943,7 @@ PIT_PARQUET_SECURITY_OVERRIDES: dict[str, list[tuple[str, str, str]]] = {
     "VIAC": [(*_ALL, "PSKY")],
     # Paramount Global traded as PARA 2022-02-16..2025-08-06, then became
     # Paramount Skydance (PSKY, now SKYD). Bare PARA.parquet is the company
-    # that renamed BNZI -> PARA in 2026 (norgate-data#53); #523's rule that a
+    # that renamed BNZI -> PARA in 2026 (data-repo#53); #523's rule that a
     # rename target's bare file is no candidate before its rename date leaves
     # the S&P spell unresolved without this.
     "PARA": [("2022-02-16", "2025-08-08", "PSKY")],
@@ -968,7 +968,7 @@ PIT_PARQUET_SECURITY_OVERRIDES: dict[str, list[tuple[str, str, str]]] = {
     # DeVry (CRSP PERMNO 76708) traded as DV until 2017-05-23, then renamed to
     # Adtalem (ATGE). The roster names it ATGE for its 2009-06-09..2012-09-05
     # tenure, but the corpus has no ATGE file and bare DV is DoubleVerify (2021+).
-    # The history lives in DV-201705 (norgate-data#52); this needs that file.
+    # The history lives in DV-201705 (data-repo#52); this needs that file.
     "ATGE": [("2004-01-01", "2017-05-23", "DV-201705")],
     # Bed Bath & Beyond traded as BBBY until its 2023 bankruptcy; its history is
     # BBBYQ-202309. Beyond Inc. (Overstock) took BBBY in 2025-08 and renamed it
@@ -977,7 +977,7 @@ PIT_PARQUET_SECURITY_OVERRIDES: dict[str, list[tuple[str, str, str]]] = {
     # (#523; before #523 they silently traded NXH).
     "BBBY": [("2004-01-01", "2023-09-29", "BBBYQ-202309")],
     # BK -> BNY (2026-05-21). Needed while the corpus held the rename as two
-    # files (norgate-data#16); once repaired, BNY holds BK's whole history and
+    # files (data-repo#16); once repaired, BNY holds BK's whole history and
     # _renames.json resolves earlier dates too, so this stays correct either way.
     "BK": [("2026-05-21", "2026-12-31", "BNY")],
 }
@@ -1002,7 +1002,7 @@ def _parse_day(value):
 def _old_since_problem(e: dict) -> str | None:
     """Why a *present* ``old_since`` is unusable, or ``None`` (absent, null or valid).
 
-    Mirrors norgate-data's ``scripts/renames.py::entry_problems`` for a key that
+    Mirrors the data repo's ``scripts/renames.py::entry_problems`` for a key that
     is there: a YYYY-MM-DD string before ``date``. Absent = pre-#60 format and
     ``null`` = "no earlier holder" are both well-formed and handled elsewhere.
     """
@@ -1038,7 +1038,7 @@ class CorpusRenames(dict):
 
     :meth:`successor_on` answers the other question, step 2's "which file holds
     what the roster meant by ticker T on date D". Since
-    zachisit/july-backtester-norgate-data#60 each entry records ``old_since``,
+    the private data repo#60 each entry records ``old_since``,
     the day the renaming company took OLD (``null`` = it held OLD from the
     start). ``OLD -> NEW`` applies only on ``old_since <= D < date + lag``.
     Before ``old_since`` another company held OLD (``BBBY -> NXH`` is Beyond
@@ -1050,7 +1050,7 @@ class CorpusRenames(dict):
     **Chains** (``A -> B`` then ``B -> C``): the second hop applies only if it
     is dated after the first and its ``old_since`` is null or on or before the
     first hop's ``date``, i.e. the same company still held B. Otherwise someone
-    took B later and its rename is not this file's (norgate-data#61 review).
+    took B later and its rename is not this file's (data-repo#61 review).
 
     **Pre-#60 entries** (no ``old_since`` key, or an unparseable ``date``)
     keep today's behaviour exactly: unbounded, chained unconditionally, and
@@ -1059,7 +1059,7 @@ class CorpusRenames(dict):
     bound.
 
     **Malformed entries** (``old_since`` present, not null, and not a
-    YYYY-MM-DD date before ``date``; norgate-data's ``entry_problems()``
+    YYYY-MM-DD date before ``date``; the data repo's ``entry_problems()``
     refuses them) are corrupt records, not old ones. Their tenure is unknown,
     so they are never applied: a ticker with one resolves to nothing in step 2
     and in the forward map (so step 0 refuses an override target that has
@@ -1151,7 +1151,7 @@ class CorpusRenames(dict):
         A dated hop after a dated hop is taken only if it is strictly later
         (:meth:`_next_hop`), so dated chains terminate on their own and may
         revisit a ticker: ``A -> E``, ``E -> A``, ``A -> B`` ends at B, as
-        norgate-data's reference ``successor_on`` does (norgate-data#61). The
+        the data repo's reference ``successor_on`` does (data-repo#61). The
         visited-ticker stop applies only to hops involving a pre-#60 entry,
         which carry no usable date order (unchanged from before #523).
         """
@@ -1239,12 +1239,12 @@ def load_corpus_renames(config: dict | None) -> CorpusRenames:
     """The corpus's ``_renames.json`` as a :class:`CorpusRenames`.
 
     The parquet corpus records every ticker it retired in ``_renames.json``
-    (zachisit/july-backtester-norgate-data#16, #18): a rename merges the history
+    (the private data repo#16, #18): a rename merges the history
     under the new ticker (``BK -> BNY``), and a stale duplicate maps to its dated
     security (``SEE -> SEE-202604``). Chains are followed (``A -> B``, ``B -> C``
     gives ``A -> C``, subject to the same-holder check). Absent or unreadable
     file -> empty. A file whose entries predate ``old_since``
-    (norgate-data#60) logs ONE warning here and resolves as it did before #523.
+    (data-repo#60) logs ONE warning here and resolves as it did before #523.
     Entries with a present but malformed ``old_since`` log ONE further warning
     naming them, and are refused (see :class:`CorpusRenames`).
 
@@ -1268,15 +1268,15 @@ def load_corpus_renames(config: dict | None) -> CorpusRenames:
     renames = CorpusRenames(entries)
     if renames.legacy_count:
         logger.warning(
-            "%s: %d of %d rename(s) have no usable 'old_since' (pre norgate-data#60 format). "
+            "%s: %d of %d rename(s) have no usable 'old_since' (pre data-repo#60 format). "
             "Those resolve undated, as before #523: a ticker another company held "
             "earlier can resolve to the renamed company. Backfill the corpus with "
-            "norgate-data's scripts/rename_tenure.py.",
+            "the data repo's scripts/rename_tenure.py.",
             path, renames.legacy_count, len(renames.entries))
     if renames.malformed:
         logger.warning(
             "%s: %d of %d rename(s) have a malformed 'old_since' and are refused, not applied "
-            "(norgate-data's entry_problems() rejects them; fix the record): %s",
+            "(the data repo's entry_problems() rejects them; fix the record): %s",
             path, len(renames.malformed), len(renames.entries), "; ".join(renames.malformed))
     return renames
 

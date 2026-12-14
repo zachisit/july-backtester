@@ -280,8 +280,11 @@ def private_strategy_dirs(directory: str = "custom_strategies") -> list[str]:
 
     Folder names must be valid Python identifiers, because each folder is
     imported as a package (``<folder>.<module>``) in worker processes. A folder
-    whose name isn't one, or that repeats a name already found, is skipped with
-    a warning.
+    is skipped with a warning when its name isn't one, when it is the same
+    folder as one already found (e.g. through a symlink), when another folder
+    with the same name was already found, or when its name is already taken by
+    an importable module or package elsewhere (``helpers``, ``json``, ...):
+    worker processes would import that one instead.
     """
     found: list[str] = []
     directory = os.path.abspath(directory)
@@ -299,8 +302,16 @@ def private_strategy_dirs(directory: str = "custom_strategies") -> list[str]:
 
     usable: list[str] = []
     seen_names: dict[str, str] = {}
+    seen_real: dict[str, str] = {}
     for path in found:
         name = os.path.basename(path)
+        real = os.path.realpath(path)
+        if real in seen_real:
+            logger.warning(
+                "Skipping private strategy folder %s: it is the same folder as "
+                "%s, which is already loaded.", path, seen_real[real],
+            )
+            continue
         if not name.isidentifier():
             logger.warning(
                 "Skipping private strategy folder %s: its name must be a valid "
@@ -313,9 +324,37 @@ def private_strategy_dirs(directory: str = "custom_strategies") -> list[str]:
                 "named %r is already loaded from %s.", path, name, seen_names[name],
             )
             continue
+        shadowed = _importable_elsewhere(name, real)
+        if shadowed:
+            logger.warning(
+                "Skipping private strategy folder %s: the name %r is already an "
+                "importable module at %s. Rename the folder.", path, name, shadowed,
+            )
+            continue
         seen_names[name] = path
+        seen_real[real] = path
         usable.append(path)
     return usable
+
+
+def _importable_elsewhere(name: str, real_path: str) -> str | None:
+    """Return where *name* already imports from, if that isn't *real_path*.
+
+    A private folder is imported as the top-level package *name*. If that name
+    already resolves to something else (a public package such as ``helpers``,
+    a stdlib module, an installed library), the folder's modules would load in
+    this process but not in worker processes, or would shadow the other one.
+    """
+    try:
+        spec = importlib.util.find_spec(name)
+    except (ImportError, ValueError):
+        return None
+    if spec is None:
+        return None
+    locations = list(spec.submodule_search_locations or [])
+    if any(os.path.realpath(loc) == real_path for loc in locations):
+        return None
+    return spec.origin or (locations[0] if locations else "<built-in>")
 
 
 def _load_private_dirs(directory: str) -> None:
@@ -359,9 +398,15 @@ def load_strategies(directory: str, private: bool = False) -> int:
 
     # Ensure the *parent* directory is on sys.path so that
     #   ``import <pkg_name>.<module>`` resolves correctly in worker processes.
+    # A private folder's parent can be any directory (JULY_PRIVATE_STRATEGY_DIRS),
+    # so it goes at the END of sys.path: its sibling folders must never take
+    # precedence over real packages.
     parent = os.path.dirname(directory)
     if parent not in sys.path:
-        sys.path.insert(0, parent)
+        if private:
+            sys.path.append(parent)
+        else:
+            sys.path.insert(0, parent)
 
     pkg_name = os.path.basename(directory)
     loaded = 0

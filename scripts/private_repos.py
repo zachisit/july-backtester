@@ -6,7 +6,7 @@ own in ``private_repos.local`` at the repo root, a git-ignored file. Each line
 gives a folder name and a git URL, and optionally a branch::
 
     # folder            url                                          [branch]
-    private             git@github.com:you/your-private-strategies.git
+    private             git@github.com:you/your-strategies-repo.git
     private_bonds       git@github.com:you/another-private-repo.git  main
 
 Every folder name must start with ``private`` and be a valid Python identifier
@@ -51,6 +51,10 @@ def parse_config(path: str) -> list[tuple[str, str, str | None]]:
                     f"{path}:{lineno}: folder {folder!r} must start with {PREFIX!r} "
                     "and use only letters, digits and underscores"
                 )
+            if url.startswith("-"):
+                raise ValueError(f"{path}:{lineno}: url {url!r} must not start with '-'")
+            if branch is not None and branch.startswith("-"):
+                raise ValueError(f"{path}:{lineno}: branch {branch!r} must not start with '-'")
             if folder in seen:
                 raise ValueError(f"{path}:{lineno}: folder {folder!r} is listed twice")
             seen.add(folder)
@@ -62,22 +66,44 @@ def _git(args: list[str], cwd: str | None = None) -> int:
     return subprocess.call(["git", *args], cwd=cwd)
 
 
+def current_branch(dest: str) -> str | None:
+    """The checked-out branch in *dest*, or None when HEAD is detached."""
+    out = subprocess.run(
+        ["git", "symbolic-ref", "--quiet", "--short", "HEAD"],
+        cwd=dest, capture_output=True, text=True,
+    )
+    if out.returncode != 0:
+        return None
+    return out.stdout.strip() or None
+
+
 def sync(entries: list[tuple[str, str, str | None]]) -> int:
     failures = 0
     for folder, url, branch in entries:
         dest = os.path.join(MOUNT_DIR, folder)
         if os.path.isdir(os.path.join(dest, ".git")) or os.path.isfile(os.path.join(dest, ".git")):
-            print(f"[{folder}] pulling")
-            rc = _git(["pull", "--ff-only"], cwd=dest)
+            on = current_branch(dest)
+            if on is None:
+                print(f"[{folder}] HEAD is detached; check out a branch first "
+                      f"(git -C {dest} checkout {branch or 'main'}). Skipping.")
+                rc = 1
+            elif branch and on != branch:
+                print(f"[{folder}] on branch {on!r} but private_repos.local says "
+                      f"{branch!r}; switch with 'git -C {dest} checkout {branch}' "
+                      "or change the file. Skipping.")
+                rc = 1
+            else:
+                print(f"[{folder}] pulling {on}")
+                rc = _git(["pull", "--ff-only"], cwd=dest)
         elif os.path.exists(dest) and os.listdir(dest):
             print(f"[{folder}] {dest} exists and is not a git clone; skipping")
             rc = 1
         else:
             print(f"[{folder}] cloning")
-            args = ["clone", url, dest]
+            args = ["clone"]
             if branch:
-                args[1:1] = ["--branch", branch]
-            rc = _git(args)
+                args += ["--branch", branch]
+            rc = _git(args + ["--", url, dest])
         failures += rc != 0
     return failures
 
