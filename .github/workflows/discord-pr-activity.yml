@@ -1,13 +1,16 @@
 name: Discord PR activity
 
 # Posts one line per PR/issue event to the private #pr-activity Discord channel.
-# pull_request_target is used so fork PRs (outside contributors) also notify: it runs
-# in the base repo with the secret. This workflow never checks out or runs PR code,
-# and every user-controlled string (titles, bodies, logins) is passed as an env var
+# PR events use `pull_request`, not `pull_request_target`: GitHub blocks
+# pull_request_target on public repos by default, so every PR event failed at
+# startup and emailed the actor. Fork PRs get no secrets under `pull_request`,
+# so they skip (the empty-WEBHOOK guard below); same-repo PRs, reviews, comments
+# and issues still notify. This workflow never checks out or runs PR code, and
+# every user-controlled string (titles, bodies, logins) is passed as an env var
 # and JSON-encoded by jq, never interpolated into the shell script.
 
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, reopened, synchronize, ready_for_review, review_requested, closed]
   pull_request_review:
     types: [submitted]
@@ -46,16 +49,16 @@ jobs:
         run: |
           set -euo pipefail
           if [ -z "${WEBHOOK}" ]; then
-            echo "::warning::DISCORD_PR_WATCH_WEBHOOK_URL is not available to this run (for example a review on a fork PR); skipping."
+            echo "::warning::DISCORD_PR_WATCH_WEBHOOK_URL is not available to this run (fork PR events get no secrets); skipping."
             exit 0
           fi
           case "$EVENT/$ACTION" in
-            pull_request_target/opened)            what="🆕 PR opened";            num=$PR_NUM; title=$PR_TITLE; url=$PR_URL ;;
-            pull_request_target/reopened)          what="♻️ PR reopened";          num=$PR_NUM; title=$PR_TITLE; url=$PR_URL ;;
-            pull_request_target/synchronize)       what="⬆️ pushed ${PR_SHA:0:8}"; num=$PR_NUM; title=$PR_TITLE; url=$PR_URL ;;
-            pull_request_target/ready_for_review)  what="👀 ready for review";     num=$PR_NUM; title=$PR_TITLE; url=$PR_URL ;;
-            pull_request_target/review_requested)  what="📨 review requested from ${REQUESTED:-a team}"; num=$PR_NUM; title=$PR_TITLE; url=$PR_URL ;;
-            pull_request_target/closed)
+            pull_request/opened)            what="🆕 PR opened";            num=$PR_NUM; title=$PR_TITLE; url=$PR_URL ;;
+            pull_request/reopened)          what="♻️ PR reopened";          num=$PR_NUM; title=$PR_TITLE; url=$PR_URL ;;
+            pull_request/synchronize)       what="⬆️ pushed ${PR_SHA:0:8}"; num=$PR_NUM; title=$PR_TITLE; url=$PR_URL ;;
+            pull_request/ready_for_review)  what="👀 ready for review";     num=$PR_NUM; title=$PR_TITLE; url=$PR_URL ;;
+            pull_request/review_requested)  what="📨 review requested from ${REQUESTED:-a team}"; num=$PR_NUM; title=$PR_TITLE; url=$PR_URL ;;
+            pull_request/closed)
               if [ "$PR_MERGED" = "true" ]; then what="✅ PR merged"; else what="✖️ PR closed"; fi
               num=$PR_NUM; title=$PR_TITLE; url=$PR_URL ;;
             pull_request_review/submitted)
