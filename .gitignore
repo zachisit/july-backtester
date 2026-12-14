@@ -62,12 +62,13 @@ data/market_data/audit/*.csv
 data/market_data/audit/*.txt
 data_cache/
 
-# Private strategies (belt & suspenders - submodule handles this, but safety first)
-# This prevents accidental commits if someone copies files instead of using the submodule
-custom_strategies/private/*.py
-!custom_strategies/private/_TEMPLATE_strategy.py
-custom_strategies/private/**/*.py
-!custom_strategies/private/.gitkeep
+# Private strategy repos: clone each one into custom_strategies/private*/
+# (e.g. custom_strategies/private, custom_strategies/private_bonds). The
+# registry finds them by that prefix, so their names never appear in this repo.
+# See PRIVATE_STRATEGIES.md. The list of repos to clone lives in the untracked
+# private_repos.local file read by scripts/private_repos.py.
+custom_strategies/private*
+private_repos.local
 
 # Local 1-min FX cache built by scripts/fetch_fx_minute.py (multi-GB)
 fx_minute_cache/

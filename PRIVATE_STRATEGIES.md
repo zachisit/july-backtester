@@ -9,6 +9,8 @@ The backtester now supports **two types of strategies**:
 
 Your private strategies are stored in a **separate private repository** so they never become public.
 
+The public repo never names any private repo. The backtester finds private strategies by **folder name**: it loads every folder directly under `custom_strategies/` whose name starts with `private` (for example `private`, `private2`, `private_bonds`). Those folders are git-ignored, so anything you clone there stays out of the public repo. You can mount as many private repos as you like.
+
 ---
 
 ## For Interns: First-Time Setup
@@ -24,18 +26,42 @@ cd july-backtester
 
 Ask Zach to add you to the private repository. You'll receive an invitation email.
 
-### Step 3: Initialize Private Strategies
+### Step 3: Clone Your Private Repo
 
-After you have access, run these commands:
+After you have access, clone the private repo into a folder under `custom_strategies/` whose name starts with `private`. Zach will send you the repo URL:
 
 ```bash
-git submodule update --init --recursive
-cd custom_strategies/private/
-git checkout main
-cd ../..
+git clone <private-repo-url> custom_strategies/private
 ```
 
-This downloads the private strategies folder and puts you on the main branch (important for pushing later).
+This gives you a normal clone on the `main` branch, so you can commit and push from inside it.
+
+#### More than one private repo
+
+Clone each one into its own `private*` folder:
+
+```bash
+git clone <second-repo-url> custom_strategies/private_bonds
+```
+
+Folder names must start with `private` and use only letters, digits and underscores (they are imported as Python packages). Strategy names must be unique across all folders.
+
+To keep the list in one place, write it to `private_repos.local` at the repo root (git-ignored), one `folder url [branch]` per line, then clone or update them all:
+
+```bash
+python scripts/private_repos.py          # clone missing repos, pull the rest
+python scripts/private_repos.py --list   # show what is configured
+```
+
+A private repo cloned somewhere else on disk can be loaded with an environment variable (separate several paths with `:` on macOS/Linux, `;` on Windows):
+
+```bash
+export JULY_PRIVATE_STRATEGY_DIRS=/path/to/private_research
+```
+
+#### Migrating from the old submodule
+
+The private repo used to be a git submodule. After you pull this change, your existing `custom_strategies/private/` folder keeps working as it is. In a fresh clone, use `git clone` as above instead of `git submodule update`.
 
 ### Step 4: Verify It Worked
 
@@ -169,11 +195,7 @@ Your private strategies will show up in the output alongside public strategies.
 
 ### "I don't see custom_strategies/private/"
 
-You need to initialize the submodule:
-
-```bash
-git submodule update --init --recursive
-```
+You haven't cloned your private repo yet. See Step 3 above.
 
 ### "Permission denied when I try to push"
 
@@ -181,7 +203,7 @@ You don't have access to the private repo yet. Ask Zach to add you.
 
 ### "git push says 'You are not currently on a branch'"
 
-This means you're in "detached HEAD" state. Fix it:
+This means you're in "detached HEAD" state (common in a folder that was set up as the old submodule). Fix it:
 
 ```bash
 cd custom_strategies/private/
@@ -217,7 +239,7 @@ If you put it in `custom_strategies/` (public) instead of `custom_strategies/pri
 july-backtester/
 ├── custom_strategies/          ← Public example strategies
 │   ├── mean_reversion.py
-│   └── private/                ← Your private strategies (separate repo)
+│   └── private*/               ← Your private strategy repos (git-ignored clones)
 ```
 
 **When you work on strategies:**

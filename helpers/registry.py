@@ -263,7 +263,68 @@ def register_rotation(
 # Auto-discovery loader
 # ---------------------------------------------------------------------------
 
-def load_strategies(directory: str) -> int:
+# Private strategy folders are found by convention, never by name, so the
+# public repo carries no record of anyone's private repos:
+#   * every directory directly under ``custom_strategies/`` whose name starts
+#     with ``private`` (``private``, ``private2``, ``private_bonds`` ...), and
+#   * every directory listed in the ``JULY_PRIVATE_STRATEGY_DIRS`` environment
+#     variable (``os.pathsep``-separated), for clones that live elsewhere.
+# ``custom_strategies/private*/`` is git-ignored: clone any private repo there.
+# Import failures in private folders are logged and skipped rather than raised.
+PRIVATE_DIR_PREFIX = "private"
+PRIVATE_DIRS_ENV = "JULY_PRIVATE_STRATEGY_DIRS"
+
+
+def private_strategy_dirs(directory: str = "custom_strategies") -> list[str]:
+    """Return the absolute paths of every private strategy folder to load.
+
+    Folder names must be valid Python identifiers, because each folder is
+    imported as a package (``<folder>.<module>``) in worker processes. A folder
+    whose name isn't one, or that repeats a name already found, is skipped with
+    a warning.
+    """
+    found: list[str] = []
+    directory = os.path.abspath(directory)
+    if os.path.isdir(directory):
+        for name in sorted(os.listdir(directory)):
+            path = os.path.join(directory, name)
+            if name.startswith(PRIVATE_DIR_PREFIX) and os.path.isdir(path):
+                found.append(path)
+    for raw in os.environ.get(PRIVATE_DIRS_ENV, "").split(os.pathsep):
+        raw = raw.strip()
+        if raw:
+            path = os.path.abspath(os.path.expanduser(raw))
+            if os.path.isdir(path) and path not in found:
+                found.append(path)
+
+    usable: list[str] = []
+    seen_names: dict[str, str] = {}
+    for path in found:
+        name = os.path.basename(path)
+        if not name.isidentifier():
+            logger.warning(
+                "Skipping private strategy folder %s: its name must be a valid "
+                "Python identifier (letters, digits, underscores).", path,
+            )
+            continue
+        if name in seen_names:
+            logger.warning(
+                "Skipping private strategy folder %s: another private folder "
+                "named %r is already loaded from %s.", path, name, seen_names[name],
+            )
+            continue
+        seen_names[name] = path
+        usable.append(path)
+    return usable
+
+
+def _load_private_dirs(directory: str) -> None:
+    """Load every private strategy folder discovered for *directory*."""
+    for private_dir in private_strategy_dirs(directory):
+        load_strategies(private_dir, private=True)
+
+
+def load_strategies(directory: str, private: bool = False) -> int:
     """Dynamically import every ``*.py`` file in *directory*.
 
     Importing each module triggers the ``@register_strategy`` decorators it
@@ -278,6 +339,9 @@ def load_strategies(directory: str) -> int:
     directory : str
         Path to the folder containing strategy modules.  May be absolute or
         relative to the current working directory.
+    private : bool
+        ``True`` for a private strategy folder: a module that fails to import
+        is logged and skipped instead of raising.
 
     Returns
     -------
@@ -324,13 +388,15 @@ def load_strategies(directory: str) -> int:
             spec.loader.exec_module(module)
         except Exception as exc:
             sys.modules.pop(module_name, None)
-            _is_private = os.path.basename(os.path.abspath(directory)) == "private"
+            _is_private = private or os.path.basename(directory).startswith(
+                PRIVATE_DIR_PREFIX
+            )
             if _is_private:
                 import logging as _logging
                 _logging.getLogger(__name__).warning(
                     "load_strategies: skipping private module '%s': %s — "
-                    "check private submodule state or run "
-                    "'git submodule update --init'.",
+                    "check that your private strategy clone is up to date "
+                    "(see PRIVATE_STRATEGIES.md).",
                     module_path, exc,
                 )
             else:
@@ -351,8 +417,9 @@ def get_active_strategies(directory: str = "custom_strategies") -> dict:
     decorators fire.  Subsequent calls are fast because modules already in
     ``sys.modules`` are skipped by :func:`load_strategies`.
 
-    **Private strategies submodule**: If ``custom_strategies/private/`` exists
-    (the private strategies git submodule), it will also be scanned automatically.
+    **Private strategies**: every private strategy folder found by
+    :func:`private_strategy_dirs` (``custom_strategies/private*/`` plus any in
+    ``JULY_PRIVATE_STRATEGY_DIRS``) is also scanned automatically.
     This allows interns to keep proprietary strategies in a separate private repo.
 
     The returned set is then filtered by ``CONFIG["strategies"]``:
@@ -378,10 +445,8 @@ def get_active_strategies(directory: str = "custom_strategies") -> dict:
     # Load public strategies
     load_strategies(directory)
 
-    # Load private strategies if submodule exists
-    private_dir = os.path.join(directory, "private")
-    if os.path.isdir(private_dir):
-        load_strategies(private_dir)
+    # Load every private strategy folder found under *directory*
+    _load_private_dirs(directory)
 
     # Signal-kind only: the legacy per-symbol pipeline (main.py) must never be
     # handed a rotation plugin (different call signature). Rotation plugins are
@@ -426,7 +491,7 @@ def get_rotation_strategies(directory: str = "custom_strategies") -> dict:
     """Return the registered **rotation** plugins as ``{name: config_dict}``.
 
     Mirrors :func:`get_active_strategies` (loads *directory* + a ``private/``
-    submodule if present) but returns only ``kind == "rotation"`` entries. Each
+    folders) but returns only ``kind == "rotation"`` entries. Each
     value has the shape ``{"logic": rank_fn, "dependencies": list, "params":
     dict, "kind": "rotation", "regime_gate": callable | None,
     "entry_gate": callable | None}``.
@@ -435,9 +500,7 @@ def get_rotation_strategies(directory: str = "custom_strategies") -> dict:
     ``CONFIG["rotation"]["rank_strategy"]`` instead.
     """
     load_strategies(directory)
-    private_dir = os.path.join(directory, "private")
-    if os.path.isdir(private_dir):
-        load_strategies(private_dir)
+    _load_private_dirs(directory)
 
     return {
         n: e for n, e in _REGISTRY.items() if e.get("kind", SIGNAL) == ROTATION
@@ -531,15 +594,13 @@ def register_target_weight(
 def get_target_weight_strategies(directory: str = "custom_strategies") -> dict:
     """Return the registered **target-weight** plugins as ``{name: entry}``.
 
-    Loads *directory* (and a ``private/`` submodule) like
+    Loads *directory* (and every private strategy folder) like
     :func:`get_active_strategies`, but returns only ``kind == "target_weight"``
     entries. Selection is by ``CONFIG["portfolio_strategy"]``, not
     ``CONFIG["strategies"]``.
     """
     load_strategies(directory)
-    private_dir = os.path.join(directory, "private")
-    if os.path.isdir(private_dir):
-        load_strategies(private_dir)
+    _load_private_dirs(directory)
     return {
         n: e for n, e in _REGISTRY.items() if e.get("kind", SIGNAL) == TARGET_WEIGHT
     }

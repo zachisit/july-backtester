@@ -34,11 +34,7 @@ For Polygon data, add your API key to `.env` (copy `.env.example` to get started
 POLYGON_API_KEY=your_key_here
 ```
 
-**For interns with private strategies**: After cloning, initialize the private strategies submodule:
-
-```bash
-git submodule update --init --recursive
-```
+**Private strategies**: clone any private strategy repo into a folder under `custom_strategies/` whose name starts with `private` (for example `git clone <your-repo-url> custom_strategies/private`). Those folders are git-ignored and loaded automatically, and you can mount several.
 
 See [PRIVATE_STRATEGIES.md](PRIVATE_STRATEGIES.md) for the full guide.
 
