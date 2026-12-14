@@ -1437,7 +1437,7 @@ def _build_daily_timeline(data, insts, snapshots, all_dates, cash_path=None) -> 
 # Config-driven entry point (finding F7): the non-Pool integration that lets a
 # caller honor rotation.enabled / rotation.rank_strategy today.
 # ---------------------------------------------------------------------------
-def run_rotation_from_config(data: dict, config: dict) -> dict | None:
+def run_rotation_from_config(data: dict, config: dict, fetcher=None) -> dict | None:
     """Run the rotation named by ``config["rotation"]["rank_strategy"]``, honoring
     ``config["rotation"]["enabled"]``.
 
@@ -1446,6 +1446,15 @@ def run_rotation_from_config(data: dict, config: dict) -> dict | None:
     that makes the ``rotation.enabled`` / ``rotation.rank_strategy`` config keys
     active without touching main.py's Do-Not-Touch multiprocessing Pool
     (see the module docstring's deferral note).
+
+    Extra symbols (#569): when the plugin declares ``extra_symbols``, each is
+    fetched (``fetcher(symbol, start, end, config)``, default
+    :func:`services.get_data_service`; same spelling and warm-up start as
+    ``comparison_tickers`` dependencies) and passed to the ranking function as
+    the keyword ``<key>_df`` (the full fetched frame). They are not part of
+    ``data``, so they are never ranked or traded. A symbol that cannot be
+    fetched logs a warning and the rotation is not run (returns ``None``),
+    rather than ranking without its input.
     """
     rcfg = get_rotation_config(config)
     if not rcfg.get("enabled"):
@@ -1466,11 +1475,28 @@ def run_rotation_from_config(data: dict, config: dict) -> dict | None:
         )
         return None
 
+    params = dict(entry.get("params") or {})
+    extras = entry.get("extra_symbols") or {}
+    if extras:
+        from helpers.extra_symbols import failed_fetch_warning, fetch_extra_symbols
+        if fetcher is None:
+            from services import get_data_service  # lazy: services imports config
+            fetcher = get_data_service()
+        requests = {name: dict(extras)}
+        dfs, failed = fetch_extra_symbols(requests, config, fetcher)
+        if failed:
+            for sym in failed:
+                logger.warning("[WARNING] Failed to fetch extra symbol '%s' for rotation '%s'.", sym, name)
+                logger.warning(failed_fetch_warning(sym, requests))
+            return None
+        for key, sym in extras.items():
+            params[f"{key}_df"] = dfs[sym]
+
     return run_rotation(
         data,
         entry["logic"],
         config,
         regime_gate=entry.get("regime_gate"),
-        params=entry.get("params"),
+        params=params,
         entry_gate=entry.get("entry_gate"),
     )
