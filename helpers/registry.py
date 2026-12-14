@@ -14,7 +14,7 @@ The function must add a ``Signal`` column to df before returning it:
 
 Public API
 ----------
-register_strategy(name, dependencies, params) -> decorator
+register_strategy(name, dependencies, params, extra_symbols=None) -> decorator
 load_strategies(directory) -> int   (number of modules loaded)
 REGISTRY  -> StrategyRegistry       (dict-like view, read-only)
 """
@@ -26,6 +26,8 @@ import logging
 import os
 import sys
 from typing import Callable
+
+from helpers.extra_symbols import normalize_extra_symbols
 
 logger = logging.getLogger(__name__)
 
@@ -104,6 +106,7 @@ def register_strategy(
     kind: str = SIGNAL,
     regime_gate: Callable | None = None,
     entry_gate: Callable | None = None,
+    extra_symbols: dict[str, str] | list[str] | None = None,
 ) -> Callable:
     """Decorator that registers a strategy function in the global registry.
 
@@ -123,9 +126,21 @@ def register_strategy(
     name : str
         Display name shown in terminal reports and CSV output.
     dependencies : list[str], optional
-        External dataframes required at runtime.  Supported values:
-        ``"spy"``, ``"vix"``.  main.py injects these into **kwargs before
-        calling the logic function.
+        External dataframes required at runtime, resolved through
+        ``CONFIG["comparison_tickers"]`` entries with role ``"dependency"`` /
+        ``"both"`` (e.g. ``"spy"``, ``"vix"``). main.py injects these into
+        **kwargs as ``<key>_df`` before calling the logic function.
+    extra_symbols : dict[str, str] | list[str], optional
+        Extra symbols this strategy needs that are NOT in
+        ``comparison_tickers`` (issue #569), as ``{key: symbol}`` (e.g.
+        ``{"efa": "EFA", "gld": "GLD"}``) or a list of symbols (key derived
+        like a comparison-ticker dependency: ``["EFA", "I:VIX"]`` ->
+        ``efa``, ``vix``). They are fetched only when this strategy is
+        selected for the run, with the same provider / price adjustment /
+        date range as ``comparison_tickers``, and injected as ``<key>_df``
+        (aligned to the symbol's index) into this strategy's kwargs only.
+        They are never benchmarks and never added to ``CONFIG``. A key may
+        not also appear in ``dependencies``. Validated at registration.
     params : dict, optional
         Static parameters stored alongside the strategy.  main.py merges
         these into **kwargs before calling the logic function so the function
@@ -173,15 +188,18 @@ def register_strategy(
         dependencies = []
     if params is None:
         params = {}
+    # Validated now so a bad declaration fails at import, not mid-run.
+    extras = normalize_extra_symbols(extra_symbols, dependencies, name)
 
     def decorator(fn: Callable) -> Callable:
         _REGISTRY[name] = {
-            "logic":        fn,
-            "dependencies": list(dependencies),
-            "params":       dict(params),
-            "kind":         kind,
-            "regime_gate":  regime_gate,
-            "entry_gate":   entry_gate,
+            "logic":         fn,
+            "dependencies":  list(dependencies),
+            "params":        dict(params),
+            "kind":          kind,
+            "regime_gate":   regime_gate,
+            "entry_gate":    entry_gate,
+            "extra_symbols": dict(extras),
         }
         return fn
 
@@ -194,6 +212,7 @@ def register_rotation(
     params: dict | None = None,
     regime_gate: Callable | None = None,
     entry_gate: Callable | None = None,
+    extra_symbols: dict[str, str] | list[str] | None = None,
 ) -> Callable:
     """Register a cross-sectional **rotation** ranking plugin (issue #294).
 
@@ -208,6 +227,11 @@ def register_rotation(
     all cost / accounting — the plugin supplies only the alpha.
 
     This is thin sugar over :func:`register_strategy` with ``kind="rotation"``.
+
+    ``extra_symbols`` (issue #569) has the :func:`register_strategy` format.
+    :func:`helpers.rotation.run_rotation_from_config` fetches them and passes
+    each to the ranking function as the keyword ``<key>_df`` (the full
+    fetched frame, not aligned: slice it to ``rebalance_date`` like ``data``).
 
     Examples
     --------
@@ -231,6 +255,7 @@ def register_rotation(
         kind=ROTATION,
         regime_gate=regime_gate,
         entry_gate=entry_gate,
+        extra_symbols=extra_symbols,
     )
 
 
@@ -432,6 +457,7 @@ def register_target_weight(
     report_periods: dict | None = None,
     description: str = "",
     valid_from: tuple[str, str] | None = None,
+    extra_symbols: dict[str, str] | list[str] | None = None,
 ) -> Callable:
     """Register a fully funded **target-weight** portfolio plugin (issue #487).
 
@@ -462,7 +488,21 @@ def register_target_weight(
     valid_from : ``(date, reason)``; the runner refuses a ``start_date`` before
         *date* (e.g. a product whose leverage, and so its ``exposure``
         coefficient, changed on that date)
+    extra_symbols : same format as :func:`register_strategy` (issue #569).
+        For a target-weight plugin these are simply extra non-traded inputs,
+        merged into ``signal_symbols`` (``data[key]``), which is already a
+        per-strategy fetch. A key that is also a ``signal_symbols`` role with a
+        different ticker is refused.
     """
+    signal_symbols = dict(signal_symbols or {})
+    extras = normalize_extra_symbols(extra_symbols, name=name)
+    for key, sym in extras.items():
+        if key in signal_symbols and signal_symbols[key] != sym:
+            raise ValueError(
+                f"extra_symbols key {key!r} -> {sym!r} conflicts with signal_symbols "
+                f"{key!r} -> {signal_symbols[key]!r} (strategy {name!r})")
+        signal_symbols[key] = sym
+
     def decorator(fn: Callable) -> Callable:
         _REGISTRY[name] = {
             "logic":          fn,
@@ -472,7 +512,8 @@ def register_target_weight(
             "regime_gate":    None,
             "symbols":        list(symbols),
             "cash_symbol":    cash_symbol,
-            "signal_symbols": dict(signal_symbols or {}),
+            "signal_symbols": dict(signal_symbols),
+            "extra_symbols":  dict(extras),   # also in signal_symbols; kept for the run record
             "exposure":       None if exposure is None else dict(exposure),
             "cost_bps":       dict(cost_bps or {}),
             "band":           float(band),

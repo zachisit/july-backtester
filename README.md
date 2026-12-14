@@ -195,7 +195,29 @@ def my_strategy(df, **kwargs):
 
 ### Dependencies (SPY, VIX)
 
-Declare `dependencies=["spy"]` or `dependencies=["vix"]` to have the engine inject `spy_df` / `vix_df` into `**kwargs` automatically. See [`examples/strategies/`](examples/strategies/) for annotated examples including dependency usage, parameter definitions, and the forward-fill pattern for discrete entry/exit signals.
+Declare `dependencies=["spy"]` or `dependencies=["vix"]` to have the engine inject `spy_df` / `vix_df` into `**kwargs` automatically. These keys resolve through `comparison_tickers` entries with role `"dependency"` or `"both"`. See [`examples/strategies/`](examples/strategies/) for annotated examples including dependency usage, parameter definitions, and the forward-fill pattern for discrete entry/exit signals.
+
+### Extra symbols a strategy needs
+
+A strategy that needs other symbols as inputs (for example a couple of ETFs for a regime filter) declares them itself, without editing `comparison_tickers`:
+
+```python
+@register_strategy(
+    name="My Regime Strategy",
+    extra_symbols={"efa": "EFA", "gld": "GLD"},   # key -> symbol; or a list: ["EFA", "GLD"]
+)
+def my_regime_strategy(df, **kwargs):
+    efa = kwargs["efa_df"]   # aligned to df.index, like spy_df
+    gld = kwargs["gld_df"]
+    ...
+```
+
+- Fetched only when the strategy is selected for the run (`strategies` / `--strategies`), with the same provider, price adjustment and date range (warm-up included) as `comparison_tickers`.
+- Injected as `<key>_df` into that strategy only. Not benchmarks: no B&H column, no effect on the data period or on other strategies. `CONFIG` is never changed.
+- Recorded in the run's `config_snapshot.json` under `_strategy_extra_symbols` (requested per strategy, fetched rows / dates, failures).
+- A symbol that cannot be fetched logs a warning naming the strategy, and that strategy is skipped (zero trades) rather than run without its input.
+- A list derives keys like a dependency (`"I:VIX3M"` -> `vix3m_df`). Keys must be valid identifiers and may not also appear in `dependencies`.
+- `@register_rotation(extra_symbols=...)`: passed to the ranking function as `<key>_df` (full frame, not aligned) by `run_rotation_from_config`. `@register_target_weight(extra_symbols=...)`: merged into `signal_symbols`, read as `data[key]`.
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for the full plugin reference including parameters, timeframe utilities, and the PR checklist.
 

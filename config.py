@@ -52,6 +52,9 @@ CONFIG = {
     # portfolio.  role="benchmark" → buy-and-hold return column in summary.
     # role="dependency" → available to strategies (spy_df, vix_df).
     # role="both" → benchmark + dependency.
+    # A strategy that needs other symbols declares them itself with
+    # @register_strategy(extra_symbols={"efa": "EFA"}): fetched only when that
+    # strategy is selected, never added here (#569).
     # Use split/dividend-adjusted prices by default. "none" returns raw bars and
     # creates phantom jump trades across splits (e.g. AMZN 20-for-1).
     "price_adjustment": "total_return",
