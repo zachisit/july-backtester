@@ -147,7 +147,7 @@ def test_normal_two_page_fetch_is_cached(serve):
 
 
 def test_redact_masks_api_key():
-    assert "SECRET" not in ps._redact("429 for url: https://x/y?apiKey=SECRET&adjusted=true")
+    assert "SECRET" not in ps.redact_api_key("429 for url: https://x/y?apiKey=SECRET&adjusted=true")
 
 
 def test_config_key_registered():
