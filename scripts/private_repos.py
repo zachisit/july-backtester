@@ -18,6 +18,9 @@ Usage::
 
     python scripts/private_repos.py           # clone missing repos, pull the rest
     python scripts/private_repos.py --list    # show configured repos and their state
+
+If any folder can't be cloned or pulled, the last line names the failed
+folders and the exit code is 1.
 """
 from __future__ import annotations
 
@@ -72,6 +75,10 @@ def parse_config(path: str) -> list[tuple[str, str, str | None]]:
 
 
 def _git(args: list[str], cwd: str | None = None) -> int:
+    # git writes straight to the terminal or log, but print() output waits in
+    # Python's buffer when stdout is a file or pipe (CI, `> log`). Flush it
+    # first, so each [folder] label comes before git's output for it.
+    sys.stdout.flush()
     return subprocess.call(["git", *args], cwd=cwd)
 
 
@@ -87,7 +94,7 @@ def current_branch(dest: str) -> str | None:
 
 
 def sync(entries: list[tuple[str, str, str | None]]) -> int:
-    failures = 0
+    failed: list[str] = []
     for folder, url, branch in entries:
         dest = os.path.join(MOUNT_DIR, folder)
         if os.path.isdir(os.path.join(dest, ".git")) or os.path.isfile(os.path.join(dest, ".git")):
@@ -113,8 +120,11 @@ def sync(entries: list[tuple[str, str, str | None]]) -> int:
             if branch:
                 args += ["--branch", branch]
             rc = _git(args + ["--", url, dest])
-        failures += rc != 0
-    return failures
+        if rc != 0:
+            failed.append(folder)
+    if failed:
+        print(f"failed: {', '.join(failed)}")
+    return len(failed)
 
 
 def main(argv: list[str] | None = None) -> int:

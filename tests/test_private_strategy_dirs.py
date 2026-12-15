@@ -7,6 +7,7 @@ registry finds them by the ``private*`` folder prefix under
 import importlib.util
 import os
 import re
+import shutil
 import subprocess
 import sys
 
@@ -384,3 +385,28 @@ class TestPrivateReposSync:
                        check=True, encoding="utf-8", errors="replace", timeout=60)
         rc, _ = self._sync(tmp_path, monkeypatch, [("private", str(origin), None)])
         assert rc == 1
+
+    def test_piped_log_labels_git_output_and_names_failures(self, tmp_path, origin):
+        """The real script with stdout and stderr in one pipe, as in CI: each
+        [folder] label comes before git's output for it, and the last line
+        names the folder that failed (#588 review)."""
+        root = tmp_path / "zz_root"
+        (root / "scripts").mkdir(parents=True)
+        (root / "custom_strategies").mkdir()
+        shutil.copy(os.path.join(ROOT, "scripts", "private_repos.py"), root / "scripts")
+        # URLs relative to cwd (tmp_path), since a space in a path would split the line.
+        (root / "private_repos.local").write_text(
+            "private_zz_ok origin\nprivate_zz_bad zz_no_such_origin\n")
+        out = subprocess.run(
+            [sys.executable, str(root / "scripts" / "private_repos.py")], cwd=tmp_path,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            encoding="utf-8", errors="replace", timeout=120,
+        )
+        lines = out.stdout.splitlines()
+        assert out.returncode == 1, out.stdout
+        ok_label = lines.index("[private_zz_ok] cloning")
+        ok_git = next(i for i, ln in enumerate(lines) if "private_zz_ok" in ln and i != ok_label)
+        bad_label = lines.index("[private_zz_bad] cloning")
+        bad_git = next(i for i, ln in enumerate(lines) if "zz_no_such_origin" in ln)
+        assert ok_label < ok_git < bad_label < bad_git, out.stdout
+        assert lines[-1] == "failed: private_zz_bad", out.stdout
