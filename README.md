@@ -214,6 +214,7 @@ def my_regime_strategy(df, **kwargs):
 
 - Fetched only when the strategy is selected for the run (`strategies` / `--strategies`), with the same provider, price adjustment and date range (warm-up included) as `comparison_tickers`.
 - Injected as `<key>_df` into that strategy only. Not benchmarks: no B&H column, no effect on the data period or on other strategies. `CONFIG` is never changed.
+- Also injected as `<key>_raw_df` (e.g. `efa_raw_df`): the bars as downloaded, not aligned or forward-filled, so only the days the symbol traded. Use it to tell a stale (forward-filled) price from a live one. Each call gets its own copy.
 - Recorded in the run's `config_snapshot.json` under `_strategy_extra_symbols` (requested per strategy, fetched rows / dates, failures).
 - A symbol that cannot be fetched logs a warning naming the strategy, and that strategy is skipped (zero trades) rather than run without its input.
 - A list derives keys like a dependency (`"I:VIX3M"` -> `vix3m_df`). Keys must be valid identifiers and may not also appear in `dependencies`.

@@ -97,7 +97,7 @@ def my_strategy(df, **kwargs):
 #### Dependencies and extra symbols
 
 - `dependencies=["spy", "vix"]` injects `spy_df` / `vix_df`. The keys resolve through `comparison_tickers` entries with role `"dependency"` / `"both"` in `config.py`.
-- `extra_symbols={"efa": "EFA"}` (or `["EFA"]`) is for any other symbol your strategy needs. The engine fetches it only when your strategy is selected for the run, with the same provider, price adjustment and dates as `comparison_tickers`, injects it as `kwargs["efa_df"]` into your strategy only, and records it in the run's `config_snapshot.json`. Do not edit `comparison_tickers` or mutate `CONFIG` from a plugin to get extra data: that changes every other run and is not recorded in the snapshot.
+- `extra_symbols={"efa": "EFA"}` (or `["EFA"]`) is for any other symbol your strategy needs. The engine fetches it only when your strategy is selected for the run, with the same provider, price adjustment and dates as `comparison_tickers`, injects it as `kwargs["efa_df"]` (aligned to `df.index`, forward-filled) and `kwargs["efa_raw_df"]` (the bars as downloaded, only the days EFA traded; your own copy) into your strategy only, and records it in the run's `config_snapshot.json`. Do not edit `comparison_tickers` or mutate `CONFIG` from a plugin to get extra data: that changes every other run and is not recorded in the snapshot.
 
 ### Step 3: Verify discovery
 
