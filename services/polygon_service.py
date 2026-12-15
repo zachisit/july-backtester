@@ -12,7 +12,7 @@ from urllib3.util import Retry
 from datetime import datetime, timedelta
 from dotenv import load_dotenv
 from helpers.caching import get_cached_data, set_cached_data
-from helpers.redaction import redact_api_key
+from helpers.redaction import install_urllib3_redaction, redact_api_key
 from helpers.ticker_normalizer import normalize_ticker
 
 load_dotenv()
@@ -47,6 +47,8 @@ def _mount_retry_adapter(max_retries=_DEFAULT_MAX_RETRIES):
 
 
 _mount_retry_adapter()
+# urllib3 puts request URLs, apiKey included, in its own log lines (#578).
+install_urllib3_redaction()
 
 def get_previous_close_data(symbol, config):
     """

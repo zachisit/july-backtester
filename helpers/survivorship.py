@@ -126,6 +126,7 @@ def _get_delisting_dates_polygon(symbols: list[str], config: dict) -> dict[str, 
         {symbol: "YYYY-MM-DD"} for delisted symbols only
     """
     from helpers.aws_utils import get_secret
+    from helpers.redaction import redact_api_key
 
     api_key = get_secret(config.get("polygon_api_secret_name", "POLYGON_API_KEY"))
     if not api_key:
@@ -168,7 +169,7 @@ def _get_delisting_dates_polygon(symbols: list[str], config: dict) -> dict[str, 
                 break
 
         except Exception as exc:
-            logger.debug(f"Failed to fetch delisting date for {symbol}: {exc}")
+            logger.debug(f"Failed to fetch delisting date for {symbol}: {redact_api_key(exc)}")
             continue
 
     return delisting_dates
