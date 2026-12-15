@@ -840,6 +840,16 @@ def main():
                 "  Or set it as a system environment variable.\n"
             )
             sys.exit(1)
+
+    if CONFIG.get("data_provider", "polygon").lower() == "databento":
+        _db_key_name = CONFIG.get("databento_api_secret_name", "DATABENTO_API_KEY")
+        if not os.environ.get(_db_key_name):
+            print(
+                f"\n[ERROR] {_db_key_name} is not set.\n"
+                f"  Add your key to .env in the project root: {_db_key_name}=your_key_here\n"
+                "  Or set it as a system environment variable.\n"
+            )
+            sys.exit(1)
     # --- END S1 ---
 
     # --- S2: CONFIG VALIDATION ---

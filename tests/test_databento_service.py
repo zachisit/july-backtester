@@ -1,0 +1,362 @@
+"""Tests for services/databento_service.py (#609).
+
+The fixture ``tests/fixtures/databento_spy_ohlcv1d.dbn`` is genuine DBN bytes
+(four SPY ohlcv-1d records, 2024-01-02..05, prices encoded at 1e-9 fixed point),
+so these tests drive the REAL ``DBNStore.to_df`` decode path. Only the network
+client is faked. Live checks are in ``test_databento_live.py``.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+import pandas as pd
+import pytest
+
+db = pytest.importorskip("databento")
+
+from services import databento_service as svc  # noqa: E402
+
+FIXTURE = Path(__file__).parent / "fixtures" / "databento_spy_ohlcv1d.dbn"
+EXPECTED_OPEN = [470.0, 468.5, 467.25, 472.1]
+
+
+def _cfg(**over):
+    cfg = {"timeframe": "D", "timeframe_multiplier": 1, "price_adjustment": "none"}
+    cfg.update(over)
+    return cfg
+
+
+def _fake_client(cost=0.01, store=None, raise_on_range=None):
+    client = MagicMock()
+    client.metadata.get_cost.return_value = cost
+    if raise_on_range is not None:
+        client.timeseries.get_range.side_effect = raise_on_range
+    else:
+        client.timeseries.get_range.return_value = (
+            store if store is not None else db.DBNStore.from_bytes(FIXTURE.read_bytes()))
+    return client
+
+
+@pytest.fixture(autouse=True)
+def _isolated_cache(tmp_path, monkeypatch):
+    """Every test gets an empty cache dir; nothing touches the real data_cache/."""
+    import helpers.caching as caching
+    monkeypatch.setattr(caching, "CACHE_DIR", str(tmp_path / "cache"))
+    (tmp_path / "cache").mkdir()
+    return tmp_path / "cache"
+
+
+@pytest.fixture
+def client():
+    c = _fake_client()
+    with patch.object(svc, "_get_client", return_value=c):
+        yield c
+
+
+# ---------------------------------------------------------------------------
+# Decode / output contract
+# ---------------------------------------------------------------------------
+
+class TestOutputContract:
+    def test_columns_and_values(self, client):
+        df = svc.get_price_data("SPY", "2024-01-01", "2024-01-31", _cfg())
+        assert list(df.columns) == ["Open", "High", "Low", "Close", "Volume"]
+        # Fixed-point 1e-9 prices must come back as real dollars.
+        assert df["Open"].tolist() == pytest.approx(EXPECTED_OPEN)
+        assert df["High"].tolist() == pytest.approx([p + 2 for p in EXPECTED_OPEN])
+        assert df["Volume"].tolist() == [1_000_000, 1_000_001, 1_000_002, 1_000_003]
+        assert all(str(t) == "float64" for t in df.dtypes)
+
+    def test_index_is_utc_midnight_named_datetime(self, client):
+        df = svc.get_price_data("SPY", "2024-01-01", "2024-01-31", _cfg())
+        assert isinstance(df.index, pd.DatetimeIndex)
+        assert str(df.index.tz) == "UTC"
+        assert df.index.name == "Datetime"
+        assert (df.index == df.index.normalize()).all()
+        assert df.index[0] == pd.Timestamp("2024-01-02", tz="UTC")
+
+    def test_end_date_is_inclusive_and_trims(self, client):
+        df = svc.get_price_data("SPY", "2024-01-01", "2024-01-04", _cfg())
+        assert df.index[-1] == pd.Timestamp("2024-01-04", tz="UTC")
+        assert len(df) == 3
+
+    def test_request_arguments(self, client):
+        svc.get_price_data("SPY", "2024-01-01", "2024-01-04", _cfg())
+        kw = client.timeseries.get_range.call_args.kwargs
+        assert kw["dataset"] == "EQUS.SUMMARY"
+        assert kw["schema"] == "ohlcv-1d"
+        assert kw["stype_in"] == "raw_symbol"
+        assert kw["symbols"] == ["SPY"]
+        assert kw["start"] == pd.Timestamp("2024-01-01", tz="UTC")
+        # Databento's end is exclusive: midnight after the inclusive end date.
+        assert kw["end"] == pd.Timestamp("2024-01-05", tz="UTC")
+        # The cost check must price exactly the same request.
+        assert client.metadata.get_cost.call_args.kwargs == kw
+
+    def test_empty_response_returns_none(self):
+        empty = MagicMock()
+        empty.to_df.return_value = pd.DataFrame()
+        with patch.object(svc, "_get_client", return_value=_fake_client(store=empty)):
+            assert svc.get_price_data("SPY", "2024-01-01", "2024-01-31", _cfg()) is None
+
+    def test_window_with_no_bars_returns_none(self, client):
+        assert svc.get_price_data("SPY", "2023-01-01", "2023-12-31", _cfg()) is None
+
+    def test_api_error_returns_none(self):
+        boom = _fake_client(raise_on_range=RuntimeError("422 symbology"))
+        with patch.object(svc, "_get_client", return_value=boom):
+            assert svc.get_price_data("NOPE", "2024-01-01", "2024-01-31", _cfg()) is None
+
+    def test_duplicate_timestamps_deduped_with_warning(self, caplog):
+        idx = pd.DatetimeIndex(["2024-01-02", "2024-01-02", "2024-01-03"], tz="UTC", name="ts_event")
+        raw = pd.DataFrame({"open": [1.0, 2.0, 3.0], "high": [1.0, 2.0, 3.0], "low": [1.0, 2.0, 3.0],
+                            "close": [1.0, 2.0, 3.0], "volume": [1, 2, 3]}, index=idx)
+        store = MagicMock(); store.to_df.return_value = raw
+        with patch.object(svc, "_get_client", return_value=_fake_client(store=store)):
+            df = svc.get_price_data("SPY", "2024-01-01", "2024-01-31", _cfg())
+        assert len(df) == 2 and df["Close"].iloc[0] == 2.0
+        assert "duplicate timestamps" in caplog.text
+
+
+# ---------------------------------------------------------------------------
+# Guards a user must hit loudly
+# ---------------------------------------------------------------------------
+
+class TestGuards:
+    def test_total_return_equity_refused(self, client):
+        with pytest.raises(svc.DatabentoAdjustmentError, match="unadjusted"):
+            svc.get_price_data("SPY", "2024-01-01", "2024-01-31", _cfg(price_adjustment="total_return"))
+        client.timeseries.get_range.assert_not_called()
+        client.metadata.get_cost.assert_not_called()
+
+    def test_missing_price_adjustment_defaults_to_refusal(self, client):
+        cfg = _cfg(); del cfg["price_adjustment"]
+        with pytest.raises(svc.DatabentoAdjustmentError):
+            svc.get_price_data("SPY", "2024-01-01", "2024-01-31", cfg)
+
+    def test_futures_allowed_under_total_return(self, client):
+        svc.get_price_data("ES.c.0", "2024-01-01", "2024-01-31", _cfg(price_adjustment="total_return"))
+        client.timeseries.get_range.assert_called_once()
+
+    def test_cost_ceiling_refuses_before_download(self):
+        pricey = _fake_client(cost=12.50)
+        with patch.object(svc, "_get_client", return_value=pricey):
+            with pytest.raises(svc.DatabentoCostLimitError, match=r"\$12.50"):
+                svc.get_price_data("SPY", "2024-01-01", "2024-01-31", _cfg())
+        pricey.timeseries.get_range.assert_not_called()
+
+    def test_cost_ceiling_is_configurable(self):
+        pricey = _fake_client(cost=12.50)
+        with patch.object(svc, "_get_client", return_value=pricey):
+            df = svc.get_price_data("SPY", "2024-01-01", "2024-01-31", _cfg(databento_max_cost_usd=20))
+        assert df is not None
+
+    def test_cost_check_failure_returns_none_without_download(self):
+        c = _fake_client(); c.metadata.get_cost.side_effect = RuntimeError("401")
+        with patch.object(svc, "_get_client", return_value=c):
+            assert svc.get_price_data("SPY", "2024-01-01", "2024-01-31", _cfg()) is None
+        c.timeseries.get_range.assert_not_called()
+
+    @pytest.mark.parametrize("sym", ["I:VIX", "$I:TNX", "^GSPC"])
+    def test_index_symbols_decline_without_network(self, sym, caplog):
+        with patch.object(svc, "_get_client") as gc:
+            assert svc.get_price_data(sym, "2024-01-01", "2024-01-31", _cfg()) is None
+        gc.assert_not_called()
+        assert "does not serve index" in caplog.text
+
+    def test_unsupported_timeframe_raises(self):
+        with pytest.raises(ValueError, match="Unsupported timeframe"):
+            svc.build_request("SPY", _cfg(timeframe="Q"))
+
+    def test_missing_key_raises(self, monkeypatch):
+        monkeypatch.delenv("DATABENTO_API_KEY", raising=False)
+        monkeypatch.setattr("dotenv.load_dotenv", lambda *a, **k: None, raising=False)
+        svc._client_cache.clear()
+        with pytest.raises(RuntimeError, match="DATABENTO_API_KEY"):
+            svc._get_client(_cfg())
+
+    def test_custom_secret_name(self, monkeypatch):
+        monkeypatch.setenv("MY_DB_KEY", "db-test-key-123")
+        svc._client_cache.clear()
+        with patch("databento.Historical") as hist:
+            svc._get_client(_cfg(databento_api_secret_name="MY_DB_KEY"))
+        hist.assert_called_once_with("db-test-key-123")
+
+
+# ---------------------------------------------------------------------------
+# Request routing
+# ---------------------------------------------------------------------------
+
+class TestBuildRequest:
+    @pytest.mark.parametrize("tf,schema,dataset", [
+        ("D", "ohlcv-1d", "EQUS.SUMMARY"),
+        ("W", "ohlcv-1d", "EQUS.SUMMARY"),
+        ("M", "ohlcv-1d", "EQUS.SUMMARY"),
+        ("H", "ohlcv-1h", "XNAS.ITCH"),
+        ("MIN", "ohlcv-1m", "XNAS.ITCH"),
+    ])
+    def test_equity_schema_and_dataset(self, tf, schema, dataset):
+        req = svc.build_request("AAPL", _cfg(timeframe=tf))
+        assert (req["schema"], req["dataset"], req["stype_in"], req["asset"]) == \
+               (schema, dataset, "raw_symbol", "equity")
+
+    def test_equity_dataset_override(self):
+        assert svc.build_request("AAPL", _cfg(databento_dataset="XNYS.PILLAR"))["dataset"] == "XNYS.PILLAR"
+
+    @pytest.mark.parametrize("sym", ["ES.c.0", "NQ.v.0", "CL.n.1", "es.c.0"])
+    def test_continuous_futures(self, sym):
+        req = svc.build_request(sym, _cfg())
+        assert (req["dataset"], req["stype_in"], req["asset"]) == ("GLBX.MDP3", "continuous", "future")
+
+    def test_contract_month_futures(self):
+        req = svc.build_request("ESM6", _cfg())
+        assert (req["dataset"], req["stype_in"], req["asset"]) == ("GLBX.MDP3", "raw_symbol", "future")
+
+    def test_override_asset_class_future(self):
+        cfg = _cfg(instruments={"overrides": {"MES": {"asset_class": "future"}}})
+        assert svc.build_request("MES", cfg)["asset"] == "future"
+
+    def test_dotted_equity_not_mistaken_for_continuous(self):
+        assert svc.build_request("BRK.B", _cfg())["asset"] == "equity"
+
+
+# ---------------------------------------------------------------------------
+# Resampling for multipliers / weekly / monthly
+# ---------------------------------------------------------------------------
+
+def _minute_store(n=10):
+    idx = pd.date_range("2024-01-02 14:30", periods=n, freq="1min", tz="UTC", name="ts_event")
+    raw = pd.DataFrame({"open": range(n), "high": [x + 0.5 for x in range(n)],
+                        "low": [x - 0.5 for x in range(n)], "close": [x + 0.25 for x in range(n)],
+                        "volume": [10] * n}, index=idx).astype(float)
+    store = MagicMock(); store.to_df.return_value = raw
+    return store
+
+
+class TestResample:
+    def test_five_minute_bars(self):
+        with patch.object(svc, "_get_client", return_value=_fake_client(store=_minute_store())):
+            df = svc.get_price_data("AAPL", "2024-01-02", "2024-01-02",
+                                    _cfg(timeframe="MIN", timeframe_multiplier=5))
+        assert len(df) == 2
+        first = df.iloc[0]
+        assert (first.Open, first.High, first.Low, first.Close, first.Volume) == (0, 4.5, -0.5, 4.25, 50)
+        assert df.index[0] == pd.Timestamp("2024-01-02 14:30", tz="UTC")  # intraday time kept
+
+    def test_one_minute_passthrough(self):
+        with patch.object(svc, "_get_client", return_value=_fake_client(store=_minute_store())):
+            df = svc.get_price_data("AAPL", "2024-01-02", "2024-01-02", _cfg(timeframe="MIN"))
+        assert len(df) == 10
+
+    def test_weekly_from_daily(self, client):
+        df = svc.get_price_data("SPY", "2024-01-01", "2024-01-31", _cfg(timeframe="W"))
+        assert len(df) == 1
+        assert df["Open"].iloc[0] == pytest.approx(470.0)
+        assert df["Close"].iloc[0] == pytest.approx(472.6)
+        assert df["Volume"].iloc[0] == 4_000_006
+        # Labelled with the week's last day, not the next week's (look-ahead guard).
+        assert df.index[0] == pd.Timestamp("2024-01-05", tz="UTC")
+
+    def test_monthly_from_daily(self, client):
+        df = svc.get_price_data("SPY", "2024-01-01", "2024-01-31", _cfg(timeframe="M"))
+        assert len(df) == 1 and df.index[0] == pd.Timestamp("2024-01-31", tz="UTC")
+
+
+# ---------------------------------------------------------------------------
+# Caching
+# ---------------------------------------------------------------------------
+
+class TestCaching:
+    def test_second_call_is_a_free_cache_hit(self, client, _isolated_cache):
+        a = svc.get_price_data("SPY", "2024-01-01", "2024-01-31", _cfg())
+        b = svc.get_price_data("SPY", "2024-01-01", "2024-01-31", _cfg())
+        assert client.timeseries.get_range.call_count == 1
+        assert client.metadata.get_cost.call_count == 1   # no second billing check
+        pd.testing.assert_frame_equal(a, b, check_freq=False)
+        assert str(b.index.tz) == "UTC"
+
+    def test_cache_file_cannot_collide_with_polygon(self, client, _isolated_cache):
+        svc.get_price_data("SPY", "2024-01-01", "2024-01-31", _cfg())
+        names = [p.name for p in _isolated_cache.iterdir()]
+        assert names == ["DATABENTO-EQUS.SUMMARY-SPY_2024-01-01_2024-01-31_dbn-D_1.parquet"]
+
+    def test_polygon_cache_file_is_not_read(self, client, _isolated_cache):
+        from helpers.caching import set_cached_data
+        poison = pd.DataFrame({c: [999.0] for c in ["Open", "High", "Low", "Close", "Volume"]},
+                              index=pd.DatetimeIndex(["2024-01-02"], tz="UTC", name="Datetime"))
+        set_cached_data(poison, "SPY", "2024-01-01", "2024-01-31", "day", 1)
+        set_cached_data(poison, "SPY", "2024-01-01", "2024-01-31", "D", 1)
+        df = svc.get_price_data("SPY", "2024-01-01", "2024-01-31", _cfg())
+        assert df["Open"].iloc[0] == pytest.approx(470.0)
+
+    def test_timeframes_cached_separately(self, client, _isolated_cache):
+        svc.get_price_data("SPY", "2024-01-01", "2024-01-31", _cfg())
+        svc.get_price_data("SPY", "2024-01-01", "2024-01-31", _cfg(timeframe="W"))
+        assert client.timeseries.get_range.call_count == 2
+
+    def test_refusals_are_not_cached(self, _isolated_cache):
+        with patch.object(svc, "_get_client", return_value=_fake_client(cost=99)):
+            with pytest.raises(svc.DatabentoCostLimitError):
+                svc.get_price_data("SPY", "2024-01-01", "2024-01-31", _cfg())
+        assert list(_isolated_cache.iterdir()) == []
+
+
+# ---------------------------------------------------------------------------
+# Wiring
+# ---------------------------------------------------------------------------
+
+class TestWiring:
+    def test_factory_returns_databento_fetcher(self):
+        import services
+        with patch.dict(services.CONFIG, {"data_provider": "databento"}):
+            assert services.get_data_service() is svc.get_price_data
+
+    def test_unknown_provider_message_lists_databento(self):
+        import services
+        with patch.dict(services.CONFIG, {"data_provider": "nope"}):
+            with pytest.raises(ValueError, match="databento"):
+                services.get_data_service()
+
+    def test_ticker_normalizer_keeps_index_spelling(self, caplog):
+        from helpers.ticker_normalizer import normalize_ticker
+        assert normalize_ticker("I:VIX", "databento") == "I:VIX"
+        assert normalize_ticker("SPY", "databento") == "SPY"
+        assert "Unknown data provider" not in caplog.text
+
+    def test_config_keys_known(self):
+        from helpers.config_validator import KNOWN_KEYS
+        for k in ("databento_api_secret_name", "databento_dataset",
+                  "databento_futures_dataset", "databento_max_cost_usd"):
+            assert k in KNOWN_KEYS
+
+    def test_survivorship_warns_not_unknown(self, caplog):
+        from helpers.survivorship import get_delisting_dates
+        assert get_delisting_dates(["AAPL"], "databento", {}) == {}
+        assert "does not support delisting" in caplog.text
+
+
+# ---------------------------------------------------------------------------
+# main.py S1 guard (subprocess, same harness as tests/test_main_cli.py)
+# ---------------------------------------------------------------------------
+
+class TestMainKeyGuard:
+    def _run(self, tmp_path, key):
+        from tests import _wrapper_harness as harness
+        return harness.run_wrapper(
+            tmp_path, {"data_provider": "databento", "price_adjustment": "none"},
+            ("--dry-run",), env={"DATABENTO_API_KEY": key, "POLYGON_API_KEY": ""})
+
+    def test_missing_key_exits_one_before_dry_run(self, tmp_path):
+        r = self._run(tmp_path, "")
+        assert r.returncode == 1
+        assert "DATABENTO_API_KEY is not set" in r.stdout
+        assert "[DRY RUN]" not in r.stdout + r.stderr
+
+    def test_key_present_reaches_dry_run(self, tmp_path):
+        # Also proves the Polygon guard does not fire for a Databento user.
+        r = self._run(tmp_path, "db-test-key")
+        assert r.returncode == 0, r.stdout + r.stderr
+        assert "[DRY RUN]" in r.stderr
+        assert "databento" in r.stderr

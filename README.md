@@ -12,7 +12,7 @@ Tests trading strategies against full historical US equity data, runs 1,000-path
 
 **Intraday support**: Backtest on hourly (1H, 4H), 5-minute, 15-minute, or 30-minute bars with automatic metrics annualization (Sharpe, Sortino, HTB fees).
 
-Supports Polygon, Norgate, Yahoo Finance, local CSV, and local Parquet. Free to run against Yahoo Finance with no API key.
+Supports Polygon, Norgate, Yahoo Finance, Databento, local CSV, and local Parquet. Free to run against Yahoo Finance with no API key.
 
 Full reference: [docs/README_full.md](docs/README_full.md)
 
@@ -251,6 +251,7 @@ Parquet provider at a directory you exported yourself.
 |---|---|---|
 | `data_provider: "norgate"` | Calls the Norgate API live on every run | Norgate license + NDU running |
 | `data_provider: "parquet"` | Reads local `{SYMBOL}.parquet` files from a directory you supply | Nothing — no license, no API key |
+| `data_provider: "databento"` | Databento historical API: US equities and CME futures (`ES.c.0`). Bars are **unadjusted**, so set `price_adjustment: "none"`. No index data (VIX/TNX). Each request is priced first and refused above `databento_max_cost_usd` (default $5) | `DATABENTO_API_KEY` in `.env`; `pip install databento` |
 
 ### Parquet provider
 

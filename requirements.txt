@@ -15,6 +15,7 @@ ft-pandas-ta==0.3.16    # freqtrade fork of pandas-ta 0.3.x, imports as pandas_t
 orjson==3.11.1
 pyarrow==21.0.0
 yfinance==0.2.65       # required only when data_provider = "yahoo"
+databento==0.93.0      # required only when data_provider = "databento"
 matplotlib==3.10.1     # candlestick charts and PDF plot generation
 scipy==1.17.1           # scripts/dead_money_*.py only (scipy.stats)
 seaborn==0.13.2        # PDF report plots (trade_analyzer)

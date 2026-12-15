@@ -4,6 +4,10 @@ Dates are GitHub release dates; v1.6.1 and v1.7.0, which have tags but no GitHub
 
 ## [Unreleased]
 
+### Features
+
+- **Databento data provider** (`data_provider: "databento"`, #609). Covers US equities (`EQUS.SUMMARY` daily, `XNAS.ITCH` intraday) and CME futures (`GLBX.MDP3`, continuous `ES.c.0` or contract months). Bars are **unadjusted**, so an equity run under the default `price_adjustment: "total_return"` stops with an error until you set `"none"`. Index tickers (VIX, TNX) aren't available and return no data. Every request is priced first and refused above `databento_max_cost_usd` (default $5). Results are cached for 24h. Needs `DATABENTO_API_KEY` and `pip install databento`. No existing provider's behaviour changes.
+
 ### Fixes
 
 - **Polygon futures includes the full final UTC date in intraday backtests** (#568). Hourly and minute runs now receive the bars after midnight on the end date, which can change backtest results, including intrabar stop fills. Daily runs using Polygon's midnight-stamped session bars produce the same results.

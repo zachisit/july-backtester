@@ -1,0 +1,262 @@
+# services/databento_service.py
+"""
+Databento historical data provider (#609).
+
+Fetcher signature matches the rest of the service layer:
+    get_price_data(symbol, start_date, end_date, config) -> pd.DataFrame | None
+
+Returned DataFrame:
+    Index  : DatetimeIndex, UTC-aware, name='Datetime'
+    Columns: ['Open', 'High', 'Low', 'Close', 'Volume']  — all numeric
+
+Things a user must know (all enforced or logged below):
+
+* **Prices are unadjusted.** Databento OHLCV bars are as traded; there is no
+  split/dividend-adjusted series. Under the engine default
+  ``price_adjustment="total_return"`` an equity fetch is REFUSED, because raw
+  bars across a split create phantom trades. Set ``price_adjustment="none"`` to
+  accept as-traded prices knowingly.
+* **Index tickers are not served.** ``I:VIX``, ``I:TNX`` and similar return
+  ``None`` with a warning. Strategies that depend on them get no data.
+* **Billing is per byte.** Every request is priced with ``metadata.get_cost``
+  first and refused above ``databento_max_cost_usd``.
+* **Cached** in ``data_cache/`` (24h TTL) under a key prefixed with the
+  provider and dataset, so it never collides with Polygon's cache for the
+  same ticker. A cache hit makes no network call and costs nothing.
+* **Futures** go to ``GLBX.MDP3``. Continuous symbols (``ES.c.0``, ``NQ.v.0``,
+  ``CL.n.1``) use ``stype_in="continuous"``. These series are NOT
+  back-adjusted, so roll gaps appear as price jumps. Contract months
+  (``ESM6``) use ``raw_symbol``.
+"""
+
+from __future__ import annotations
+
+import logging
+import re
+from datetime import date
+
+import pandas as pd
+
+from helpers.caching import get_cached_data, set_cached_data
+from helpers.instruments import is_futures_data_symbol
+from ._date_range import exclusive_utc_end, on_or_before_end
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_SECRET_NAME = "DATABENTO_API_KEY"
+DEFAULT_DAILY_EQUITY_DATASET = "EQUS.SUMMARY"   # consolidated daily summary
+DEFAULT_INTRADAY_EQUITY_DATASET = "XNAS.ITCH"   # single venue: volume is Nasdaq-only
+DEFAULT_FUTURES_DATASET = "GLBX.MDP3"           # CME Globex
+DEFAULT_MAX_COST_USD = 5.0
+
+# Native Databento schema per engine timeframe. Multipliers and W/M are built
+# by resampling the native bars locally.
+_NATIVE_SCHEMA = {
+    "D": "ohlcv-1d",
+    "W": "ohlcv-1d",
+    "M": "ohlcv-1d",
+    "H": "ohlcv-1h",
+    "MIN": "ohlcv-1m",
+}
+_RESAMPLE_UNIT = {"H": "h", "MIN": "min"}
+_CALENDAR_RULE = {"W": "W-FRI", "M": "ME"}
+
+# ES.c.0 / NQ.v.0 / CL.n.1 — Databento continuous-contract symbology.
+_CONTINUOUS_RE = re.compile(r"^[A-Z0-9]{1,4}\.[cvn]\.\d+$", re.IGNORECASE)
+
+_OHLCV_AGG = {"Open": "first", "High": "max", "Low": "min", "Close": "last", "Volume": "sum"}
+
+_client_cache: dict[str, object] = {}
+
+
+class DatabentoCostLimitError(RuntimeError):
+    """A request would cost more than ``databento_max_cost_usd``."""
+
+
+class DatabentoAdjustmentError(ValueError):
+    """Equity data requested under a price convention Databento cannot serve."""
+
+
+def is_index_symbol(symbol: str) -> bool:
+    s = symbol.upper()
+    return s.startswith("I:") or s.startswith("$I:") or s.startswith("^")
+
+
+def is_continuous_symbol(symbol: str) -> bool:
+    return bool(_CONTINUOUS_RE.match(symbol))
+
+
+def is_futures_symbol(symbol: str, config: dict) -> bool:
+    return is_continuous_symbol(symbol) or is_futures_data_symbol(symbol, config)
+
+
+def build_request(symbol: str, config: dict) -> dict:
+    """Return the dataset / schema / stype for *symbol* under *config*.
+
+    Raises ``ValueError`` for an unsupported timeframe.
+    """
+    tf = str(config.get("timeframe", "D")).upper()
+    if tf not in _NATIVE_SCHEMA:
+        raise ValueError(
+            f"Unsupported timeframe '{tf}' for Databento. "
+            f"Must be one of: {list(_NATIVE_SCHEMA)}"
+        )
+    schema = _NATIVE_SCHEMA[tf]
+
+    if is_futures_symbol(symbol, config):
+        dataset = config.get("databento_futures_dataset") or DEFAULT_FUTURES_DATASET
+        stype_in = "continuous" if is_continuous_symbol(symbol) else "raw_symbol"
+        asset = "future"
+    else:
+        dataset = config.get("databento_dataset")
+        if not dataset:
+            dataset = (DEFAULT_DAILY_EQUITY_DATASET if schema == "ohlcv-1d"
+                       else DEFAULT_INTRADAY_EQUITY_DATASET)
+        stype_in = "raw_symbol"
+        asset = "equity"
+
+    return {"dataset": dataset, "schema": schema, "stype_in": stype_in, "asset": asset}
+
+
+def _cache_key(symbol: str, req: dict, tf: str) -> tuple[str, str]:
+    """Cache (symbol, timeframe) labels that cannot collide with another provider.
+
+    helpers/caching keys files by symbol/dates/timeframe only. Polygon writes
+    ``SPY_<dates>_day_1``; this writes ``DATABENTO-EQUS.SUMMARY-SPY_<dates>_dbn-D_1``.
+    """
+    return f"DATABENTO-{req['dataset']}-{symbol}", f"dbn-{tf}"
+
+
+def _get_client(config: dict):
+    try:
+        import databento as db
+    except ImportError as exc:
+        raise ImportError("databento is not installed. Run: pip install databento") from exc
+
+    from helpers.aws_utils import get_secret
+    key = get_secret(config.get("databento_api_secret_name", DEFAULT_SECRET_NAME))
+    client = _client_cache.get(key)
+    if client is None:
+        client = db.Historical(key)
+        _client_cache[key] = client
+    return client
+
+
+def _resample(df: pd.DataFrame, config: dict) -> pd.DataFrame:
+    tf = str(config.get("timeframe", "D")).upper()
+    mult = max(1, int(config.get("timeframe_multiplier", 1)))
+    if tf in _CALENDAR_RULE:
+        # Weekly / monthly bars close on the right and are labelled with their
+        # LAST day (Friday / month end), so a bar never carries a date earlier
+        # than the close it contains.
+        out = df.resample(_CALENDAR_RULE[tf], label="right", closed="right").agg(_OHLCV_AGG)
+        return out.dropna(subset=["Close"])
+    if tf in _RESAMPLE_UNIT and mult > 1:
+        rule = f"{mult}{_RESAMPLE_UNIT[tf]}"
+    else:
+        if tf == "D" and mult != 1:
+            logger.warning("Databento: multiplier=%s ignored for daily bars.", mult)
+        return df
+    out = df.resample(rule, label="left", closed="left").agg(_OHLCV_AGG)
+    return out.dropna(subset=["Close"])
+
+
+def get_price_data(symbol: str, start_date: str, end_date: str | date | None, config: dict):
+    """Fetch OHLCV bars for *symbol* over [start_date, end_date] from Databento.
+
+    Returns ``None`` when there is no data, the symbol is an index, or the
+    request fails. Raises for configuration mistakes the user must fix:
+    a missing key or package, an unsupported timeframe, an equity under
+    ``price_adjustment="total_return"``, or a cost above the ceiling.
+    """
+    if is_index_symbol(symbol):
+        logger.warning(
+            "Databento does not serve index '%s' (e.g. VIX/TNX); returning no data. "
+            "Strategies that depend on it will be skipped or run without it.", symbol)
+        return None
+
+    req = build_request(symbol, config)
+
+    if req["asset"] == "equity" and config.get("price_adjustment", "total_return") != "none":
+        raise DatabentoAdjustmentError(
+            f"Databento equity bars for '{symbol}' are unadjusted (as traded), but "
+            f"price_adjustment='{config.get('price_adjustment', 'total_return')}'. "
+            "Set price_adjustment='none' to use as-traded prices (split days will "
+            "show as price jumps), or use an adjusted provider such as polygon/norgate."
+        )
+    if req["stype_in"] == "continuous":
+        logger.info("Databento continuous '%s' is not back-adjusted: rolls appear as gaps.", symbol)
+    if req["dataset"] == DEFAULT_INTRADAY_EQUITY_DATASET and req["asset"] == "equity":
+        logger.debug("Databento %s volume is single-venue (Nasdaq only).", req["dataset"])
+
+    tf = str(config.get("timeframe", "D")).upper()
+    mult = max(1, int(config.get("timeframe_multiplier", 1)))
+    cache_symbol, cache_tf = _cache_key(symbol, req, tf)
+    cached = get_cached_data(cache_symbol, start_date, end_date, cache_tf, mult)
+    if cached is not None:
+        cached.attrs.pop("cache_mtime", None)
+        return cached
+
+    client = _get_client(config)
+
+    start = pd.Timestamp(start_date).tz_localize("UTC") if pd.Timestamp(start_date).tzinfo is None \
+        else pd.Timestamp(start_date).tz_convert("UTC")
+    end = exclusive_utc_end(end_date)
+    if end is None:
+        end = pd.Timestamp.now(tz="UTC").normalize()
+    query = dict(dataset=req["dataset"], symbols=[symbol], schema=req["schema"],
+                 stype_in=req["stype_in"], start=start, end=end)
+
+    max_cost = float(config.get("databento_max_cost_usd", DEFAULT_MAX_COST_USD))
+    try:
+        cost = float(client.metadata.get_cost(**query))
+    except Exception as exc:
+        logger.error("Databento cost check failed for '%s': %s", symbol, exc)
+        return None
+    if cost > max_cost:
+        raise DatabentoCostLimitError(
+            f"Databento request for '{symbol}' ({req['dataset']} {req['schema']} "
+            f"{start.date()} → {end.date()}) would cost ${cost:.2f}, above "
+            f"databento_max_cost_usd=${max_cost:.2f}. Raise the ceiling to proceed."
+        )
+    logger.debug("Databento '%s' cost $%.4f", symbol, cost)
+
+    try:
+        store = client.timeseries.get_range(**query)
+        raw = store.to_df(price_type="float", pretty_ts=True, map_symbols=True)
+    except Exception as exc:
+        logger.error("Databento ERROR fetching '%s': %s", symbol, exc)
+        return None
+
+    if raw is None or raw.empty:
+        logger.debug("Databento returned no data for '%s' [%s → %s].", symbol, start_date, end_date)
+        return None
+
+    df = raw.rename(columns={c: c.title() for c in ["open", "high", "low", "close", "volume"]})
+    missing = [c for c in _OHLCV_AGG if c not in df.columns]
+    if missing:
+        logger.error("Databento response for '%s' is missing columns %s.", symbol, missing)
+        return None
+    df = df[list(_OHLCV_AGG)].astype(float)
+
+    if not isinstance(df.index, pd.DatetimeIndex):
+        df.index = pd.to_datetime(df.index, utc=True)
+    df.index = (df.index.tz_localize("UTC") if df.index.tz is None
+                else df.index.tz_convert("UTC"))
+    dupes = int(df.index.duplicated().sum())
+    if dupes:
+        logger.warning("Databento returned %d duplicate timestamps for '%s' "
+                       "(several instruments or publishers); keeping the last.", dupes, symbol)
+    df = df[~df.index.duplicated(keep="last")].sort_index()
+
+    df = _resample(df, config)
+    if str(config.get("timeframe", "D")).upper() in ("D", "W", "M"):
+        df.index = df.index.normalize()
+    df.index.name = "Datetime"
+
+    if end_date is not None:
+        df = df[on_or_before_end(df.index, end_date)]
+    if df.empty:
+        return None
+    set_cached_data(df, cache_symbol, start_date, end_date, cache_tf, mult)
+    return df
