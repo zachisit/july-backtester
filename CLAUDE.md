@@ -281,6 +281,8 @@ Both drop or swap **dead companies** — precisely what a point-in-time universe
 
 `strategies.py` no longer exists. All active strategies live in `custom_strategies/`. No core files need editing.
 
+**Private strategies** (never committed here) live in gitignored `custom_strategies/private*/` folders or in folders listed in `STRATEGY_PATHS`, and load automatically: see `docs/external_strategies.md`.
+
 1. Add signal logic to `helpers/indicators.py` (or inline it in the plugin file).
 2. Create a `.py` file in `custom_strategies/` and decorate your function:
 
