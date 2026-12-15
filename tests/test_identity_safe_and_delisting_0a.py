@@ -297,6 +297,21 @@ class TestAuditDelistingAdapter:
                                                        parquet_terminal_dates=meta))
         assert on == {"OK-200805": "2008-05-30"}
 
+    def test_metadata_two_sessions_after_a_truncated_file_is_a_conflict(self, corpus):
+        # Issue #594 (M11): BSC's last bar, 2008-04-30, is 2 sessions before the
+        # confirmed 2008-05-02, so the lag check (at most 5) passes. Only the
+        # stamp check refuses the date: the last bar is not in May, the stamp month.
+        from helpers.survivorship import PARQUET_TERMINAL_CONFLICT, parquet_delisting_report
+        meta = {"BSC-200805": "2008-05-02"}
+        rep = parquet_delisting_report(["BSC-200805"], _cfg(corpus), corpus_end=self.END,
+                                       terminal_dates=meta)
+        assert rep["dates"] == {}
+        bsc = rep["inconsistent"]["BSC-200805"]
+        assert bsc["status"] == PARQUET_TERMINAL_CONFLICT and bsc["terminal_date"] is None
+        on = get_delisting_dates(["BSC-200805"], "parquet", _cfg(corpus, parquet_delisting_dates=True,
+                                                                 parquet_terminal_dates=meta))
+        assert on == {}
+
     def test_truncated_dated_file_is_reported_as_inconsistent(self, corpus):
         from helpers.survivorship import PARQUET_STAMP_INCONSISTENT, parquet_delisting_report
         rep = parquet_delisting_report(["BSC-200805", "OK-200805", "LIVE"], _cfg(corpus),
