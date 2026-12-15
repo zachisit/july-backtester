@@ -299,6 +299,20 @@ def _strategy_paths_setting() -> str:
     return dotenv_values(env_file).get(PRIVATE_DIRS_ENV) or ""
 
 
+# main.py loads the strategies two or three times per run, and each load runs
+# discovery again, so each warning about a skipped folder or file is logged
+# only the first time in a process (#588 review).
+_warned: set[str] = set()
+
+
+def _warn_once(msg: str, *args) -> None:
+    text = msg % args
+    if text in _warned:
+        return
+    _warned.add(text)
+    logger.warning(msg, *args)
+
+
 def private_strategy_dirs(directory: str = "custom_strategies") -> list[str]:
     """Return the absolute paths of every private strategy folder to load.
 
@@ -321,7 +335,7 @@ def private_strategy_dirs(directory: str = "custom_strategies") -> list[str]:
                 found.append(path)
             elif name.lower().startswith(PRIVATE_DIR_PREFIX):
                 # Git-ignored on a case-insensitive filesystem, but not loaded.
-                logger.warning(
+                _warn_once(
                     "Strategy folder %s is not loaded: only folders whose names "
                     "start with lowercase %r are. Rename it.", path, PRIVATE_DIR_PREFIX,
                 )
@@ -334,7 +348,7 @@ def private_strategy_dirs(directory: str = "custom_strategies") -> list[str]:
             path = os.path.join(_REPO_ROOT, path)
         path = os.path.abspath(path)
         if not os.path.isdir(path):
-            logger.warning("%s: %s is not a directory; skipping it.", PRIVATE_DIRS_ENV, path)
+            _warn_once("%s: %s is not a directory; skipping it.", PRIVATE_DIRS_ENV, path)
             continue
         if path not in found:
             found.append(path)
@@ -346,26 +360,26 @@ def private_strategy_dirs(directory: str = "custom_strategies") -> list[str]:
         name = os.path.basename(path)
         real = os.path.realpath(path)
         if real in seen_real:
-            logger.warning(
+            _warn_once(
                 "Skipping private strategy folder %s: it is the same folder as "
                 "%s, which is already loaded.", path, seen_real[real],
             )
             continue
         if not name.isidentifier():
-            logger.warning(
+            _warn_once(
                 "Skipping private strategy folder %s: its name must be a valid "
                 "Python identifier (letters, digits, underscores).", path,
             )
             continue
         if name in seen_names:
-            logger.warning(
+            _warn_once(
                 "Skipping private strategy folder %s: another private folder "
                 "named %r is already loaded from %s.", path, name, seen_names[name],
             )
             continue
         shadowed = _importable_elsewhere(name, real)
         if shadowed:
-            logger.warning(
+            _warn_once(
                 "Skipping private strategy folder %s: the name %r is already an "
                 "importable module at %s. Rename the folder.", path, name, shadowed,
             )
@@ -486,8 +500,7 @@ def load_strategies(directory: str, private: bool = False) -> int:
                 PRIVATE_DIR_PREFIX
             )
             if _is_private:
-                import logging as _logging
-                _logging.getLogger(__name__).warning(
+                _warn_once(
                     "load_strategies: skipping private module '%s': %s — "
                     "check that your private strategy clone is up to date "
                     "(see docs/external_strategies.md).",

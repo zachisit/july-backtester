@@ -195,6 +195,36 @@ def test_env_folder_loads_and_a_broken_module_is_skipped(tmp_path, monkeypatch, 
     assert sys.path[-1] == str(tmp_path)
 
 
+def test_each_skip_warning_is_logged_once_per_process(tmp_path, monkeypatch, caplog):
+    """main.py loads the strategies two or three times per run. Each warning
+    about a skipped folder or file must still appear once (#588 review)."""
+    cs = tmp_path / "cs"
+    _mk(cs / "Private_zz_upper")                             # capitalised
+    _mk(cs / "private-zz-once")                              # not an identifier
+    loaded = _mk(cs / "private_zz_once")
+    (cs / "private_zz_once" / "broken.py").write_text("raise RuntimeError('boom')\n")
+    _mk(tmp_path / "other" / "private_zz_once")              # name already loaded
+    _mk(tmp_path / "ext" / "json")                           # importable elsewhere
+    paths = [str(tmp_path / "zz_missing_once"),              # not a directory
+             str(tmp_path / "other" / "private_zz_once"), str(tmp_path / "ext" / "json")]
+    expected = ["lowercase", "valid Python identifier", "is not a directory",
+                "is already loaded from", "already an importable module",
+                "skipping private module"]
+    alias = tmp_path / "zz_alias_once"
+    try:
+        alias.symlink_to(loaded, target_is_directory=True)  # the same folder again
+        paths.append(str(alias))
+        expected.append("same folder")
+    except (OSError, NotImplementedError):
+        pass  # no symlinks here: the other six warnings are still checked
+    monkeypatch.setenv(PRIVATE_DIRS_ENV, os.pathsep.join(paths))
+    with caplog.at_level("WARNING"):
+        registry._load_private_dirs(str(cs))
+        registry._load_private_dirs(str(cs))
+    for text in expected:
+        assert caplog.text.count(text) == 1, text
+
+
 def test_broken_public_module_still_raises(tmp_path):
     pub = tmp_path / "public_zz_testpkg"
     pub.mkdir()
