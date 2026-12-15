@@ -28,9 +28,14 @@ def _cfg(**over):
     return cfg
 
 
-def _fake_client(cost=0.01, store=None, raise_on_range=None):
+def _fake_client(cost=0.01, store=None, raise_on_range=None,
+                 avail=("2018-05-01T00:00:00.000000000Z", "2030-01-01T00:00:00.000000000Z")):
     client = MagicMock()
     client.metadata.get_cost.return_value = cost
+    # Shape of the real get_dataset_range response (per-schema ranges).
+    rng = {"start": avail[0], "end": avail[1]}
+    client.metadata.get_dataset_range.return_value = {
+        **rng, "schema": {s: dict(rng) for s in ("ohlcv-1d", "ohlcv-1h", "ohlcv-1m")}}
     if raise_on_range is not None:
         client.timeseries.get_range.side_effect = raise_on_range
     else:
@@ -45,6 +50,8 @@ def _isolated_cache(tmp_path, monkeypatch):
     import helpers.caching as caching
     monkeypatch.setattr(caching, "CACHE_DIR", str(tmp_path / "cache"))
     (tmp_path / "cache").mkdir()
+    svc._range_cache.clear()
+    svc._clamp_warned.clear()
     return tmp_path / "cache"
 
 
@@ -159,7 +166,7 @@ class TestGuards:
             assert svc.get_price_data("SPY", "2024-01-01", "2024-01-31", _cfg()) is None
         c.timeseries.get_range.assert_not_called()
 
-    @pytest.mark.parametrize("sym", ["I:VIX", "$I:TNX", "^GSPC"])
+    @pytest.mark.parametrize("sym", ["I:VIX", "$I:TNX", "^GSPC", "$VIX"])
     def test_index_symbols_decline_without_network(self, sym, caplog):
         with patch.object(svc, "_get_client") as gc:
             assert svc.get_price_data(sym, "2024-01-01", "2024-01-31", _cfg()) is None
@@ -205,7 +212,7 @@ class TestBuildRequest:
     def test_equity_dataset_override(self):
         assert svc.build_request("AAPL", _cfg(databento_dataset="XNYS.PILLAR"))["dataset"] == "XNYS.PILLAR"
 
-    @pytest.mark.parametrize("sym", ["ES.c.0", "NQ.v.0", "CL.n.1", "es.c.0"])
+    @pytest.mark.parametrize("sym", ["ES.c.0", "NQ.v.0", "CL.n.1"])
     def test_continuous_futures(self, sym):
         req = svc.build_request(sym, _cfg())
         assert (req["dataset"], req["stype_in"], req["asset"]) == ("GLBX.MDP3", "continuous", "future")
@@ -217,6 +224,11 @@ class TestBuildRequest:
     def test_override_asset_class_future(self):
         cfg = _cfg(instruments={"overrides": {"MES": {"asset_class": "future"}}})
         assert svc.build_request("MES", cfg)["asset"] == "future"
+
+    @pytest.mark.parametrize("sym", ["es.c.0", "ES.C.0"])
+    def test_continuous_symbology_is_case_sensitive(self, sym):
+        # Databento rejects these spellings; don't route them as continuous.
+        assert not svc.is_continuous_symbol(sym)
 
     def test_dotted_equity_not_mistaken_for_continuous(self):
         assert svc.build_request("BRK.B", _cfg())["asset"] == "equity"
@@ -256,12 +268,80 @@ class TestResample:
         assert df["Open"].iloc[0] == pytest.approx(470.0)
         assert df["Close"].iloc[0] == pytest.approx(472.6)
         assert df["Volume"].iloc[0] == 4_000_006
-        # Labelled with the week's last day, not the next week's (look-ahead guard).
+        # Labelled with the week's last real bar, not the next week's (look-ahead guard).
         assert df.index[0] == pd.Timestamp("2024-01-05", tz="UTC")
 
     def test_monthly_from_daily(self, client):
         df = svc.get_price_data("SPY", "2024-01-01", "2024-01-31", _cfg(timeframe="M"))
-        assert len(df) == 1 and df.index[0] == pd.Timestamp("2024-01-31", tz="UTC")
+        assert len(df) == 1 and df.index[0] == pd.Timestamp("2024-01-05", tz="UTC")
+
+    @pytest.mark.parametrize("tf", ["W", "M"])
+    def test_partial_final_period_survives_end_trim(self, client, tf):
+        # QA finding: labelled Friday/month-end, a period running past end_date
+        # was trimmed away entirely (a Thursday end lost its whole week).
+        df = svc.get_price_data("SPY", "2024-01-01", "2024-01-04", _cfg(timeframe=tf))
+        assert len(df) == 1
+        assert df.index[0] == pd.Timestamp("2024-01-04", tz="UTC")
+        assert df["Close"].iloc[0] == pytest.approx(467.75)   # Jan 4 close, no Jan 5 leak
+        assert df["Volume"].iloc[0] == 3_000_003
+
+
+# ---------------------------------------------------------------------------
+# Clamping to the dataset's available range (live finding: Databento 422s
+# any request outside it, which made end_date=today return nothing)
+# ---------------------------------------------------------------------------
+
+class TestClamp:
+    def _run(self, start, end, avail):
+        c = _fake_client(avail=avail)
+        with patch.object(svc, "_get_client", return_value=c):
+            df = svc.get_price_data("SPY", start, end, _cfg())
+        return c, df
+
+    def test_end_after_available_is_capped(self):
+        c, df = self._run("2024-01-01", "2024-01-31",
+                          ("2018-05-01T00:00:00Z", "2024-01-04T00:00:00Z"))
+        kw = c.timeseries.get_range.call_args.kwargs
+        assert kw["end"] == pd.Timestamp("2024-01-04", tz="UTC")
+        assert c.metadata.get_cost.call_args.kwargs["end"] == kw["end"]
+        assert df is not None
+
+    def test_start_before_available_is_raised_with_one_warning(self, caplog):
+        c, _ = self._run("2004-01-01", "2024-01-31",
+                         ("2024-01-03T00:00:00Z", "2030-01-01T00:00:00Z"))
+        assert c.timeseries.get_range.call_args.kwargs["start"] == pd.Timestamp("2024-01-03", tz="UTC")
+        with patch.object(svc, "_get_client", return_value=c):
+            svc.get_price_data("AAPL", "2004-01-01", "2024-01-31", _cfg())
+        assert caplog.text.count("are clamped") == 1   # once per dataset, not per symbol
+
+    def test_window_entirely_outside_returns_none_without_spend(self):
+        c, df = self._run("2010-01-01", "2012-12-31",
+                          ("2018-05-01T00:00:00Z", "2030-01-01T00:00:00Z"))
+        assert df is None
+        c.metadata.get_cost.assert_not_called()
+        c.timeseries.get_range.assert_not_called()
+
+    def test_per_schema_range_is_used(self):
+        c = _fake_client()
+        c.metadata.get_dataset_range.return_value = {
+            "start": "2010-01-01T00:00:00Z", "end": "2030-01-01T00:00:00Z",
+            "schema": {"ohlcv-1d": {"start": "2024-01-03T00:00:00Z", "end": "2030-01-01T00:00:00Z"}}}
+        with patch.object(svc, "_get_client", return_value=c):
+            svc.get_price_data("SPY", "2024-01-01", "2024-01-31", _cfg())
+        assert c.timeseries.get_range.call_args.kwargs["start"] == pd.Timestamp("2024-01-03", tz="UTC")
+
+    def test_range_lookup_cached_per_dataset_schema(self):
+        c = _fake_client()
+        with patch.object(svc, "_get_client", return_value=c):
+            svc.get_price_data("SPY", "2024-01-01", "2024-01-31", _cfg())
+            svc.get_price_data("AAPL", "2024-01-01", "2024-01-31", _cfg())
+        assert c.metadata.get_dataset_range.call_count == 1
+
+    def test_range_lookup_failure_returns_none(self):
+        c = _fake_client(); c.metadata.get_dataset_range.side_effect = RuntimeError("503")
+        with patch.object(svc, "_get_client", return_value=c):
+            assert svc.get_price_data("SPY", "2024-01-01", "2024-01-31", _cfg()) is None
+        c.timeseries.get_range.assert_not_called()
 
 
 # ---------------------------------------------------------------------------
@@ -341,6 +421,27 @@ class TestWiring:
 # main.py S1 guard (subprocess, same harness as tests/test_main_cli.py)
 # ---------------------------------------------------------------------------
 
+class TestContinuousFuturesInstrument:
+    """QA finding: ES.c.0 resolved as an equity with point_value 1."""
+
+    def test_resolves_as_future_with_real_point_value(self):
+        from helpers.instruments import resolve_instrument, parse_root
+        inst = resolve_instrument("ES.c.0", {})
+        assert inst.asset_class == "future" and inst.point_value == 50.0
+        assert parse_root("NQ.v.0") == "NQ" and parse_root("ES.c.0") == "ES"
+
+    def test_matches_contract_month_instrument(self):
+        from helpers.instruments import resolve_instrument
+        a, b = resolve_instrument("ES.c.0", {}), resolve_instrument("ESM6", {})
+        assert (a.point_value, a.tick_size, a.margin_mode, a.calendar) == \
+               (b.point_value, b.tick_size, b.margin_mode, b.calendar)
+
+    @pytest.mark.parametrize("sym", ["BRK.B", "es.c.0", "ZZZZ.c.0"])
+    def test_non_matches_stay_equity(self, sym):
+        from helpers.instruments import resolve_instrument
+        assert resolve_instrument(sym, {}).asset_class == "equity"
+
+
 class TestMainKeyGuard:
     def _run(self, tmp_path, key):
         from tests import _wrapper_harness as harness
@@ -352,6 +453,16 @@ class TestMainKeyGuard:
         r = self._run(tmp_path, "")
         assert r.returncode == 1
         assert "DATABENTO_API_KEY is not set" in r.stdout
+        assert "[DRY RUN]" not in r.stdout + r.stderr
+
+    def test_total_return_fails_at_startup(self, tmp_path):
+        # QA finding: the refusal used to surface mid-run as FATAL with rc=0.
+        from tests import _wrapper_harness as harness
+        r = harness.run_wrapper(
+            tmp_path, {"data_provider": "databento", "price_adjustment": "total_return"},
+            ("--dry-run",), env={"DATABENTO_API_KEY": "db-test-key", "POLYGON_API_KEY": ""})
+        assert r.returncode == 1
+        assert "serves unadjusted prices" in r.stdout
         assert "[DRY RUN]" not in r.stdout + r.stderr
 
     def test_key_present_reaches_dry_run(self, tmp_path):

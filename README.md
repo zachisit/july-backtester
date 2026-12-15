@@ -251,7 +251,7 @@ Parquet provider at a directory you exported yourself.
 |---|---|---|
 | `data_provider: "norgate"` | Calls the Norgate API live on every run | Norgate license + NDU running |
 | `data_provider: "parquet"` | Reads local `{SYMBOL}.parquet` files from a directory you supply | Nothing — no license, no API key |
-| `data_provider: "databento"` | Databento historical API: US equities and CME futures (`ES.c.0`). Bars are **unadjusted**, so set `price_adjustment: "none"`. No index data (VIX/TNX). Each request is priced first and refused above `databento_max_cost_usd` (default $5) | `DATABENTO_API_KEY` in `.env`; `pip install databento` |
+| `data_provider: "databento"` | Databento historical API: US equities and CME futures (`ES.c.0`). Bars are **unadjusted**, so set `price_adjustment: "none"`. Official daily stock bars only go back to **2024-07-02**; earlier start dates are clamped with a warning. No index data (VIX/TNX). Each request is priced first and refused above `databento_max_cost_usd` (default $5) | `DATABENTO_API_KEY` in `.env`; `pip install databento` |
 
 ### Parquet provider
 

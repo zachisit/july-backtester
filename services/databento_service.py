@@ -32,13 +32,12 @@ Things a user must know (all enforced or logged below):
 from __future__ import annotations
 
 import logging
-import re
 from datetime import date
 
 import pandas as pd
 
 from helpers.caching import get_cached_data, set_cached_data
-from helpers.instruments import is_futures_data_symbol
+from helpers.instruments import CONTINUOUS_RE, is_futures_data_symbol
 from ._date_range import exclusive_utc_end, on_or_before_end
 
 logger = logging.getLogger(__name__)
@@ -61,12 +60,12 @@ _NATIVE_SCHEMA = {
 _RESAMPLE_UNIT = {"H": "h", "MIN": "min"}
 _CALENDAR_RULE = {"W": "W-FRI", "M": "ME"}
 
-# ES.c.0 / NQ.v.0 / CL.n.1 — Databento continuous-contract symbology.
-_CONTINUOUS_RE = re.compile(r"^[A-Z0-9]{1,4}\.[cvn]\.\d+$", re.IGNORECASE)
 
 _OHLCV_AGG = {"Open": "first", "High": "max", "Low": "min", "Close": "last", "Volume": "sum"}
 
 _client_cache: dict[str, object] = {}
+_range_cache: dict[tuple[str, str], tuple[pd.Timestamp, pd.Timestamp]] = {}
+_clamp_warned: set[tuple[str, str]] = set()
 
 
 class DatabentoCostLimitError(RuntimeError):
@@ -79,11 +78,12 @@ class DatabentoAdjustmentError(ValueError):
 
 def is_index_symbol(symbol: str) -> bool:
     s = symbol.upper()
-    return s.startswith("I:") or s.startswith("$I:") or s.startswith("^")
+    # "$" is Norgate's index prefix ($VIX, $SPX); no tradable symbol uses it.
+    return s.startswith(("I:", "$", "^"))
 
 
 def is_continuous_symbol(symbol: str) -> bool:
-    return bool(_CONTINUOUS_RE.match(symbol))
+    return bool(CONTINUOUS_RE.match(symbol))
 
 
 def is_futures_symbol(symbol: str, config: dict) -> bool:
@@ -127,6 +127,38 @@ def _cache_key(symbol: str, req: dict, tf: str) -> tuple[str, str]:
     return f"DATABENTO-{req['dataset']}-{symbol}", f"dbn-{tf}"
 
 
+def _available_range(client, dataset: str, schema: str) -> tuple[pd.Timestamp, pd.Timestamp]:
+    """[start, end) the dataset serves for *schema*, from metadata (free, cached per process)."""
+    key = (dataset, schema)
+    if key not in _range_cache:
+        info = client.metadata.get_dataset_range(dataset)
+        rng = (info.get("schema") or {}).get(schema) or info
+        _range_cache[key] = (pd.Timestamp(rng["start"]), pd.Timestamp(rng["end"]))
+    return _range_cache[key]
+
+
+def _clamp(client, req: dict, symbol: str, start: pd.Timestamp, end: pd.Timestamp):
+    """Clamp the request to the dataset's available range.
+
+    Databento rejects (HTTP 422) any request that starts before a dataset's
+    first day or ends after its last published bar. Unclamped, an engine
+    end_date of today, or a start_date before the dataset existed, returned no
+    data for every symbol (#609 live pass).
+    """
+    avail_start, avail_end = _available_range(client, req["dataset"], req["schema"])
+    if start < avail_start:
+        if (req["dataset"], req["schema"]) not in _clamp_warned:
+            _clamp_warned.add((req["dataset"], req["schema"]))
+            logger.warning(
+                "Databento %s %s starts %s; requests before that are clamped "
+                "(first affected: '%s' from %s).", req["dataset"], req["schema"],
+                avail_start.date(), symbol, start.date())
+        start = avail_start
+    if end > avail_end:
+        end = avail_end
+    return start, end
+
+
 def _get_client(config: dict):
     try:
         import databento as db
@@ -146,10 +178,13 @@ def _resample(df: pd.DataFrame, config: dict) -> pd.DataFrame:
     tf = str(config.get("timeframe", "D")).upper()
     mult = max(1, int(config.get("timeframe_multiplier", 1)))
     if tf in _CALENDAR_RULE:
-        # Weekly / monthly bars close on the right and are labelled with their
-        # LAST day (Friday / month end), so a bar never carries a date earlier
-        # than the close it contains.
-        out = df.resample(_CALENDAR_RULE[tf], label="right", closed="right").agg(_OHLCV_AGG)
+        # Weekly / monthly bars are labelled with the LAST real bar in the
+        # period: never dated before the close they contain (look-ahead), and
+        # never after it, so a partial final period survives the end trim.
+        grouper = pd.Grouper(freq=_CALENDAR_RULE[tf], label="right", closed="right")
+        out = df.groupby(grouper).agg(_OHLCV_AGG)
+        last_bar = df.index.to_series().groupby(grouper).max()
+        out.index = pd.DatetimeIndex(last_bar.reindex(out.index).values, tz="UTC")
         return out.dropna(subset=["Close"])
     if tf in _RESAMPLE_UNIT and mult > 1:
         rule = f"{mult}{_RESAMPLE_UNIT[tf]}"
@@ -204,6 +239,14 @@ def get_price_data(symbol: str, start_date: str, end_date: str | date | None, co
     end = exclusive_utc_end(end_date)
     if end is None:
         end = pd.Timestamp.now(tz="UTC").normalize()
+    try:
+        start, end = _clamp(client, req, symbol, start, end)
+    except Exception as exc:
+        logger.error("Databento range lookup failed for %s: %s", req["dataset"], exc)
+        return None
+    if start >= end:
+        logger.debug("Databento has no %s data for '%s' in the requested window.", req["dataset"], symbol)
+        return None
     query = dict(dataset=req["dataset"], symbols=[symbol], schema=req["schema"],
                  stype_in=req["stype_in"], start=start, end=end)
 
@@ -249,6 +292,10 @@ def get_price_data(symbol: str, start_date: str, end_date: str | date | None, co
                        "(several instruments or publishers); keeping the last.", dupes, symbol)
     df = df[~df.index.duplicated(keep="last")].sort_index()
 
+    # Trim native bars to the inclusive end BEFORE aggregating, so a W/M/N-min
+    # period can never absorb bars past end_date.
+    if end_date is not None:
+        df = df[on_or_before_end(df.index, end_date)]
     df = _resample(df, config)
     if str(config.get("timeframe", "D")).upper() in ("D", "W", "M"):
         df.index = df.index.normalize()

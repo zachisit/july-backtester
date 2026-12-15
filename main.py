@@ -889,6 +889,14 @@ def main():
     # identity_safe_loading / parquet_delisting_dates must be real booleans:
     # "false" is truthy and would switch the mode on (PR #574 audit #10).
     errors.extend(f"  - {e}" for e in validate_boolean_flags(CONFIG))
+    # Databento serves only as-traded equity bars (#609). Without this the
+    # service refused at fetch time, the run logged FATAL and still exited 0.
+    if (str(CONFIG.get("data_provider", "polygon")).lower() == "databento"
+            and CONFIG.get("price_adjustment", "total_return") != "none"):
+        errors.append(
+            f"  - data_provider 'databento' serves unadjusted prices, but price_adjustment is "
+            f"'{CONFIG.get('price_adjustment', 'total_return')}'. Set price_adjustment = \"none\" "
+            f"(no effect on futures; split days show as price jumps on equities).")
 
 
     if errors:

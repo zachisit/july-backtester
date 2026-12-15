@@ -3,10 +3,12 @@
 Both sides are fetched UNADJUSTED (price_adjustment="none") so the comparison
 is like-for-like: Databento has no adjusted series.
 
-    python scripts/databento_compare.py --symbols SPY AAPL MSFT --start 2024-01-02 --end 2024-06-28
+    python scripts/databento_compare.py --allow-spend --symbols SPY AAPL MSFT --start 2024-07-02 --end 2024-12-31
 
-Needs DATABENTO_API_KEY and POLYGON_API_KEY. Each Databento request is
-cost-checked and capped by --max-cost (default $0.50).
+THIS SPENDS MONEY: Databento bills per byte (or draws down account credit).
+It refuses to run without --allow-spend. Needs DATABENTO_API_KEY and
+POLYGON_API_KEY. Each Databento request is cost-checked and capped by
+--max-cost (default $0.50).
 """
 
 from __future__ import annotations
@@ -61,10 +63,14 @@ def compare(symbol: str, start: str, end: str, max_cost: float) -> dict:
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--symbols", nargs="+", default=["SPY", "AAPL", "MSFT", "NVDA", "QQQ"])
-    ap.add_argument("--start", default="2024-01-02")
-    ap.add_argument("--end", default="2024-06-28")
+    ap.add_argument("--start", default="2024-07-02")  # EQUS.SUMMARY begins 2024-07-02
+    ap.add_argument("--end", default="2024-12-31")
     ap.add_argument("--max-cost", type=float, default=0.50)
+    ap.add_argument("--allow-spend", action="store_true",
+                    help="required: acknowledges this makes billable Databento requests")
     args = ap.parse_args()
+    if not args.allow_spend:
+        ap.error("this makes billable Databento requests; re-run with --allow-spend to proceed")
     rows = [compare(s, args.start, args.end, args.max_cost) for s in args.symbols]
     print(pd.DataFrame(rows).to_string(index=False))
 
