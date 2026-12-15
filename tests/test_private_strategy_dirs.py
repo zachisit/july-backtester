@@ -32,10 +32,21 @@ private_repos = _load_script("private_repos")
 @pytest.fixture(autouse=True)
 def _isolated(monkeypatch):
     """STRATEGY_PATHS empty (an empty environment value also hides any real
-    ``.env``), and sys.path / sys.modules / the registry restored after."""
+    ``.env``), and sys.path / sys.modules / the registry restored after.
+
+    Real clones in ``custom_strategies/private*`` are hidden too. A test that
+    loaded them earlier leaves ``custom_strategies/`` on sys.path, and a clone
+    that imports its own package leaves it in sys.modules. Either way
+    ``private`` is already an importable name, so the shadowing guard would
+    skip this file's temporary ``private`` folders (#588 review).
+    """
     monkeypatch.setenv(PRIVATE_DIRS_ENV, "")
     path, modules = list(sys.path), set(sys.modules)
     reg = dict(registry._REGISTRY)
+    clones_parent = os.path.normcase(os.path.join(ROOT, "custom_strategies"))
+    sys.path[:] = [p for p in sys.path if os.path.normcase(p) != clones_parent]
+    for name in [m for m in sys.modules if m.startswith("private") and "." not in m]:
+        monkeypatch.delitem(sys.modules, name)
     yield
     sys.path[:] = path
     for name in set(sys.modules) - modules:
