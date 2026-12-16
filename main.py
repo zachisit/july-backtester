@@ -896,7 +896,8 @@ def main():
         errors.append(
             f"  - data_provider 'databento' serves unadjusted prices, but price_adjustment is "
             f"'{CONFIG.get('price_adjustment', 'total_return')}'. Set price_adjustment = \"none\" "
-            f"(no effect on futures; split days show as price jumps on equities).")
+            f"(no effect on futures; split days show as price jumps on equities), "
+            f"or add --set price_adjustment=none on the command line.")
 
 
     if errors:

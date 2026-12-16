@@ -519,6 +519,8 @@ Under `data_provider = "parquet"`, an index-prefixed request (`I:VIX`, `$I:VIX`,
 - **Cache**: `helpers/caching` under `DATABENTO-{dataset}-{symbol}` / `dbn-{tf}`, so it can't collide with Polygon's key for the same ticker. Cache hits skip the cost check and the network.
 - **Survivorship**: no delisting data (warns like yahoo/csv).
 - **Tests**: `tests/test_databento_service.py` drives the real `DBNStore.to_df` decode path from a genuine DBN fixture (`tests/fixtures/databento_spy_ohlcv1d.dbn`) with only the client faked. `tests/test_databento_live.py` **spends money** and runs only with `DATABENTO_LIVE=1` *and* a key (a key in `.env` alone never triggers it). Cross-provider check: `scripts/databento_compare.py --allow-spend` (refuses without the flag).
+- **New-user path**: `python main.py --init` offers `databento` (writes `DATABENTO_API_KEY` via `init_wizard._append_env_key`, sets `price_adjustment: "none"`, defaults start to 2024-07-02; tests in `tests/test_init_wizard_databento.py`). `examples/configs/config_databento.py` is a ready-to-run basket. The CLI-only route is `--provider databento --set price_adjustment=none`, and the S2 error suggests it. README has a full "Databento" section.
+- **E2E**: `tests/test_databento_e2e.py` runs a full `main.py` backtest in a subprocess against `tests/_databento_fake.py`, an offline client serving genuine DBN bytes and logging every call. It redirects the price cache to tmp; without that, fake bars would poison `data_cache/` under real keys. It also runs the shipped example config as-is.
 - **Spend policy**: no paid Databento calls without Zach's explicit OK. Metadata calls (`get_cost`, `get_dataset_range`, `list_schemas`) are free; `timeseries.get_range` bills.
 
 ### Wiring

@@ -465,6 +465,23 @@ class TestMainKeyGuard:
         assert "serves unadjusted prices" in r.stdout
         assert "[DRY RUN]" not in r.stdout + r.stderr
 
+    def test_cli_only_setup_reaches_dry_run(self, tmp_path):
+        # A new user with an untouched config.py: everything from the command line.
+        from tests import _wrapper_harness as harness
+        r = harness.run_wrapper(
+            tmp_path, {}, ("--provider", "databento", "--set", "price_adjustment=none", "--dry-run"),
+            env={"DATABENTO_API_KEY": "db-test-key", "POLYGON_API_KEY": ""})
+        assert r.returncode == 0, r.stdout + r.stderr
+        assert "[DRY RUN]" in r.stderr and "databento" in r.stderr
+
+    def test_cli_provider_without_adjustment_explains_fix(self, tmp_path):
+        from tests import _wrapper_harness as harness
+        r = harness.run_wrapper(
+            tmp_path, {}, ("--provider", "databento", "--dry-run"),
+            env={"DATABENTO_API_KEY": "db-test-key", "POLYGON_API_KEY": ""})
+        assert r.returncode == 1
+        assert "--set price_adjustment=none" in r.stdout
+
     def test_key_present_reaches_dry_run(self, tmp_path):
         # Also proves the Polygon guard does not fire for a Databento user.
         r = self._run(tmp_path, "db-test-key")

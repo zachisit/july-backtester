@@ -106,6 +106,38 @@ def _confirm(prompt: str) -> bool:
 # Config builder
 # ---------------------------------------------------------------------------
 
+# Providers whose API key the wizard offers to write to .env.
+PROVIDER_API_KEYS = {
+    # provider: (env var, name in the explanation, name in the input prompt)
+    "polygon": ("POLYGON_API_KEY", "Polygon.io", "Polygon"),
+    "databento": ("DATABENTO_API_KEY", "Databento", "Databento"),
+}
+
+# Databento's official consolidated daily equity bars (EQUS.SUMMARY) begin here;
+# earlier start dates are clamped by the provider (#609).
+DATABENTO_DAILY_START = "2024-07-02"
+
+
+def _price_adjustment_for(provider: str) -> str:
+    """Databento serves unadjusted bars only; main.py refuses anything else."""
+    return "none" if provider == "databento" else "total_return"
+
+
+def _append_env_key(env_path: Path, name: str, value: str) -> bool:
+    """Append ``NAME=value`` to *env_path* unless NAME is already set.
+
+    Returns True when written, False when an entry for NAME already exists.
+    """
+    existing = env_path.read_text(encoding="utf-8") if env_path.exists() else ""
+    if any(line.strip().startswith(f"{name}=") for line in existing.splitlines()):
+        return False
+    with env_path.open("a", encoding="utf-8") as fh:
+        if existing and not existing.endswith("\n"):
+            fh.write("\n")
+        fh.write(f"{name}={value}\n")
+    return True
+
+
 def _build_config(
     provider: str,
     capital: float,
@@ -119,7 +151,7 @@ def _build_config(
 
     Parameters
     ----------
-    provider             : one of 'yahoo', 'csv', 'polygon', 'norgate'
+    provider             : one of 'yahoo', 'csv', 'polygon', 'norgate', 'databento'
     capital              : initial capital as a float
     start                : start_date string e.g. '2010-01-01'
     end_expr             : Python expression for end_date, e.g.
@@ -145,6 +177,15 @@ def _build_config(
         if provider == "polygon"
         else ""
     )
+    if provider == "databento":
+        polygon_note = (
+            '    # Set DATABENTO_API_KEY in your .env file (see .env.example).\n'
+            '    # Databento bars are unadjusted, so price_adjustment must be "none";\n'
+            f'    # official daily stock bars start {DATABENTO_DAILY_START}. Index tickers\n'
+            '    # (I:VIX, I:TNX) are not served. Each request is priced first and\n'
+            '    # refused above databento_max_cost_usd.\n'
+            '    "databento_max_cost_usd": 5.0,\n'
+        )
 
     # Template string starts at column 0 so textwrap.dedent is not needed
     # and ast.parse() always succeeds on the output.
@@ -158,7 +199,7 @@ f'CONFIG = {{\n'
 f'    # ============================================================\n'
 f'    # SECTION 1: DATA PROVIDER\n'
 f'    # ============================================================\n'
-f'    # Options: "polygon", "norgate", "yahoo", "csv", "parquet"\n'
+f'    # Options: "polygon", "norgate", "yahoo", "csv", "parquet", "databento"\n'
 f'    "data_provider": "{provider}",\n'
 f'{polygon_note}'
 f'\n'
@@ -182,7 +223,7 @@ f'\n'
 f'    # ============================================================\n'
 f'    # SECTION 4: PRICE ADJUSTMENT & BENCHMARKS\n'
 f'    # ============================================================\n'
-f'    "price_adjustment": "total_return",\n'
+f'    "price_adjustment": "{_price_adjustment_for(provider)}",\n'
 f'    "benchmark_symbol": "SPY",\n'
 f'\n'
 f'    # ============================================================\n'
@@ -309,6 +350,17 @@ def _patch_existing_config(
         text = new_text
         changes.append(f'data_provider → "{provider}"')
 
+    # --- price_adjustment (Databento only serves unadjusted bars) ---
+    if provider == "databento":
+        new_text, n = re.subn(
+            r'("price_adjustment"\s*:\s*)"[^"]*"',
+            r'\1"none"',
+            text,
+        )
+        if n:
+            text = new_text
+            changes.append('price_adjustment → "none" (Databento bars are unadjusted)')
+
     # --- initial_capital ---
     new_text, n = re.subn(
         r'("initial_capital"\s*:\s*)[\d.]+',
@@ -367,19 +419,23 @@ def run_init_wizard() -> None:
       Available providers:
         yahoo    — free, no API key needed (default)
         csv      — load OHLCV CSV files from a local folder
-        polygon  — Polygon.io REST API (free tier available)
-        norgate  — Norgate Data subscription required
+        polygon   — Polygon.io REST API (free tier available)
+        norgate   — Norgate Data subscription required
+        databento — Databento API, pay per use (unadjusted bars; daily stocks from 2024-07-02)
     """))
 
-    provider = _ask("Which provider?", choices=["yahoo", "csv", "polygon", "norgate"], default="yahoo")
+    provider = _ask("Which provider?", choices=["yahoo", "csv", "polygon", "norgate", "databento"],
+                    default="yahoo")
 
-    polygon_api_key = ""
-    if provider == "polygon":
+    api_key = ""
+    api_key_name = ""
+    if provider in PROVIDER_API_KEYS:
+        api_key_name, vendor, prompt_name = PROVIDER_API_KEYS[provider]
         print()
-        print("  Your Polygon.io API key will be written to .env (POLYGON_API_KEY=...).")
+        print(f"  Your {vendor} API key will be written to .env ({api_key_name}=...).")
         print("  Press Enter to skip (you can add it manually later).")
         try:
-            polygon_api_key = input("  Polygon API key: ").strip()
+            api_key = input(f"  {prompt_name} API key: ").strip()
         except (EOFError, KeyboardInterrupt):
             print()
             sys.exit(0)
@@ -402,7 +458,11 @@ def run_init_wizard() -> None:
 
     # start_date
     while True:
-        start_date = _ask("Start date (YYYY-MM-DD)", default="2010-01-01")
+        if provider == "databento":
+            print(f"  Databento's official daily stock bars start {DATABENTO_DAILY_START}; "
+                  f"earlier dates are moved forward.")
+        start_default = DATABENTO_DAILY_START if provider == "databento" else "2010-01-01"
+        start_date = _ask("Start date (YYYY-MM-DD)", default=start_default)
         try:
             datetime.strptime(start_date, "%Y-%m-%d")
             break
@@ -461,8 +521,8 @@ def run_init_wizard() -> None:
         print(yellow("  (existing file — wizard values will be patched in-place)"))
     else:
         print()
-    if polygon_api_key:
-        print(f"    {green(str(project_root / '.env'))}  (POLYGON_API_KEY)")
+    if api_key:
+        print(f"    {green(str(project_root / '.env'))}  ({api_key_name})")
 
     print()
     if not _confirm("Proceed and write files?"):
@@ -485,19 +545,13 @@ def run_init_wizard() -> None:
         config_path.write_text(config_text, encoding="utf-8")
         print(green(f"\n  Written: {config_path}"))
 
-    # Write .env if polygon key supplied
-    if polygon_api_key:
+    # Write .env if an API key was supplied
+    if api_key:
         env_path = project_root / ".env"
-        marker = "POLYGON_API_KEY="
-        existing = env_path.read_text(encoding="utf-8") if env_path.exists() else ""
-        if marker not in existing:
-            with env_path.open("a", encoding="utf-8") as fh:
-                if existing and not existing.endswith("\n"):
-                    fh.write("\n")
-                fh.write(f"POLYGON_API_KEY={polygon_api_key}\n")
-            print(green(f"  Written: {env_path}  (POLYGON_API_KEY appended)"))
+        if _append_env_key(env_path, api_key_name, api_key):
+            print(green(f"  Written: {env_path}  ({api_key_name} appended)"))
         else:
-            print(yellow(f"  Skipped: {env_path}  (POLYGON_API_KEY already present)"))
+            print(yellow(f"  Skipped: {env_path}  ({api_key_name} already present)"))
 
     # Next steps
     print()

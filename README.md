@@ -28,10 +28,11 @@ source venv/bin/activate   # Windows: venv\Scripts\activate.bat
 pip install -r requirements.txt
 ```
 
-For Polygon data, add your API key to `.env` (copy `.env.example` to get started):
+For Polygon or Databento data, add your API key to `.env` (copy `.env.example` to get started):
 
 ```env
 POLYGON_API_KEY=your_key_here
+DATABENTO_API_KEY=your_key_here   # only if you use data_provider = "databento" (see Databento below)
 ```
 
 **For interns with private strategies**: After cloning, initialize the private strategies submodule:
@@ -53,6 +54,8 @@ graph TD
     B --> C[pip install -r requirements.txt]
     C --> D{Choose Data Provider}
     D -->|Polygon.io| E[Add POLYGON_API_KEY to .env file]
+    D -->|Databento| E2[Add DATABENTO_API_KEY to .env file]
+    E2 --> G
     D -->|Yahoo / Norgate / CSV / Parquet| F[No API Key Needed]
     E --> G[Run Setup Wizard: python main.py --init]
     F --> G
@@ -68,7 +71,7 @@ python main.py --init
 ```mermaid
 graph TD
     A[Run Setup Wizard: python main.py --init] --> B{Select Data Provider}
-    B -->|Polygon.io| C[Enter API Key]
+    B -->|Polygon.io / Databento| C[Enter API Key]
     B -->|Yahoo / Norgate / CSV / Parquet| D[No API Key Needed]
     C --> E[Configure Account]
     D --> E
@@ -242,6 +245,115 @@ starts in 2023.
 
 See [docs/TARGET_WEIGHT_PORTFOLIOS.md](docs/TARGET_WEIGHT_PORTFOLIOS.md).
 
+## Databento
+
+[Databento](https://databento.com) is a pay-per-use market data API. The
+`databento` provider fetches US equities and CME futures bars from its
+historical API.
+
+### Hooking it up
+
+1. **Create a Databento account** and copy an API key from the portal's
+   *API keys* page. Keys start with `db-`. New accounts come with free credit.
+2. **Install the client.** It's pinned in `requirements.txt`:
+
+   ```bash
+   pip install -r requirements.txt     # or: pip install databento==0.93.0
+   ```
+
+3. **Add the key to `.env`** in the project root (never commit it):
+
+   ```env
+   DATABENTO_API_KEY=db-xxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+   ```
+
+4. **Point the backtester at Databento.** Any one of these works:
+
+   - **Setup wizard:** `python main.py --init`, then choose `databento`. It
+     writes the key to `.env`, sets `price_adjustment: "none"`, and defaults
+     the start date to 2024-07-02.
+   - **Example config:** `cp examples/configs/config_databento.py config.py`
+     gives a ready-to-run 5-stock basket.
+   - **Edit `config.py`:**
+
+     ```python
+     "data_provider": "databento",
+     "price_adjustment": "none",          # required, see below
+     "start_date": "2024-07-02",
+     ```
+
+   - **Command line only**, with no config edits:
+
+     ```bash
+     python main.py --provider databento --set price_adjustment=none --start 2024-07-02
+     ```
+
+5. **Check the setup without fetching anything**, then run:
+
+   ```bash
+   python main.py --dry-run
+   python main.py
+   ```
+
+### Configuration
+
+| Key | Default | What it does |
+|---|---|---|
+| `data_provider` | — | `"databento"` |
+| `price_adjustment` | `"total_return"` | **Must be `"none"`.** Databento bars are as traded; the run stops at startup otherwise |
+| `databento_max_cost_usd` | `5.0` | Every request is priced first (a free call). Any single request priced above this is refused before downloading |
+| `databento_api_secret_name` | `"DATABENTO_API_KEY"` | Name of the `.env` / environment variable holding the key |
+| `databento_dataset` | `None` | Equity dataset override. `None` = `EQUS.SUMMARY` for daily/weekly/monthly, `XNAS.ITCH` for hourly/minute |
+| `databento_futures_dataset` | `"GLBX.MDP3"` | Futures dataset (CME Globex) |
+
+### Symbols
+
+| Kind | Example | Notes |
+|---|---|---|
+| US stocks / ETFs | `AAPL`, `SPY` | Plain tickers |
+| Continuous futures | `ES.c.0`, `NQ.v.0`, `CL.n.1` | Databento continuous symbology (calendar / volume / open-interest roll). Case-sensitive. Sized with the root's point value (ES = $50/pt). **Not back-adjusted:** rolls show as price gaps |
+| Futures contract months | `ESH7`, `MNQZ6` | A single contract |
+| Index tickers | `I:VIX`, `I:TNX`, `$SPX` | **Not available.** Return no data with a warning; strategies that depend on them are skipped. Leave them out of `comparison_tickers` |
+
+### Limits to know before you rely on it
+
+- **Unadjusted prices.** Splits and dividends aren't applied, so a split shows
+  up as a one-day price jump that strategies may trade on. Use Polygon, Norgate
+  or Yahoo when you need adjusted history.
+- **Daily stock history starts 2024-07-02.** That's when Databento's official
+  consolidated daily bars (`EQUS.SUMMARY`) begin. Over the second half of 2024
+  they matched Polygon's unadjusted closes and volume exactly. Earlier start
+  dates are moved forward to 2024-07-02 with one warning, so set
+  `pit_warmup_days: 0` or expect warm-up indicators to start late. The datasets
+  with longer history serve UTC-day bars that include after-hours trading
+  (closes off by 8–36 bp, single-exchange volume), so the provider doesn't use
+  them for daily bars.
+- **Intraday stock bars** (`timeframe: "H"` / `"MIN"`) come from `XNAS.ITCH`
+  (from 2018-05). They include extended hours, and volume is Nasdaq-only, which
+  makes ADV-based liquidity caps (`max_pct_adv`) stricter.
+- **Futures daily bars** are UTC days, not CME sessions, and haven't been
+  validated against another source yet. Treat futures daily results as
+  provisional.
+- **No delisting data**, so survivorship-bias handling is off (same as Yahoo/CSV).
+
+### Cost and caching
+
+Databento bills by data volume. Daily bars are very cheap: the full
+`EQUS.SUMMARY` history (2024-07 to today) priced at about $0.001 per stock. Minute bars cost roughly $0.13 per stock-year for stocks
+and about $1.30 per year for ES. Each request is cost-checked against
+`databento_max_cost_usd` before anything downloads. Results are cached in
+`data_cache/` for 24 hours, and a cached run makes no API calls and costs
+nothing.
+
+### Tests
+
+`tests/test_databento_service.py` and `tests/test_databento_e2e.py` run
+offline. The e2e test runs a full `main.py` backtest against a fake Databento
+client that serves genuine Databento-format bars. `tests/test_databento_live.py`
+calls the real API and **costs money**, so it only runs when you set both
+`DATABENTO_LIVE=1` and `DATABENTO_API_KEY`. `scripts/databento_compare.py`
+(also paid; it requires `--allow-spend`) compares Databento bars with Polygon's.
+
 ## Norgate Data
 
 If you have a Norgate license you can query Norgate live on every run, or point the
@@ -251,7 +363,6 @@ Parquet provider at a directory you exported yourself.
 |---|---|---|
 | `data_provider: "norgate"` | Calls the Norgate API live on every run | Norgate license + NDU running |
 | `data_provider: "parquet"` | Reads local `{SYMBOL}.parquet` files from a directory you supply | Nothing — no license, no API key |
-| `data_provider: "databento"` | Databento historical API: US equities and CME futures (`ES.c.0`). Bars are **unadjusted**, so set `price_adjustment: "none"`. Official daily stock bars only go back to **2024-07-02**; earlier start dates are clamped with a warning. No index data (VIX/TNX). Each request is priced first and refused above `databento_max_cost_usd` (default $5) | `DATABENTO_API_KEY` in `.env`; `pip install databento` |
 
 ### Parquet provider
 
@@ -541,6 +652,9 @@ python main.py --noise 0.01 --mc-sampling block --mc-sims 2000
 
 # Override keys not covered by a named flag
 python main.py --set rolling_sharpe_window=252 --set htb_rate_annual=0.15
+
+# Databento (needs DATABENTO_API_KEY in .env; bars are unadjusted)
+python main.py --provider databento --set price_adjustment=none --start 2024-07-02 --symbols AAPL MSFT
 ```
 
 ---
