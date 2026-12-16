@@ -195,7 +195,9 @@ def _clamp(client, req: dict, symbol: str, start: pd.Timestamp, end: pd.Timestam
     """
     avail_start, avail_end = _available_range(client, req["dataset"], req["schema"])
     if start < avail_start:
-        if (req["dataset"], req["schema"]) not in _clamp_warned:
+        # A window that ends before the dataset starts isn't clamped, it's empty;
+        # get_price_data says so instead (one clear warning, not two contradicting).
+        if end > avail_start and (req["dataset"], req["schema"]) not in _clamp_warned:
             _clamp_warned.add((req["dataset"], req["schema"]))
             logger.warning(
                 "Databento %s %s starts %s; requests before that are clamped "

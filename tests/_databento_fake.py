@@ -73,6 +73,15 @@ def _dbn_store(symbol: str, start, end, schema: str, dataset: str):
     return db.DBNStore.from_bytes(bytes(buf))
 
 
+def _check_range(kw) -> None:
+    """422 like the real API when a request isn't clamped to the dataset's range."""
+    start, end = pd.Timestamp(kw["start"]), pd.Timestamp(kw["end"])
+    if start < pd.Timestamp(AVAILABLE_START[kw["dataset"]]):
+        raise RuntimeError(f"422 data_start_before_available_start: {start}")
+    if end > pd.Timestamp(AVAILABLE_END):
+        raise RuntimeError(f"422 data_end_after_available_end: {end}")
+
+
 class _Metadata:
     def get_dataset_range(self, dataset):
         _log("get_dataset_range", dataset=dataset)
@@ -82,15 +91,14 @@ class _Metadata:
     def get_cost(self, **kw):
         _log("get_cost", **kw)
         # The real API also 422s here; the service must have clamped first.
-        start = pd.Timestamp(kw["start"])
-        if start < pd.Timestamp(AVAILABLE_START[kw["dataset"]]):
-            raise RuntimeError(f"422 data_start_before_available_start: {start}")
+        _check_range(kw)
         return float(os.environ.get("DATABENTO_FAKE_COST", "0.01"))
 
 
 class _Timeseries:
     def get_range(self, **kw):
         _log("get_range", **kw)
+        _check_range(kw)
         (symbol,) = kw["symbols"]
         return _dbn_store(symbol, kw["start"], kw["end"], kw["schema"], kw["dataset"])
 

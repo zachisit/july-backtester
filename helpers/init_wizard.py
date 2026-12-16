@@ -138,8 +138,7 @@ def _comparison_tickers_block(provider: str) -> str:
 
 _INDEX_ENTRY_RE = re.compile(r'\n[ \t]*\{\s*"symbol"\s*:\s*"(?:I:|\$|\^)[^"]*"[^{}]*\},?[^\n]*')
 _COMPARISON_BLOCK_RE = re.compile(r'("comparison_tickers"\s*:\s*\[)(.*?)(\n[ \t]*\])', re.DOTALL)
-_DEFAULT_INDEX_ENTRIES = ('\n        {"symbol": "I:VIX", "role": "dependency"},'
-                          '\n        {"symbol": "I:TNX", "role": "dependency"},')
+_DEFAULT_INDEX_SYMBOLS = ("I:VIX", "I:TNX")
 
 
 def _patch_index_tickers(text: str, provider: str, previous_provider: str) -> tuple[str, str | None]:
@@ -157,9 +156,15 @@ def _patch_index_tickers(text: str, provider: str, previous_provider: str) -> tu
         if new_body == body:
             return text, None
         change = "comparison_tickers → index tickers removed (Databento serves no index data)"
-    elif previous_provider == "databento" and '"I:VIX"' not in body:
-        new_body = body.rstrip() + _DEFAULT_INDEX_ENTRIES
-        change = "comparison_tickers → I:VIX / I:TNX restored (after leaving Databento)"
+    elif previous_provider == "databento":
+        missing = [s for s in _DEFAULT_INDEX_SYMBOLS if f'"{s}"' not in body]
+        if not missing:
+            return text, None
+        new_body = body.rstrip()
+        if new_body and not new_body.endswith((",", "[")):
+            new_body += ","
+        new_body += "".join(f'\n        {{"symbol": "{s}", "role": "dependency"}},' for s in missing)
+        change = f"comparison_tickers → {' / '.join(missing)} restored (after leaving Databento)"
     else:
         return text, None
     return text[:m.start(2)] + new_body + text[m.end(2):], change

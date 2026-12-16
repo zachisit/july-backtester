@@ -415,6 +415,7 @@ class TestClamp:
             c.timeseries.get_range.assert_not_called()
         assert caplog.text.count("has no data in the requested window") == 1
         assert "2024-07-02" in caplog.text
+        assert "clamped" not in caplog.text  # review #4: not two contradicting warnings
 
     def test_range_lookup_cached_per_dataset_schema(self):
         c = _fake_client()

@@ -106,6 +106,22 @@ class TestPatchExistingConfig:
         assert [t["symbol"] for t in cfg["comparison_tickers"]] == ["SPY", "QQQ", "I:VIX", "I:TNX"]
         assert (cfg["price_adjustment"], cfg["pit_warmup_days"]) == ("total_return", 400)
 
+    def test_restore_without_trailing_comma_stays_valid_python(self):
+        # Review #4: appending after a comma-less last entry wrote a syntax error.
+        from helpers.init_wizard import _patch_index_tickers
+        text = ('CONFIG = {\n    "comparison_tickers": [\n        {"symbol": "SPY", "role": "both"},\n'
+                '        {"symbol": "QQQ", "role": "benchmark"}\n    ],\n}\n')
+        out, change = _patch_index_tickers(text, "yahoo", "databento")
+        assert [t["symbol"] for t in _config_dict(out)["comparison_tickers"]] == ["SPY", "QQQ", "I:VIX", "I:TNX"]
+
+    def test_restore_adds_only_missing_index_tickers(self):
+        from helpers.init_wizard import _patch_index_tickers
+        text = ('CONFIG = {\n    "comparison_tickers": [\n        {"symbol": "SPY", "role": "both"},\n'
+                '        {"symbol": "I:TNX", "role": "dependency"},\n    ],\n}\n')
+        out, change = _patch_index_tickers(text, "yahoo", "databento")
+        assert [t["symbol"] for t in _config_dict(out)["comparison_tickers"]] == ["SPY", "I:TNX", "I:VIX"]
+        assert change == "comparison_tickers → I:VIX restored (after leaving Databento)"
+
     def test_index_tickers_untouched_for_other_providers(self, tmp_path):
         path = tmp_path / "config.py"
         path.write_text('CONFIG = {\n    "data_provider": "polygon",\n    "comparison_tickers": [\n'

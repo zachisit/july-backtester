@@ -290,10 +290,12 @@ historical API.
      python main.py --provider databento --set price_adjustment=none --start 2024-07-02
      ```
 
-     The default `config.py` still lists the `I:VIX` / `I:TNX` index tickers
-     and a 400-day indicator warm-up. Databento skips the index tickers with a
-     warning (strategies that need VIX are skipped), and the warm-up start is
-     moved forward. Both are harmless. The wizard and the example config avoid them.
+   With the last two routes, the default `config.py` still lists the `I:VIX` /
+   `I:TNX` index tickers and a 400-day indicator warm-up. Databento skips the
+   index tickers with a warning (strategies that need VIX are skipped) and moves
+   the warm-up start forward. Both are harmless; remove the `I:` entries from
+   `comparison_tickers` and set `pit_warmup_days: 0` to silence them. The wizard
+   and the example config already do this.
 
 5. **Check the setup without fetching anything**, then run:
 

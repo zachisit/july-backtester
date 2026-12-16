@@ -71,8 +71,10 @@ def equity_run(tmp_path_factory):
         "price_adjustment": "none",
         # Before EQUS.SUMMARY's 2024-07-02 start, with the default 400-day
         # warm-up: the run must clamp forward rather than 422 into empty data.
+        # Through TODAY, like a normal run: the request must be capped at the
+        # last published bar, or the fake (like the API) rejects it.
         "start_date": "2024-01-02",
-        "end_date": "2026-11-30",
+        "end_date": pd.Timestamp.now(tz="UTC").strftime("%Y-%m-%d"),
         "portfolios": {"Databento E2E": ["AAPL", "MSFT", "NVDA"]},
         "strategies": ["SMA Crossover (20d/50d)", "EMA Crossover w/ VIX-Only Filter"],
         "comparison_tickers": [
