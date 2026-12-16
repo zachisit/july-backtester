@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 import ast
 from pathlib import Path
 from unittest.mock import patch
@@ -103,7 +105,7 @@ class TestPatchExistingConfig:
         path.write_text(text, encoding="utf-8")
         back, _ = _patch_existing_config(path, "polygon", 1.0, "2010-01-01", "single", ["SPY"])
         cfg = _config_dict(back)
-        assert [t["symbol"] for t in cfg["comparison_tickers"]] == ["SPY", "QQQ", "I:VIX", "I:TNX"]
+        assert [t["symbol"] for t in cfg["comparison_tickers"]] == ["I:VIX", "I:TNX", "SPY", "QQQ"]
         assert (cfg["price_adjustment"], cfg["pit_warmup_days"]) == ("total_return", 400)
 
     def test_restore_without_trailing_comma_stays_valid_python(self):
@@ -112,15 +114,63 @@ class TestPatchExistingConfig:
         text = ('CONFIG = {\n    "comparison_tickers": [\n        {"symbol": "SPY", "role": "both"},\n'
                 '        {"symbol": "QQQ", "role": "benchmark"}\n    ],\n}\n')
         out, change = _patch_index_tickers(text, "yahoo", "databento")
-        assert [t["symbol"] for t in _config_dict(out)["comparison_tickers"]] == ["SPY", "QQQ", "I:VIX", "I:TNX"]
+        assert [t["symbol"] for t in _config_dict(out)["comparison_tickers"]] == ["I:VIX", "I:TNX", "SPY", "QQQ"]
 
     def test_restore_adds_only_missing_index_tickers(self):
         from helpers.init_wizard import _patch_index_tickers
         text = ('CONFIG = {\n    "comparison_tickers": [\n        {"symbol": "SPY", "role": "both"},\n'
                 '        {"symbol": "I:TNX", "role": "dependency"},\n    ],\n}\n')
         out, change = _patch_index_tickers(text, "yahoo", "databento")
-        assert [t["symbol"] for t in _config_dict(out)["comparison_tickers"]] == ["SPY", "I:TNX", "I:VIX"]
+        assert [t["symbol"] for t in _config_dict(out)["comparison_tickers"]] == ["I:VIX", "SPY", "I:TNX"]
         assert change == "comparison_tickers → I:VIX restored (after leaving Databento)"
+
+    @pytest.mark.parametrize("layout", [
+        # review #5: trailing comment hid the missing comma
+        '        {"symbol": "SPY", "role": "both"},\n        {"symbol": "QQQ", "role": "benchmark"}  # bench\n',
+        # comment line after a comma-less entry
+        '        {"symbol": "SPY", "role": "both"}\n        # old stuff\n',
+        # comment containing brackets
+        '        {"symbol": "SPY", "role": "both"},  # see [notes] ]\n',
+    ])
+    def test_restore_survives_comments(self, layout):
+        from helpers.init_wizard import _patch_index_tickers
+        text = 'CONFIG = {\n    "comparison_tickers": [\n' + layout + '    ],\n    "other": [\n        1,\n    ],\n}\n'
+        out, change = _patch_index_tickers(text, "yahoo", "databento")
+        cfg = _config_dict(out)
+        assert {"I:VIX", "I:TNX"} <= {t["symbol"] for t in cfg["comparison_tickers"]}
+        assert cfg["other"] == [1]
+
+    def test_one_line_list_is_patched_in_place(self):
+        # review #5: a one-line list let the match run on into the next list.
+        from helpers.init_wizard import _patch_index_tickers
+        text = ('CONFIG = {\n    "comparison_tickers": [{"symbol": "SPY", "role": "both"}, '
+                '{"symbol": "I:VIX", "role": "dependency"}],\n    "other": [\n        1,\n    ],\n}\n')
+        out, _ = _patch_index_tickers(text, "databento", "polygon")
+        cfg = _config_dict(out)
+        assert [t["symbol"] for t in cfg["comparison_tickers"]] == ["SPY"] and cfg["other"] == [1]
+        back, _ = _patch_index_tickers(out, "yahoo", "databento")
+        cfg = _config_dict(back)
+        assert sorted(t["symbol"] for t in cfg["comparison_tickers"]) == ["I:TNX", "I:VIX", "SPY"]
+        assert cfg["other"] == [1]
+
+    def test_removal_ignores_brackets_in_comments(self):
+        from helpers.init_wizard import _patch_index_tickers
+        text = ('CONFIG = {\n    "comparison_tickers": [\n        {"symbol": "SPY", "role": "both"},  # see [a] ]\n'
+                '        {"symbol": "I:VIX", "role": "dependency"},\n    ],\n}\n')
+        out, change = _patch_index_tickers(text, "databento", "polygon")
+        assert [t["symbol"] for t in _config_dict(out)["comparison_tickers"]] == ["SPY"] and change
+
+    def test_edit_that_misses_is_not_reported(self):
+        # An entry the pattern can't remove (nested dict) must not be claimed as removed.
+        from helpers.init_wizard import _patch_index_tickers
+        text = ('CONFIG = {\n    "comparison_tickers": [\n        {"symbol": "SPY", "role": "both"},\n'
+                '        {"symbol": "I:VIX", "role": "dependency", "meta": {"a": 1}},\n    ],\n}\n')
+        assert _patch_index_tickers(text, "databento", "polygon") == (text, None)
+
+    def test_unpatchable_layout_is_left_unchanged(self):
+        from helpers.init_wizard import _patch_index_tickers
+        text = 'CONFIG = {\n    "comparison_tickers": TICKERS,\n}\n'
+        assert _patch_index_tickers(text, "yahoo", "databento") == (text, None)
 
     def test_index_tickers_untouched_for_other_providers(self, tmp_path):
         path = tmp_path / "config.py"

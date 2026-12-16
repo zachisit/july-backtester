@@ -136,9 +136,64 @@ def _comparison_tickers_block(provider: str) -> str:
     return '    "comparison_tickers": [\n' + "\n".join(rows) + '\n    ],\n'
 
 
-_INDEX_ENTRY_RE = re.compile(r'\n[ \t]*\{\s*"symbol"\s*:\s*"(?:I:|\$|\^)[^"]*"[^{}]*\},?[^\n]*')
-_COMPARISON_BLOCK_RE = re.compile(r'("comparison_tickers"\s*:\s*\[)(.*?)(\n[ \t]*\])', re.DOTALL)
+_COMPARISON_KEY_RE = re.compile(r'["\']comparison_tickers["\']\s*:\s*\[')
+_INDEX_ENTRY_RE = re.compile(
+    r'\{\s*["\']symbol["\']\s*:\s*["\'](?:I:|\$|\^)[^"\']*["\'][^{}]*\}\s*,?[ \t]*(?:#[^\n]*)?')
 _DEFAULT_INDEX_SYMBOLS = ("I:VIX", "I:TNX")
+
+
+def _is_index_symbol(symbol) -> bool:
+    return isinstance(symbol, str) and symbol.upper().startswith(("I:", "$", "^"))
+
+
+def _comparison_list_span(text: str) -> tuple[int, int] | None:
+    """(start, end) of the comparison_tickers list's contents, between its own brackets.
+
+    Scans for the matching ']' while skipping strings and comments, so a one-line
+    list or a comment containing brackets can't end the match in the wrong place.
+    """
+    m = _COMPARISON_KEY_RE.search(text)
+    if not m:
+        return None
+    depth, i, n = 1, m.end(), len(text)
+    while i < n:
+        c = text[i]
+        if c == "#":
+            nl = text.find("\n", i)
+            i = n if nl == -1 else nl
+            continue
+        if c in "\"'":
+            j = i + 1
+            while j < n and text[j] != c:
+                j += 2 if text[j] == "\\" else 1
+            i = j + 1
+            continue
+        if c == "[":
+            depth += 1
+        elif c == "]":
+            depth -= 1
+            if depth == 0:
+                return m.end(), i
+        i += 1
+    return None
+
+
+def _comparison_symbols(text: str) -> list | None:
+    """The symbols config["comparison_tickers"] holds, or None if the file doesn't parse."""
+    import ast
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return None
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Dict):
+            for key, value in zip(node.keys, node.values):
+                if isinstance(key, ast.Constant) and key.value == "comparison_tickers":
+                    try:
+                        return [d.get("symbol") for d in ast.literal_eval(value)]
+                    except (ValueError, TypeError, AttributeError, SyntaxError):
+                        return None
+    return None
 
 
 def _patch_index_tickers(text: str, provider: str, previous_provider: str) -> tuple[str, str | None]:
@@ -146,28 +201,37 @@ def _patch_index_tickers(text: str, provider: str, previous_provider: str) -> tu
 
     Databento serves no index data, so I:VIX / I:TNX would only log warnings and
     skip the strategies that need them. Returns (text, change description or None).
+    The edit is checked by parsing the result: if the list doesn't come out exactly
+    as intended (an unusual layout), the text is returned unchanged.
     """
-    m = _COMPARISON_BLOCK_RE.search(text)
-    if not m:
+    span = _comparison_list_span(text)
+    before = _comparison_symbols(text)
+    if span is None or before is None:
         return text, None
-    body = m.group(2)
+    start, end = span
+    body = text[start:end]
     if provider == "databento":
-        new_body = _INDEX_ENTRY_RE.sub("", body)
-        if new_body == body:
+        expected = [s for s in before if not _is_index_symbol(s)]
+        if expected == before:
             return text, None
+        new_body = _INDEX_ENTRY_RE.sub("", body)
+        new_body = re.sub(r"\n[ \t]*(?=\n)", "", new_body)  # drop lines left empty
         change = "comparison_tickers → index tickers removed (Databento serves no index data)"
     elif previous_provider == "databento":
-        missing = [s for s in _DEFAULT_INDEX_SYMBOLS if f'"{s}"' not in body]
+        missing = [s for s in _DEFAULT_INDEX_SYMBOLS if s not in before]
         if not missing:
             return text, None
-        new_body = body.rstrip()
-        if new_body and not new_body.endswith((",", "[")):
-            new_body += ","
-        new_body += "".join(f'\n        {{"symbol": "{s}", "role": "dependency"}},' for s in missing)
+        expected = missing + before
+        # Right after '[': each inserted entry ends with its own comma, so this is
+        # valid whatever follows (a comment, a comma-less last entry, a one-line list).
+        new_body = "".join(f'\n        {{"symbol": "{s}", "role": "dependency"}},' for s in missing) + body
         change = f"comparison_tickers → {' / '.join(missing)} restored (after leaving Databento)"
     else:
         return text, None
-    return text[:m.start(2)] + new_body + text[m.end(2):], change
+    new_text = text[:start] + new_body + text[end:]
+    if _comparison_symbols(new_text) != expected:
+        return text, None
+    return new_text, change
 
 
 def _price_adjustment_for(provider: str) -> str:
@@ -607,6 +671,12 @@ def run_init_wizard() -> None:
         patched_text, changes = _patch_existing_config(
             config_path, provider, capital, start_date, mode, symbols_or_portfolio
         )
+        try:
+            compile(patched_text, str(config_path), "exec")
+        except SyntaxError as exc:  # never overwrite a working config with a broken one
+            print(red(f"\n  Not written: the patched config.py would not be valid Python ({exc}). "
+                      f"{config_path} is unchanged; edit it by hand."))
+            return
         config_path.write_text(patched_text, encoding="utf-8")
         print(green(f"\n  Updated: {config_path}"))
         for ch in changes:
