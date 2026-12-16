@@ -270,8 +270,10 @@ historical API.
 4. **Point the backtester at Databento.** Any one of these works:
 
    - **Setup wizard:** `python main.py --init`, then choose `databento`. It
-     writes the key to `.env`, sets `price_adjustment: "none"`, and defaults
-     the start date to 2024-07-02.
+     writes the key to `.env`, sets `price_adjustment: "none"`, turns off the
+     indicator warm-up, removes the index tickers Databento doesn't serve, and
+     defaults the start date to 2024-07-02. Re-running it with another provider
+     puts those settings back.
    - **Example config:** `cp examples/configs/config_databento.py config.py`
      gives a ready-to-run 5-stock basket.
    - **Edit `config.py`:**
@@ -327,16 +329,17 @@ historical API.
   or Yahoo when you need adjusted history.
 - **Daily stock history starts 2024-07-02**, when Databento's official
   consolidated daily bars begin. Earlier start dates are moved forward with a
-  warning.
+  warning. A window that ends before that date has no data, and the run says so.
 - **Intraday stock bars** (`timeframe: "H"` / `"MIN"`) come from Nasdaq's own
   feed: they include extended hours, and the volume is Nasdaq-only.
 - **Futures**: ES, NQ, CL, GC and the other roots the engine knows work as-is.
-  Any other root needs its contract size in `config.py`, or the run stops
-  and tells you what to add:
+  Any other root needs its contract spec in `config.py` (dollars per point and
+  the minimum price increment), or the run stops and tells you what to add:
 
   ```python
   "instruments": {"overrides": {"NG.c.0": {"asset_class": "future"}},
-                  "point_values": {"NG": 10000}},
+                  "point_values": {"NG": 10000},
+                  "tick_sizes": {"NG": 0.001}},
   ```
 
   Futures daily bars follow the UTC day rather than the CME session.

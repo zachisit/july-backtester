@@ -112,23 +112,28 @@ def is_futures_symbol(symbol: str, config: dict) -> bool:
 def _require_futures_spec(symbol: str, config: dict) -> None:
     """Refuse a futures symbol the engine would size as an equity or at $1/point.
 
-    Known roots (helpers/instruments.FUTURES_POINT_VALUES: ES, NQ, CL, GC, ...)
-    pass. Any other root needs both an asset-class override and a point value
-    in config["instruments"]; otherwise NG.c.0 would trade at $1 a point with
-    no margin.
+    Known roots (helpers/instruments.FUTURES_POINT_VALUES / FUTURES_TICK_SIZES:
+    ES, NQ, CL, GC, ...) pass. Any other root needs an asset-class override, a
+    point value AND a tick size in config["instruments"]: without the point
+    value NG.c.0 trades at $1 a point; without the tick size it inherits a 0.25
+    tick, so 1-tick slippage on NG (10,000/pt) costs $2,500 a side.
     """
-    from helpers.instruments import FUTURE, FUTURES_POINT_VALUES, parse_root, resolve_instrument
+    from helpers.instruments import (FUTURE, FUTURES_POINT_VALUES, FUTURES_TICK_SIZES,
+                                     parse_root, resolve_instrument)
 
     root = parse_root(symbol)
     inst_cfg = config.get("instruments", {}) or {}
     point_values = {**FUTURES_POINT_VALUES, **(inst_cfg.get("point_values") or {})}
-    if resolve_instrument(symbol, config).asset_class == FUTURE and root in point_values:
+    tick_sizes = {**FUTURES_TICK_SIZES, **(inst_cfg.get("tick_sizes") or {})}
+    if (resolve_instrument(symbol, config).asset_class == FUTURE
+            and root in point_values and root in tick_sizes):
         return
     raise DatabentoSymbolError(
-        f"Futures symbol '{symbol}' (root '{root}') has no contract spec in the engine, so "
-        f"it would be sized as a stock at $1 a point. Add it to config.py:\n"
+        f"Futures symbol '{symbol}' (root '{root}') has no complete contract spec in the "
+        f"engine, so it would be sized and filled wrongly. Add it to config.py:\n"
         f'  "instruments": {{"overrides": {{"{symbol}": {{"asset_class": "future"}}}},\n'
-        f'                  "point_values": {{"{root}": <dollars per point>}}}}'
+        f'                  "point_values": {{"{root}": <dollars per point>}},\n'
+        f'                  "tick_sizes": {{"{root}": <minimum price increment>}}}}'
     )
 
 
@@ -288,7 +293,14 @@ def get_price_data(symbol: str, start_date: str, end_date: str | date | None, co
         logger.error("Databento range lookup failed for %s: %s", req["dataset"], exc)
         return None
     if start >= end:
-        logger.debug("Databento has no %s data for '%s' in the requested window.", req["dataset"], symbol)
+        if (req["dataset"], req["schema"], "empty") not in _clamp_warned:
+            _clamp_warned.add((req["dataset"], req["schema"], "empty"))
+            avail_start, avail_end = _available_range(client, req["dataset"], req["schema"])
+            logger.warning(
+                "Databento %s %s has no data in the requested window (it covers %s to %s); "
+                "'%s' and any other symbol in this window get no bars. Move start_date/end_date "
+                "into that range.", req["dataset"], req["schema"], avail_start.date(),
+                avail_end.date(), symbol)
         return None
     query = dict(dataset=req["dataset"], symbols=[symbol], schema=req["schema"],
                  stype_in=req["stype_in"], start=start, end=end)

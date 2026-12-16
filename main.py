@@ -242,6 +242,9 @@ def _build_intrabar_data(portfolio_data, config):
         try:
             idf = fetcher(symbol, config["start_date"], config["end_date"], intra_cfg)
         except Exception as e:
+            if _is_provider_refusal(e):
+                logger.error(f"FATAL: data provider refused intrabar data for '{symbol}': {e}")
+                sys.exit(1)
             logger.warning(f"  -> intrabar fetch failed for '{symbol}': {e}")
             idf = None
         if idf is not None and not idf.empty:
@@ -996,6 +999,12 @@ def main():
             logger.error(f"Target-weight run refused: {_tw_err}")
             print(f"\n[ERROR] {_tw_err}\n")
             sys.exit(1)
+        except Exception as _tw_err:
+            if not _is_provider_refusal(_tw_err):
+                raise
+            logger.error(f"FATAL: data provider refused the target-weight run: {_tw_err}")
+            print(f"\n[ERROR] {_tw_err}\n")
+            sys.exit(1)
         logger.info(f"Run complete in {time.monotonic() - start_time:.1f}s: {run_base_dir}")
         return
     # --- END TARGET-WEIGHT PORTFOLIO MODE ---
@@ -1154,8 +1163,14 @@ def main():
     extra_symbol_dfs = {}
     if _extra_requests:
         _dep_fetched = {s: comparison_dfs[s] for s in _dependency_symbols if s in comparison_dfs}
-        extra_symbol_dfs, _extra_failed = fetch_extra_symbols(
-            _extra_requests, CONFIG, data_fetcher, already_fetched=_dep_fetched)
+        try:
+            extra_symbol_dfs, _extra_failed = fetch_extra_symbols(
+                _extra_requests, CONFIG, data_fetcher, already_fetched=_dep_fetched)
+        except Exception as _extra_err:
+            if not _is_provider_refusal(_extra_err):
+                raise
+            logger.error(f"FATAL: data provider refused an extra symbol: {_extra_err}")
+            sys.exit(1)
         for _sname, _extras in _extra_requests.items():
             logger.info(f"Extra symbols for '{_sname}': "
                         + ", ".join(f"{k}_df <- {v}" for k, v in _extras.items()))

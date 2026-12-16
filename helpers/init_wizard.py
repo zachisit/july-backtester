@@ -136,6 +136,35 @@ def _comparison_tickers_block(provider: str) -> str:
     return '    "comparison_tickers": [\n' + "\n".join(rows) + '\n    ],\n'
 
 
+_INDEX_ENTRY_RE = re.compile(r'\n[ \t]*\{\s*"symbol"\s*:\s*"(?:I:|\$|\^)[^"]*"[^{}]*\},?[^\n]*')
+_COMPARISON_BLOCK_RE = re.compile(r'("comparison_tickers"\s*:\s*\[)(.*?)(\n[ \t]*\])', re.DOTALL)
+_DEFAULT_INDEX_ENTRIES = ('\n        {"symbol": "I:VIX", "role": "dependency"},'
+                          '\n        {"symbol": "I:TNX", "role": "dependency"},')
+
+
+def _patch_index_tickers(text: str, provider: str, previous_provider: str) -> tuple[str, str | None]:
+    """Drop index tickers when switching to Databento; restore them when leaving it.
+
+    Databento serves no index data, so I:VIX / I:TNX would only log warnings and
+    skip the strategies that need them. Returns (text, change description or None).
+    """
+    m = _COMPARISON_BLOCK_RE.search(text)
+    if not m:
+        return text, None
+    body = m.group(2)
+    if provider == "databento":
+        new_body = _INDEX_ENTRY_RE.sub("", body)
+        if new_body == body:
+            return text, None
+        change = "comparison_tickers → index tickers removed (Databento serves no index data)"
+    elif previous_provider == "databento" and '"I:VIX"' not in body:
+        new_body = body.rstrip() + _DEFAULT_INDEX_ENTRIES
+        change = "comparison_tickers → I:VIX / I:TNX restored (after leaving Databento)"
+    else:
+        return text, None
+    return text[:m.start(2)] + new_body + text[m.end(2):], change
+
+
 def _price_adjustment_for(provider: str) -> str:
     """Databento serves unadjusted bars only; main.py refuses anything else."""
     return "none" if provider == "databento" else "total_return"
@@ -387,6 +416,9 @@ def _patch_existing_config(
         adj, warm, why = "total_return", DEFAULT_PIT_WARMUP_DAYS, "(restored after leaving Databento)"
     else:
         adj = None
+    text, _idx_change = _patch_index_tickers(text, provider, previous_provider)
+    if _idx_change:
+        changes.append(_idx_change)
     if adj is not None:
         new_text, n = re.subn(r'("price_adjustment"\s*:\s*)"[^"]*"', rf'\1"{adj}"', text)
         if n:
@@ -574,10 +606,6 @@ def run_init_wizard() -> None:
         print(green(f"\n  Updated: {config_path}"))
         for ch in changes:
             print(f"    {cyan('→')} {ch}")
-        if provider == "databento":
-            print(yellow("  Note: Databento serves no index data. Remove I:VIX / I:TNX from "
-                         "comparison_tickers in config.py to avoid warnings; strategies that "
-                         "need them are skipped."))
         if not changes:
             print(yellow("  (no keys matched — no changes made)"))
     else:

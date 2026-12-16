@@ -138,6 +138,14 @@ def test_requests_cover_portfolio_and_benchmarks_but_no_indices(equity_run):
             assert c["stype_in"] == "raw_symbol"
 
 
+def test_no_request_reaches_past_today(equity_run):
+    _, _, calls, *_ = equity_run
+    today = pd.Timestamp.now(tz="UTC").normalize()
+    for c in calls:
+        if c["call"] == "get_range":
+            assert pd.Timestamp(c["end"]) <= today, c
+
+
 def test_early_start_is_clamped_to_dataset_start(equity_run):
     proc, _, calls, *_ = equity_run
     assert "starts 2024-07-02; requests before that are clamped" in proc.stdout + proc.stderr

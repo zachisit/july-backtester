@@ -26,7 +26,8 @@ AVAILABLE_START = {
     "XNAS.ITCH": "2018-05-01T00:00:00.000000000Z",
     "GLBX.MDP3": "2010-06-06T00:00:00.000000000Z",
 }
-AVAILABLE_END = "2030-01-01T00:00:00.000000000Z"
+# Like the real API: published through today (00:00 UTC), never the future.
+AVAILABLE_END = pd.Timestamp.now(tz="UTC").normalize().isoformat()
 _NS_DAY = 86_400_000_000_000
 
 

@@ -215,10 +215,21 @@ class TestGuards:
 
     def test_unknown_root_with_full_spec_is_allowed(self, client):
         cfg = _cfg(instruments={"overrides": {"NG.c.0": {"asset_class": "future"}},
-                                "point_values": {"NG": 10000}})
+                                "point_values": {"NG": 10000}, "tick_sizes": {"NG": 0.001}})
         svc.get_price_data("NG.c.0", "2024-01-01", "2024-01-31", cfg)
         from helpers.instruments import resolve_instrument
         assert resolve_instrument("NG.c.0", cfg).point_value == 10000
+
+    def test_spec_without_tick_size_refused(self):
+        # Review #3: it inherited a 0.25 tick, so 1-tick slippage on NG cost $2,500/side.
+        cfg = _cfg(instruments={"overrides": {"NG.c.0": {"asset_class": "future"}},
+                                "point_values": {"NG": 10000}})
+        with pytest.raises(svc.DatabentoSymbolError, match="tick_sizes"):
+            svc.build_request("NG.c.0", cfg)
+
+    def test_known_roots_need_no_config(self):
+        for sym in ("ES.c.0", "NQ.v.0", "CL.n.1", "GC.c.0", "ESM6"):
+            assert svc.build_request(sym, _cfg())["asset"] == "future"
 
     def test_override_without_point_value_still_refused(self):
         cfg = _cfg(instruments={"overrides": {"NG.c.0": {"asset_class": "future"}}})
@@ -395,6 +406,16 @@ class TestClamp:
             svc.get_price_data("SPY", "2024-01-01", "2024-01-31", _cfg())
         assert c.timeseries.get_range.call_args.kwargs["start"] == pd.Timestamp("2024-01-03", tz="UTC")
 
+    def test_window_wholly_before_dataset_warns_once(self, caplog):
+        # Review #3: this used to say "clamped" and then return nothing at DEBUG level.
+        for sym in ("SPY", "AAPL"):
+            c, df = self._run("2023-01-02", "2024-06-28",
+                              ("2024-07-02T00:00:00Z", "2030-01-01T00:00:00Z"))
+            assert df is None
+            c.timeseries.get_range.assert_not_called()
+        assert caplog.text.count("has no data in the requested window") == 1
+        assert "2024-07-02" in caplog.text
+
     def test_range_lookup_cached_per_dataset_schema(self):
         c = _fake_client()
         with patch.object(svc, "_get_client", return_value=c):
@@ -512,6 +533,38 @@ class TestContinuousFuturesInstrument:
     def test_non_matches_stay_equity(self, sym):
         from helpers.instruments import resolve_instrument
         assert resolve_instrument(sym, {}).asset_class == "equity"
+
+
+class TestRefusalsAreNeverSwallowed:
+    """Review #3: every fetch path must stop the run on a Databento refusal."""
+
+    def _refusing_fetcher(self, *a, **k):
+        raise svc.DatabentoCostLimitError("over the cap")
+
+    def test_extra_symbols_reraises_refusal(self):
+        from helpers.extra_symbols import fetch_extra_symbols
+        cfg = {"data_provider": "databento", "start_date": "2024-07-02", "end_date": "2024-12-31",
+               "pit_warmup_days": 0}
+        with pytest.raises(svc.DatabentoCostLimitError):
+            fetch_extra_symbols({"S": {"efa": "EFA"}}, cfg, self._refusing_fetcher)
+
+    def test_extra_symbols_still_tolerates_ordinary_errors(self):
+        from helpers.extra_symbols import fetch_extra_symbols
+        cfg = {"data_provider": "databento", "start_date": "2024-07-02", "end_date": "2024-12-31",
+               "pit_warmup_days": 0}
+        def broken(*a, **k):
+            raise RuntimeError("503")
+        dfs, failed = fetch_extra_symbols({"S": {"efa": "EFA"}}, cfg, broken)
+        assert dfs == {} and failed == ["EFA"]
+
+    def test_intrabar_fetch_exits_on_refusal(self):
+        import main
+        cfg = {"data_provider": "databento", "start_date": "2024-07-02", "end_date": "2024-12-31"}
+        with patch.dict(main.CONFIG, {"data_provider": "databento"}), \
+             patch.object(main, "get_data_service", return_value=self._refusing_fetcher):
+            with pytest.raises(SystemExit) as exc:
+                main._build_intrabar_data({"AAPL": None}, cfg)
+        assert exc.value.code == 1
 
 
 class TestMainKeyGuard:

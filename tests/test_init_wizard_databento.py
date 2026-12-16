@@ -91,6 +91,29 @@ class TestPatchExistingConfig:
         assert '"pit_warmup_days": 400' in text
         assert any("restored" in c for c in changes)
 
+    def test_shipped_config_round_trip_index_tickers(self, tmp_path):
+        # Review #3: new users always have the tracked config.py, so the wizard PATCHES it.
+        import shutil
+        path = tmp_path / "config.py"
+        shutil.copy(Path(__file__).resolve().parent.parent / "config.py", path)
+        text, changes = _patch_existing_config(path, "databento", 1.0, "2024-07-02", "single", ["SPY"])
+        cfg = _config_dict(text)
+        assert [t["symbol"] for t in cfg["comparison_tickers"]] == ["SPY", "QQQ"]
+        assert (cfg["price_adjustment"], cfg["pit_warmup_days"]) == ("none", 0)
+        path.write_text(text, encoding="utf-8")
+        back, _ = _patch_existing_config(path, "polygon", 1.0, "2010-01-01", "single", ["SPY"])
+        cfg = _config_dict(back)
+        assert [t["symbol"] for t in cfg["comparison_tickers"]] == ["SPY", "QQQ", "I:VIX", "I:TNX"]
+        assert (cfg["price_adjustment"], cfg["pit_warmup_days"]) == ("total_return", 400)
+
+    def test_index_tickers_untouched_for_other_providers(self, tmp_path):
+        path = tmp_path / "config.py"
+        path.write_text('CONFIG = {\n    "data_provider": "polygon",\n    "comparison_tickers": [\n'
+                        '        {"symbol": "SPY", "role": "both"},\n'
+                        '        {"symbol": "I:VIX", "role": "dependency"},\n    ],\n}\n', encoding="utf-8")
+        text, _ = _patch_existing_config(path, "yahoo", 1.0, "2010-01-01", "single", ["SPY"])
+        assert '"I:VIX"' in text
+
     def test_other_providers_leave_price_adjustment_alone(self, tmp_path):
         # A user's own "none" on a non-Databento config is their choice: keep it.
         path = tmp_path / "config.py"
