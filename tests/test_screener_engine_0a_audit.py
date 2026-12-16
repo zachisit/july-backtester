@@ -1,5 +1,5 @@
 """Regression tests for the PR #574 audit of the Phase 0A engine options
-(zachisit/july-backtester#574, private-strategies-2#2).
+(zachisit/july-backtester#574).
 
 Each class reproduces one audit finding with the auditor's own scenario and
 hand-computed expectations. Numbering follows the audit.

@@ -34,13 +34,22 @@ For Polygon data, add your API key to `.env` (copy `.env.example` to get started
 POLYGON_API_KEY=your_key_here
 ```
 
-**For interns with private strategies**: After cloning, initialize the private strategies submodule:
+### Keeping your own strategies out of this repo
 
-```bash
-git submodule update --init --recursive
-```
+Strategies you don't want in this public repo load from two places, and you can use both. Full guide: [docs/external_strategies.md](docs/external_strategies.md).
 
-See [PRIVATE_STRATEGIES.md](PRIVATE_STRATEGIES.md) for the full guide.
+- **`custom_strategies/private*/`:** every folder directly under `custom_strategies/` whose name starts with lowercase `private` (`private`, `private2`, `private_bonds`, ...) is gitignored and loaded. Name the folder yourself when you clone, because git's default name is often hyphenated: `git clone <url> custom_strategies/private`.
+- **`STRATEGY_PATHS`:** folders anywhere else, set in `.env` or in the environment. Separate folders with `:` on macOS/Linux and `;` on Windows. Relative paths resolve against the repo root. A value in the environment overrides `.env`.
+
+**Folder names** may use only letters, digits and `_`, because each folder is imported as a Python package. Folders like these are skipped with a warning: `Private_x` (capital P) and `private-x` under `custom_strategies/`, and `my-repo` or `helpers` (already a package) in `STRATEGY_PATHS`. The guide lists every case. Any other folder under `custom_strategies/`, such as `my_repo`, is ignored without a warning.
+
+**Setup script:** list your repos in `private_repos.local` at the repo root (gitignored), one `folder url [branch]` per line. Then run `python scripts/private_repos.py` to clone the missing ones and pull the rest, or `python scripts/private_repos.py --list` to see which are cloned. The script won't pull a clone that is on a different branch from the one listed, or whose HEAD is detached. If any folder can't be cloned or pulled, the script's last line names the failed folders and it exits with code 1.
+
+**Checking what loaded:** `python main.py --dry-run` prints the number of strategies, not their names.
+
+**Tests:** a bare `pytest` collects only `tests/` (`testpaths` in `pytest.ini`), so a clone's own test files are not run with this repo's.
+
+**Moving from the old submodule:** `custom_strategies/private` used to be a git submodule. The first pull that removes it prints `unable to rmdir 'custom_strategies/private': Directory not empty`. That's expected: leave the folder in place, and don't run `git submodule deinit`. Your clone there keeps working. In a fresh clone of this repo, clone your strategies repo into the folder as above, instead of running `git submodule update`.
 
 ---
 

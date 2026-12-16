@@ -226,7 +226,7 @@ def test_unresolvable_member_still_aborts(tmp_path):
 
 
 class TestCorpusRenames:
-    """The corpus's _renames.json (norgate-data#16/#18) resolves retired tickers."""
+    """The corpus's _renames.json (data-repo#16/#18) resolves retired tickers."""
 
     def _renames(self, tmp_path, entries):
         (tmp_path / "corpus").mkdir(parents=True, exist_ok=True)

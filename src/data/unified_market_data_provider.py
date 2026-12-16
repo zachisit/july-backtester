@@ -33,7 +33,7 @@ class UnifiedMarketDataProvider:
         self.metadata_dir = metadata_dir or paths.METADATA
         self._class = None
         self._range_cache = {}
-        # identity_safe_loading (Phase 0A, private-strategies-2#2; PR #574
+        # identity_safe_loading (Phase 0A; PR #574
         # audit #7): a symbol is a security key and every loader reads only the
         # file named exactly that. Per instance here, or per call via a
         # method's ``config``; either one switches it on.
@@ -231,7 +231,7 @@ class UnifiedMarketDataProvider:
     def get_price_data_exact(self, symbol, start_date=None, end_date=None):
         """Engine-compatible OHLCV from the file named exactly *symbol*, or None.
 
-        Identity-safe read (Phase 0A, private-strategies-2#2): no respelling
+        Identity-safe read (Phase 0A): no respelling
         and no fallback to another file sharing the bare ticker.
         """
         p = self._exact_path(symbol)
@@ -568,7 +568,7 @@ def _provider(config=None):
 def get_price_data(symbol, start_date=None, end_date=None, config=None):
     """Module-level fetcher matching services.* signature.
 
-    With ``config["identity_safe_loading"]`` (Phase 0A, private-strategies-2#2)
+    With ``config["identity_safe_loading"]`` (Phase 0A)
     only the file named exactly *symbol* is read: no share-class respelling and
     no date-aware choice among a recycled ticker's files.
     """

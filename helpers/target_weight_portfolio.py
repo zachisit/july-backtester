@@ -56,7 +56,7 @@ Accounting contract
   the data provider certifies that (see ``price_basis`` in
   :mod:`helpers.target_weight_runner`).
 
-Phase 0A options (private-strategies-2#2), all off by default: an explicit
+Phase 0A options (Phase 0A), all off by default: an explicit
 rebalance calendar (``rebalance_signal_dates``), point-in-time eligibility with
 a hold-through or forced-exit policy (``eligible`` / ``pit_exit_policy``),
 symbols that list and end mid-run (``allow_missing_prices``) and a
@@ -66,7 +66,7 @@ above. :func:`active_plus_sleeve_weights` builds netted "N active slots +
 equal-weight benchmark sleeve" targets.
 
 The trade loop is a generalisation of the frozen standalone ledger in
-private-strategies PR #179 (``sgov_study.simulate_funded``); arithmetic order
+the private VIX eVRP study (``sgov_study.simulate_funded``); arithmetic order
 is preserved so that a run on the same inputs reproduces it to machine
 precision (see ``scripts/vix_evrp_parity.py``).
 """
@@ -89,8 +89,8 @@ _RECEIVABLE_MODES = (SETTLED_ONLY, GFV_AWARE)
 DEFAULT_SETTLEMENT_RULES = (("1900-01-01", 2), ("2024-05-28", 1))
 
 
-#: PIT exit policies for ``simulate_target_weights(eligible=...)`` (Phase 0A,
-#: private-strategies-2#2). Membership always gates new buys; the policy only
+#: PIT exit policies for ``simulate_target_weights(eligible=...)`` (Phase 0A).
+#: Membership always gates new buys; the policy only
 #: decides what happens to a name already held when it leaves the universe.
 PIT_HOLD_THROUGH = "hold_through"
 PIT_FORCE_EXIT = "force_exit"
@@ -598,7 +598,7 @@ def simulate_target_weights(
     initial_capital : float
         Starting cash, all of it placed in the cash sleeve on session 0.
 
-    Phase 0A options (private-strategies-2#2). All default off; with every one
+    Phase 0A options (Phase 0A). All default off; with every one
     at its default the simulation is the unchanged band engine above.
 
     rebalance_signal_dates : list of dates, optional

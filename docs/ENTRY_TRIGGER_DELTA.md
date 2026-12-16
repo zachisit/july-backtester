@@ -6,13 +6,13 @@ Regenerated 2026-10-21 using the corrected delta runner at `c802162b` (#405), wi
 
 ## What a public checkout can reproduce
 
-The **38 public rows and the "public only" total (55,335 → 39,285, −29.0%)** are computed only from code in the public repo. The prices are not public, though. `--corpus` defaults to `parquet_data/data`, the licensed per-symbol parquet corpus, which is a private submodule and isn't in a public clone. Without it, the script loads 0/30 symbols.
+The **38 public rows and the "public only" total (55,335 → 39,285, −29.0%)** are computed only from code in the public repo. The prices are not public, though. `--corpus` defaults to `parquet_data/data`, the licensed per-symbol parquet corpus, which is private and isn't in a public clone. Without it, the script loads 0/30 symbols.
 
 So the exact row values need that corpus. A different data source gives approximately the same answer: @shardul0701 re-ran it on the `data_gate` corpus plus overlay and got 55,291 → 39,242, also −29.0%, with 14 of the 28 rows he could match exactly and the largest difference 53 trades.
 
 To regenerate from a full checkout, run `python scripts/entry_trigger_delta.py --hide-private --out <file>`.
 
-The census also includes 99 strategies from the private submodule, which isn't available in a public checkout. Only successfully exercised strategies contribute to trade totals. Private strategies appear here only as aggregate counts and are never named. `--hide-private` enforces that, and `tests/test_entry_trigger_delta_script.py` checks that strategies are tagged public or private by their source file.
+The census also includes 99 strategies from a private strategy folder, which isn't available in a public checkout. Only successfully exercised strategies contribute to trade totals. Private strategies appear here only as aggregate counts and are never named. `--hide-private` enforces that, and `tests/test_entry_trigger_delta_script.py` checks that strategies are tagged public or private by their source file.
 
 ## Reading it
 

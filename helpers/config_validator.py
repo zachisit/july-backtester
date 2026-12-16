@@ -48,7 +48,7 @@ KNOWN_KEYS: set[str] = {
     "polygon_max_retries",
     "polygon_api_secret_name",  # PR #187: added — was triggering "unknown key" warning
     "csv_data_dir",
-    # --- Rule-based point-in-time universe (zachisit/july-backtester-private-strategies#70) ---
+    # --- Rule-based point-in-time universe (a private strategies repo, #70) ---
     "universe_min_price",
     "universe_price_basis",   # "adjusted" (default) | "split_unadjusted" (#508)
     "universe_min_dollar_volume",
