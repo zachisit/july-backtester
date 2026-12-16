@@ -63,7 +63,7 @@ def get_delisting_dates(symbols: list[str], data_provider: str, config: dict) ->
         # Opt-in (Phase 0A, private-strategies-2#2): default keeps the
         # "unknown provider" path below, so existing parquet runs are unchanged.
         return _get_delisting_dates_parquet(symbols, config)
-    elif data_provider in ("yahoo", "csv"):
+    elif data_provider in ("yahoo", "csv", "databento"):
         logger.warning(
             f"[WARNING] Data provider '{data_provider}' does not support delisting "
             "data. Survivorship bias handling is disabled. Consider using Norgate "

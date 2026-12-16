@@ -19,6 +19,7 @@ Design constraints
 from __future__ import annotations
 
 import os
+import ast as _ast
 import re
 import sys
 import textwrap
@@ -106,6 +107,184 @@ def _confirm(prompt: str) -> bool:
 # Config builder
 # ---------------------------------------------------------------------------
 
+# Providers whose API key the wizard offers to write to .env.
+PROVIDER_API_KEYS = {
+    # provider: (env var, name in the explanation, name in the input prompt)
+    "polygon": ("POLYGON_API_KEY", "Polygon.io", "Polygon"),
+    "databento": ("DATABENTO_API_KEY", "Databento", "Databento"),
+}
+
+# Databento's official consolidated daily equity bars (EQUS.SUMMARY) begin here;
+# earlier start dates are clamped by the provider (#609).
+DATABENTO_DAILY_START = "2024-07-02"
+
+
+# config.py's shipped default; restored when a user switches away from Databento.
+DEFAULT_PIT_WARMUP_DAYS = 400
+
+
+def _comparison_tickers_block(provider: str) -> str:
+    """comparison_tickers for a generated config (main.py requires the key).
+
+    Databento serves no index data, so its config leaves out I:VIX / I:TNX:
+    they would only log warnings and skip VIX-filtered strategies.
+    """
+    rows = ['        {"symbol": "SPY", "role": "both"},',
+            '        {"symbol": "QQQ", "role": "benchmark"},']
+    if provider != "databento":
+        rows += ['        {"symbol": "I:VIX", "role": "dependency"},',
+                 '        {"symbol": "I:TNX", "role": "dependency"},']
+    return '    "comparison_tickers": [\n' + "\n".join(rows) + '\n    ],\n'
+
+
+_INDEX_ENTRY_RE = re.compile(
+    r'\{\s*["\']symbol["\']\s*:\s*["\'](?:I:|\$|\^)[^"\']*["\'][^{}]*\}\s*,?[ \t]*(?:#[^\n]*)?')
+_DEFAULT_INDEX_SYMBOLS = ("I:VIX", "I:TNX")
+
+
+def _is_index_symbol(symbol) -> bool:
+    return isinstance(symbol, str) and symbol.upper().startswith(("I:", "$", "^"))
+
+
+def _comparison_list_span(text: str) -> tuple[int, int] | None:
+    """(start, end) of the comparison_tickers list's contents, between its own brackets.
+
+    Starts at the list the parsed code actually uses (a commented-out or quoted
+    copy of the key earlier in the file can't mislead it), then scans for the
+    matching ']' while skipping strings and comments.
+    """
+    node = _comparison_node(text)
+    if node is None or not isinstance(node, _ast.List):
+        return None
+    line = text.splitlines(keepends=True)[node.lineno - 1]
+    col = len(line.encode("utf-8")[:node.col_offset].decode("utf-8", errors="ignore"))
+    open_at = sum(len(l) for l in text.splitlines(keepends=True)[:node.lineno - 1]) + col
+    if text[open_at:open_at + 1] != "[":
+        return None
+    depth, i, n = 1, open_at + 1, len(text)
+    start = i
+    while i < n:
+        c = text[i]
+        if c == "#":
+            nl = text.find("\n", i)
+            i = n if nl == -1 else nl
+            continue
+        if c in "\"'":
+            j = i + 1
+            while j < n and text[j] != c:
+                j += 2 if text[j] == "\\" else 1
+            i = j + 1
+            continue
+        if c == "[":
+            depth += 1
+        elif c == "]":
+            depth -= 1
+            if depth == 0:
+                return start, i
+        i += 1
+    return None
+
+
+def _comparison_node(text: str):
+    """The AST node of config's "comparison_tickers" value, or None."""
+    try:
+        tree = _ast.parse(text)
+    except SyntaxError:
+        return None
+    for node in _ast.walk(tree):
+        if isinstance(node, _ast.Dict):
+            for key, value in zip(node.keys, node.values):
+                if isinstance(key, _ast.Constant) and key.value == "comparison_tickers":
+                    return value
+    return None
+
+
+def _comparison_symbols(text: str) -> list | None:
+    """The symbols config["comparison_tickers"] holds, or None if it can't be read."""
+    node = _comparison_node(text)
+    if node is None:
+        return None
+    try:
+        return [d.get("symbol") for d in _ast.literal_eval(node)]
+    except (ValueError, TypeError, AttributeError, SyntaxError):
+        return None
+
+
+def _patch_index_tickers(text: str, provider: str, previous_provider: str) -> tuple[str, str | None]:
+    """Drop index tickers when switching to Databento; restore them when leaving it.
+
+    Databento serves no index data, so I:VIX / I:TNX would only log warnings and
+    skip the strategies that need them. Returns (text, change description or None).
+    The edit is checked by parsing the result: if the list doesn't come out exactly
+    as intended (an unusual layout), the text is returned unchanged.
+    """
+    before = _comparison_symbols(text)
+    if before is None:
+        return text, None
+    if provider == "databento":
+        needed = any(_is_index_symbol(s) for s in before)
+    else:
+        needed = previous_provider == "databento" and any(s not in before for s in _DEFAULT_INDEX_SYMBOLS)
+    manual = ("comparison_tickers NOT changed (unusual layout): "
+              + ("remove the I:VIX / I:TNX entries by hand" if provider == "databento"
+                 else "add I:VIX / I:TNX back by hand"))
+    span = _comparison_list_span(text)
+    if span is None:
+        return text, (manual if needed else None)
+    start, end = span
+    body = text[start:end]
+    if provider == "databento":
+        expected = [s for s in before if not _is_index_symbol(s)]
+        if expected == before:
+            return text, None
+        new_body = _INDEX_ENTRY_RE.sub("", body)
+        new_body = re.sub(r"\n[ \t]*(?=\n)", "", new_body)  # drop lines left empty
+        change = "comparison_tickers → index tickers removed (Databento serves no index data)"
+    elif previous_provider == "databento":
+        missing = [s for s in _DEFAULT_INDEX_SYMBOLS if s not in before]
+        if not missing:
+            return text, None
+        expected = missing + before
+        # Right after '[': each inserted entry ends with its own comma, so this is
+        # valid whatever follows (a comment, a comma-less last entry, a one-line list).
+        new_body = "".join(f'\n        {{"symbol": "{s}", "role": "dependency"}},' for s in missing) + body
+        change = f"comparison_tickers → {' / '.join(missing)} restored (after leaving Databento)"
+    else:
+        return text, None
+    new_text = text[:start] + new_body + text[end:]
+    if _comparison_symbols(new_text) != expected:
+        return text, manual
+    return new_text, change
+
+
+def _price_adjustment_for(provider: str) -> str:
+    """Databento serves unadjusted bars only; main.py refuses anything else."""
+    return "none" if provider == "databento" else "total_return"
+
+
+def _warmup_line(provider: str) -> str:
+    """Databento has no daily stock bars before its dataset start: skip warm-up."""
+    if provider != "databento":
+        return ""
+    return ('    # No Databento daily bars exist before the start date, so no warm-up fetch.\n'
+            '    "pit_warmup_days": 0,\n')
+
+
+def _append_env_key(env_path: Path, name: str, value: str) -> bool:
+    """Append ``NAME=value`` to *env_path* unless NAME is already set.
+
+    Returns True when written, False when an entry for NAME already exists.
+    """
+    existing = env_path.read_text(encoding="utf-8") if env_path.exists() else ""
+    if any(line.strip().startswith(f"{name}=") for line in existing.splitlines()):
+        return False
+    with env_path.open("a", encoding="utf-8") as fh:
+        if existing and not existing.endswith("\n"):
+            fh.write("\n")
+        fh.write(f"{name}={value}\n")
+    return True
+
+
 def _build_config(
     provider: str,
     capital: float,
@@ -119,7 +298,7 @@ def _build_config(
 
     Parameters
     ----------
-    provider             : one of 'yahoo', 'csv', 'polygon', 'norgate'
+    provider             : one of 'yahoo', 'csv', 'polygon', 'norgate', 'databento'
     capital              : initial capital as a float
     start                : start_date string e.g. '2010-01-01'
     end_expr             : Python expression for end_date, e.g.
@@ -145,6 +324,15 @@ def _build_config(
         if provider == "polygon"
         else ""
     )
+    if provider == "databento":
+        polygon_note = (
+            '    # Set DATABENTO_API_KEY in your .env file (see .env.example).\n'
+            '    # Databento bars are unadjusted, so price_adjustment must be "none";\n'
+            f'    # official daily stock bars start {DATABENTO_DAILY_START}. Index tickers\n'
+            '    # (I:VIX, I:TNX) are not served. Each request is priced first and\n'
+            '    # the run stops before its total exceeds databento_max_cost_usd.\n'
+            '    "databento_max_cost_usd": 5.0,\n'
+        )
 
     # Template string starts at column 0 so textwrap.dedent is not needed
     # and ast.parse() always succeeds on the output.
@@ -158,7 +346,7 @@ f'CONFIG = {{\n'
 f'    # ============================================================\n'
 f'    # SECTION 1: DATA PROVIDER\n'
 f'    # ============================================================\n'
-f'    # Options: "polygon", "norgate", "yahoo", "csv", "parquet"\n'
+f'    # Options: "polygon", "norgate", "yahoo", "csv", "parquet", "databento"\n'
 f'    "data_provider": "{provider}",\n'
 f'{polygon_note}'
 f'\n'
@@ -182,8 +370,10 @@ f'\n'
 f'    # ============================================================\n'
 f'    # SECTION 4: PRICE ADJUSTMENT & BENCHMARKS\n'
 f'    # ============================================================\n'
-f'    "price_adjustment": "total_return",\n'
+f'    "price_adjustment": "{_price_adjustment_for(provider)}",\n'
 f'    "benchmark_symbol": "SPY",\n'
+f'{_comparison_tickers_block(provider)}'
+f'{_warmup_line(provider)}'
 f'\n'
 f'    # ============================================================\n'
 f'    # SECTION 5: FILE OUTPUT\n'
@@ -298,6 +488,8 @@ def _patch_existing_config(
     """
     text = config_path.read_text(encoding="utf-8")
     changes: list[str] = []
+    _prev = re.search(r'"data_provider"\s*:\s*"([^"]*)"', text)
+    previous_provider = _prev.group(1).lower() if _prev else ""
 
     # --- data_provider ---
     new_text, n = re.subn(
@@ -308,6 +500,26 @@ def _patch_existing_config(
     if n:
         text = new_text
         changes.append(f'data_provider → "{provider}"')
+
+    # --- Databento-specific keys: set when switching to it, restored when leaving ---
+    if provider == "databento":
+        adj, warm, why = "none", 0, "(Databento bars are unadjusted; no data before the start)"
+    elif previous_provider == "databento":
+        adj, warm, why = "total_return", DEFAULT_PIT_WARMUP_DAYS, "(restored after leaving Databento)"
+    else:
+        adj = None
+    text, _idx_change = _patch_index_tickers(text, provider, previous_provider)
+    if _idx_change:
+        changes.append(_idx_change)
+    if adj is not None:
+        new_text, n = re.subn(r'("price_adjustment"\s*:\s*)"[^"]*"', rf'\1"{adj}"', text)
+        if n:
+            text = new_text
+            changes.append(f'price_adjustment → "{adj}" {why}')
+        new_text, n = re.subn(r'("pit_warmup_days"\s*:\s*)(None|\d+)', rf'\g<1>{warm}', text)
+        if n:
+            text = new_text
+            changes.append(f"pit_warmup_days → {warm} {why}")
 
     # --- initial_capital ---
     new_text, n = re.subn(
@@ -367,19 +579,23 @@ def run_init_wizard() -> None:
       Available providers:
         yahoo    — free, no API key needed (default)
         csv      — load OHLCV CSV files from a local folder
-        polygon  — Polygon.io REST API (free tier available)
-        norgate  — Norgate Data subscription required
+        polygon   — Polygon.io REST API (free tier available)
+        norgate   — Norgate Data subscription required
+        databento — Databento API, pay per use (unadjusted bars; daily stocks from 2024-07-02)
     """))
 
-    provider = _ask("Which provider?", choices=["yahoo", "csv", "polygon", "norgate"], default="yahoo")
+    provider = _ask("Which provider?", choices=["yahoo", "csv", "polygon", "norgate", "databento"],
+                    default="yahoo")
 
-    polygon_api_key = ""
-    if provider == "polygon":
+    api_key = ""
+    api_key_name = ""
+    if provider in PROVIDER_API_KEYS:
+        api_key_name, vendor, prompt_name = PROVIDER_API_KEYS[provider]
         print()
-        print("  Your Polygon.io API key will be written to .env (POLYGON_API_KEY=...).")
+        print(f"  Your {vendor} API key will be written to .env ({api_key_name}=...).")
         print("  Press Enter to skip (you can add it manually later).")
         try:
-            polygon_api_key = input("  Polygon API key: ").strip()
+            api_key = input(f"  {prompt_name} API key: ").strip()
         except (EOFError, KeyboardInterrupt):
             print()
             sys.exit(0)
@@ -402,7 +618,11 @@ def run_init_wizard() -> None:
 
     # start_date
     while True:
-        start_date = _ask("Start date (YYYY-MM-DD)", default="2010-01-01")
+        if provider == "databento":
+            print(f"  Databento's official daily stock bars start {DATABENTO_DAILY_START}; "
+                  f"earlier dates are moved forward.")
+        start_default = DATABENTO_DAILY_START if provider == "databento" else "2010-01-01"
+        start_date = _ask("Start date (YYYY-MM-DD)", default=start_default)
         try:
             datetime.strptime(start_date, "%Y-%m-%d")
             break
@@ -461,8 +681,8 @@ def run_init_wizard() -> None:
         print(yellow("  (existing file — wizard values will be patched in-place)"))
     else:
         print()
-    if polygon_api_key:
-        print(f"    {green(str(project_root / '.env'))}  (POLYGON_API_KEY)")
+    if api_key:
+        print(f"    {green(str(project_root / '.env'))}  ({api_key_name})")
 
     print()
     if not _confirm("Proceed and write files?"):
@@ -474,30 +694,31 @@ def run_init_wizard() -> None:
         patched_text, changes = _patch_existing_config(
             config_path, provider, capital, start_date, mode, symbols_or_portfolio
         )
-        config_path.write_text(patched_text, encoding="utf-8")
-        print(green(f"\n  Updated: {config_path}"))
-        for ch in changes:
-            print(f"    {cyan('→')} {ch}")
-        if not changes:
-            print(yellow("  (no keys matched — no changes made)"))
+        try:
+            compile(patched_text, str(config_path), "exec")
+        except SyntaxError as exc:  # never overwrite a working config with a broken one
+            print(red(f"\n  Not written: the patched config.py would not be valid Python ({exc}). "
+                      f"{config_path} is unchanged; edit it by hand."))
+        else:
+            config_path.write_text(patched_text, encoding="utf-8")
+            print(green(f"\n  Updated: {config_path}"))
+            for ch in changes:
+                colour = yellow if "NOT changed" in ch else str
+                print(f"    {cyan('→')} {colour(ch)}")
+            if not changes:
+                print(yellow("  (no keys matched — no changes made)"))
     else:
         config_text = _build_config(provider, capital, start_date, end_expr, mode, symbols_or_portfolio)
         config_path.write_text(config_text, encoding="utf-8")
         print(green(f"\n  Written: {config_path}"))
 
-    # Write .env if polygon key supplied
-    if polygon_api_key:
+    # Write .env if an API key was supplied
+    if api_key:
         env_path = project_root / ".env"
-        marker = "POLYGON_API_KEY="
-        existing = env_path.read_text(encoding="utf-8") if env_path.exists() else ""
-        if marker not in existing:
-            with env_path.open("a", encoding="utf-8") as fh:
-                if existing and not existing.endswith("\n"):
-                    fh.write("\n")
-                fh.write(f"POLYGON_API_KEY={polygon_api_key}\n")
-            print(green(f"  Written: {env_path}  (POLYGON_API_KEY appended)"))
+        if _append_env_key(env_path, api_key_name, api_key):
+            print(green(f"  Written: {env_path}  ({api_key_name} appended)"))
         else:
-            print(yellow(f"  Skipped: {env_path}  (POLYGON_API_KEY already present)"))
+            print(yellow(f"  Skipped: {env_path}  ({api_key_name} already present)"))
 
     # Next steps
     print()

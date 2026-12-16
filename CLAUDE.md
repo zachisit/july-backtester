@@ -54,6 +54,7 @@ services/polygon_service.py        # Polygon.io REST API
 services/norgate_service.py        # Norgate Data local API
 services/yahoo_service.py          # Yahoo Finance via yfinance (no API key)
 services/csv_service.py            # Local CSV files ({csv_data_dir}/{SYMBOL}.csv)
+services/databento_service.py      # Databento historical API (#609): unadjusted bars, cost-capped, cached
 tickers_to_scan/                   # JSON ticker lists (nasdaq_100.json, sp-500.json, etc.)
 scripts/                           # One-off diagnostic and utility scripts (NOT part of the pipeline)
 scripts/debug_data.py              # Compares Polygon vs Yahoo SPY data; run with: python scripts/debug_data.py
@@ -498,6 +499,19 @@ printed extreme. The level is **static — it does not trail**.
 The Parquet reader includes every bar on the final UTC date, including daily bars stamped at exchange-local midnight. With `end_date=None`, it reads all available bars from the start date.
 
 Under `data_provider = "parquet"`, an index-prefixed request (`I:VIX`, `$I:VIX`, `^VIX`, `^GSPC`) with no file under its literal spelling (`I_VIX.parquet`) tries the Norgate index spelling `$<CANONICAL>` (`$VIX`, `$SPX`). It reads the bare `<CANONICAL>.parquet` as the index **only** with `parquet_bare_index_files: True` (default `False`), the user's statement that the folder stores indices under bare names (the CSV convention). This is never inferred from the folder: a subset of the Norgate corpus has no `$` files either, and its `VIX.parquet` is still the stock. In the Norgate corpus a bare file is another security: `VIX.parquet` is VIX the stock (from 2018, closes ~150), and `TNX.parquet` is an equity too. Before #521 the default `I:VIX` / `I:TNX` dependencies silently loaded those, so VIX-gated parquet runs before this fix read the wrong series. The corpus has no `$TNX`, so `I:TNX` now returns None with a warning rather than an equity: use another provider for TNX-gated strategies, and do not expect any 10-year-yield file in the corpus (Polygon's `I:TNX` starts 2023-02-14, #261). **Results-changing:** VIX-gated parquet backtests from 2018 on, and TNX-gated ones throughout, differ from pre-#521 runs; list this under results-changing in the next HISTORY entry. Bare requests (`VIX`) and literal `$VIX` are unchanged. `main.py` passes comparison/dependency symbols to the parquet reader **unchanged** (`_comparison_fetch_symbol`). Pre-normalising there stripped `I:` and handed the reader a bare `VIX`, which brought the bug back during real runs (PR #522 review). Other providers still get `normalize_ticker`'s spelling. Tests: `tests/test_parquet_service.py::TestIndexPrefixNeverLoadsBareEquity`, and `tests/test_main_parquet_index_deps.py` through `main.main()`.
+
+### Databento (`data_provider = "databento"`, #609)
+
+- **File**: `services/databento_service.py`; `databento` is imported lazily and pinned in `requirements.txt`. `services/services.py` returns it unwrapped (it caches itself).
+- **Key**: `DATABENTO_API_KEY` (name via `databento_api_secret_name`). The S1 guard exits 1 without it. The S2 check exits 1 when `price_adjustment != "none"`: bars are as traded.
+- **Routing** (`build_request`): equities use `EQUS.SUMMARY` (D/W/M) or `XNAS.ITCH` (H/MIN), override with `databento_dataset`. Futures use `GLBX.MDP3`: `ES.c.0`-style continuous symbols (`helpers/instruments.CONTINUOUS_RE`, case-sensitive, not back-adjusted) or contract months. A futures root missing from `FUTURES_POINT_VALUES`/`FUTURES_TICK_SIZES` raises `DatabentoSymbolError` unless config gives an `asset_class: future` override plus `point_values` and `tick_sizes` entries.
+- **Indices** (`I:`, `$`, `^`) return `None` with no network call; `normalize_ticker(..., "databento")` passes symbols through unchanged.
+- **Range clamp**: requests are clamped to `get_dataset_range` (free, cached). `EQUS.SUMMARY` starts 2024-07-02, so earlier starts move forward with one warning. Unclamped, Databento 422s.
+- **Cost**: every request is priced via `metadata.get_cost` (free). `databento_max_cost_usd` (default 5.0) caps the **run's total** (`_run_spend_usd`; cache hits and failed downloads don't count). `DatabentoRefusal` (cost / adjustment / symbol) makes `main.py` exit 1 on every fetch path (comparison tickers, portfolio, extra symbols — `helpers/extra_symbols` re-raises it — intrabar, target-weight).
+- **Cache**: `helpers/caching` under `DATABENTO-{dataset}-{symbol}` / `dbn-{tf}`, so it can't collide with Polygon.
+- **Resampling**: native bars are trimmed to `end_date` before aggregating. Intraday multiples are labelled by bar start; W/M by their last real bar.
+- **New-user path**: the `--init` wizard (writes the key, `price_adjustment: "none"`, `pit_warmup_days: 0`, strips index tickers from `comparison_tickers`; all restored when switching away; works on the tracked `config.py`, which is the path every new user takes), `examples/configs/config_databento.py`, or `--provider databento --set price_adjustment=none`. README has the user-facing section.
+- **Tests** (all offline; nothing here may call the paid API): `tests/test_databento_service.py` (real DBN decoder), `tests/test_databento_e2e.py` (full `main.py` runs against `tests/_databento_fake.py`, which serves genuine DBN bytes, models dataset start dates, and must redirect the cache), `tests/test_init_wizard_databento.py`.
 
 ### Wiring
 
