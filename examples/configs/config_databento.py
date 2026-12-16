@@ -5,8 +5,8 @@ CONFIG EXAMPLE: Databento Data Provider
 Backtests a small US equity basket on Databento's official consolidated daily
 bars (dataset EQUS.SUMMARY).
 
-Databento is PAY-PER-USE. Every request is priced first (a free call) and
-refused above "databento_max_cost_usd". This example (5 symbols, ~2.5 years of
+Databento is PAY-PER-USE. Every request is priced first (a free call), and
+"databento_max_cost_usd" caps the run's total spend. This example (5 symbols, ~2.5 years of
 daily bars) costs well under $0.01, and repeat runs within 24h come from the
 local cache at no cost.
 
@@ -38,7 +38,7 @@ CONFIG = {
     # --- Data Provider ---
     "data_provider": "databento",
     "price_adjustment": "none",          # required: Databento bars are unadjusted
-    "databento_max_cost_usd": 5.0,       # refuse any single request priced above this
+    "databento_max_cost_usd": 5.0,       # cap on this run's TOTAL Databento spend (USD)
     # Optional overrides (defaults shown):
     # "databento_api_secret_name": "DATABENTO_API_KEY",
     # "databento_dataset": None,          # None = EQUS.SUMMARY daily / XNAS.ITCH intraday

@@ -57,6 +57,17 @@ def _dependency_warning_for_failed_fetch(symbol: str, dependencies: dict) -> str
     )
 
 
+def _is_provider_refusal(exc: BaseException) -> bool:
+    """True for a provider refusal the user must fix (Databento cost cap, price basis, symbol).
+
+    Imported lazily so non-Databento runs never load the Databento service.
+    """
+    if not str(CONFIG.get("data_provider", "")).lower() == "databento":
+        return False
+    from services.databento_service import DatabentoRefusal
+    return isinstance(exc, DatabentoRefusal)
+
+
 def _comparison_fetch_symbol(symbol: str, provider: str) -> str:
     """The spelling main.py passes to the fetcher for a comparison/dependency symbol.
 
@@ -1131,6 +1142,8 @@ def main():
                 logger.warning(f"Benchmark '{label}' (symbol: {symbol}) not available — skipping")
     except Exception as e:
         logger.error(f"FATAL: Could not fetch dependency data: {e}")
+        if _is_provider_refusal(e):
+            sys.exit(1)   # a refusal the user must fix is a failed run, not exit 0 (#609)
         return
 
     # --- STRATEGY EXTRA SYMBOLS (#569) ---
@@ -1331,7 +1344,13 @@ def main():
         _kept_short_lived = []
         portfolio_data = {}
         for symbol in tqdm(symbols, desc="  -> Fetching & Preparing Data", unit=" symbols"):
-            df = data_fetcher(symbol, _fetch_start, CONFIG["end_date"], CONFIG)
+            try:
+                df = data_fetcher(symbol, _fetch_start, CONFIG["end_date"], CONFIG)
+            except Exception as _fetch_err:
+                if not _is_provider_refusal(_fetch_err):
+                    raise
+                logger.error(f"FATAL: data provider refused '{symbol}': {_fetch_err}")
+                sys.exit(1)
             if df is None:
                 _fetch_failures.append({"portfolio": portfolio_name, "symbol": symbol,
                                         "reason": "fetch_returned_none"})

@@ -18,7 +18,7 @@ CONFIG = {
     # "polygon" | "norgate" | "yahoo" | "csv" | "parquet" | "databento"
     # databento: set DATABENTO_API_KEY in .env and price_adjustment="none"
     # (its bars are unadjusted). Optional keys: databento_dataset,
-    # databento_futures_dataset, databento_max_cost_usd (default 5.0).
+    # databento_futures_dataset, databento_max_cost_usd (cap on a run's TOTAL spend, default 5.0).
     # polygon_api_secret_name: name of the env-var / .env key that holds the key.
     "data_provider": "polygon",
     "polygon_api_secret_name": "POLYGON_API_KEY",

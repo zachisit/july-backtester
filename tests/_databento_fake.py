@@ -19,7 +19,13 @@ import zlib
 import numpy as np
 import pandas as pd
 
-AVAILABLE_START = "2018-05-01T00:00:00.000000000Z"
+# Real first days per dataset (live metadata, 2026-12-15). EQUS.SUMMARY's start
+# is what makes the provider clamp early start dates in a real run.
+AVAILABLE_START = {
+    "EQUS.SUMMARY": "2024-07-02T00:00:00.000000000Z",
+    "XNAS.ITCH": "2018-05-01T00:00:00.000000000Z",
+    "GLBX.MDP3": "2010-06-06T00:00:00.000000000Z",
+}
 AVAILABLE_END = "2030-01-01T00:00:00.000000000Z"
 _NS_DAY = 86_400_000_000_000
 
@@ -69,12 +75,16 @@ def _dbn_store(symbol: str, start, end, schema: str, dataset: str):
 class _Metadata:
     def get_dataset_range(self, dataset):
         _log("get_dataset_range", dataset=dataset)
-        rng = {"start": AVAILABLE_START, "end": AVAILABLE_END}
+        rng = {"start": AVAILABLE_START[dataset], "end": AVAILABLE_END}
         return {**rng, "schema": {"ohlcv-1d": dict(rng)}}
 
     def get_cost(self, **kw):
         _log("get_cost", **kw)
-        return 0.01
+        # The real API also 422s here; the service must have clamped first.
+        start = pd.Timestamp(kw["start"])
+        if start < pd.Timestamp(AVAILABLE_START[kw["dataset"]]):
+            raise RuntimeError(f"422 data_start_before_available_start: {start}")
+        return float(os.environ.get("DATABENTO_FAKE_COST", "0.01"))
 
 
 class _Timeseries:

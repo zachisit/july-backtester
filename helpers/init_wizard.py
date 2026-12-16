@@ -118,9 +118,35 @@ PROVIDER_API_KEYS = {
 DATABENTO_DAILY_START = "2024-07-02"
 
 
+# config.py's shipped default; restored when a user switches away from Databento.
+DEFAULT_PIT_WARMUP_DAYS = 400
+
+
+def _comparison_tickers_block(provider: str) -> str:
+    """comparison_tickers for a generated config (main.py requires the key).
+
+    Databento serves no index data, so its config leaves out I:VIX / I:TNX:
+    they would only log warnings and skip VIX-filtered strategies.
+    """
+    rows = ['        {"symbol": "SPY", "role": "both"},',
+            '        {"symbol": "QQQ", "role": "benchmark"},']
+    if provider != "databento":
+        rows += ['        {"symbol": "I:VIX", "role": "dependency"},',
+                 '        {"symbol": "I:TNX", "role": "dependency"},']
+    return '    "comparison_tickers": [\n' + "\n".join(rows) + '\n    ],\n'
+
+
 def _price_adjustment_for(provider: str) -> str:
     """Databento serves unadjusted bars only; main.py refuses anything else."""
     return "none" if provider == "databento" else "total_return"
+
+
+def _warmup_line(provider: str) -> str:
+    """Databento has no daily stock bars before its dataset start: skip warm-up."""
+    if provider != "databento":
+        return ""
+    return ('    # No Databento daily bars exist before the start date, so no warm-up fetch.\n'
+            '    "pit_warmup_days": 0,\n')
 
 
 def _append_env_key(env_path: Path, name: str, value: str) -> bool:
@@ -183,7 +209,7 @@ def _build_config(
             '    # Databento bars are unadjusted, so price_adjustment must be "none";\n'
             f'    # official daily stock bars start {DATABENTO_DAILY_START}. Index tickers\n'
             '    # (I:VIX, I:TNX) are not served. Each request is priced first and\n'
-            '    # refused above databento_max_cost_usd.\n'
+            '    # the run stops before its total exceeds databento_max_cost_usd.\n'
             '    "databento_max_cost_usd": 5.0,\n'
         )
 
@@ -225,6 +251,8 @@ f'    # SECTION 4: PRICE ADJUSTMENT & BENCHMARKS\n'
 f'    # ============================================================\n'
 f'    "price_adjustment": "{_price_adjustment_for(provider)}",\n'
 f'    "benchmark_symbol": "SPY",\n'
+f'{_comparison_tickers_block(provider)}'
+f'{_warmup_line(provider)}'
 f'\n'
 f'    # ============================================================\n'
 f'    # SECTION 5: FILE OUTPUT\n'
@@ -339,6 +367,8 @@ def _patch_existing_config(
     """
     text = config_path.read_text(encoding="utf-8")
     changes: list[str] = []
+    _prev = re.search(r'"data_provider"\s*:\s*"([^"]*)"', text)
+    previous_provider = _prev.group(1).lower() if _prev else ""
 
     # --- data_provider ---
     new_text, n = re.subn(
@@ -350,16 +380,22 @@ def _patch_existing_config(
         text = new_text
         changes.append(f'data_provider → "{provider}"')
 
-    # --- price_adjustment (Databento only serves unadjusted bars) ---
+    # --- Databento-specific keys: set when switching to it, restored when leaving ---
     if provider == "databento":
-        new_text, n = re.subn(
-            r'("price_adjustment"\s*:\s*)"[^"]*"',
-            r'\1"none"',
-            text,
-        )
+        adj, warm, why = "none", 0, "(Databento bars are unadjusted; no data before the start)"
+    elif previous_provider == "databento":
+        adj, warm, why = "total_return", DEFAULT_PIT_WARMUP_DAYS, "(restored after leaving Databento)"
+    else:
+        adj = None
+    if adj is not None:
+        new_text, n = re.subn(r'("price_adjustment"\s*:\s*)"[^"]*"', rf'\1"{adj}"', text)
         if n:
             text = new_text
-            changes.append('price_adjustment → "none" (Databento bars are unadjusted)')
+            changes.append(f'price_adjustment → "{adj}" {why}')
+        new_text, n = re.subn(r'("pit_warmup_days"\s*:\s*)(None|\d+)', rf'\g<1>{warm}', text)
+        if n:
+            text = new_text
+            changes.append(f"pit_warmup_days → {warm} {why}")
 
     # --- initial_capital ---
     new_text, n = re.subn(
@@ -538,6 +574,10 @@ def run_init_wizard() -> None:
         print(green(f"\n  Updated: {config_path}"))
         for ch in changes:
             print(f"    {cyan('→')} {ch}")
+        if provider == "databento":
+            print(yellow("  Note: Databento serves no index data. Remove I:VIX / I:TNX from "
+                         "comparison_tickers in config.py to avoid warnings; strategies that "
+                         "need them are skipped."))
         if not changes:
             print(yellow("  (no keys matched — no changes made)"))
     else:

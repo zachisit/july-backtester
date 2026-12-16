@@ -29,7 +29,7 @@ PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 TIMEOUT = 240
 
 
-def _run(tmp_path, patches: dict):
+def _run(tmp_path, patches: dict, *, replace_config: bool = False, cost: float | None = None):
     name = f"dbn-e2e-{uuid.uuid4().hex[:8]}"
     log = tmp_path / "calls.jsonl"
     cache = tmp_path / "cache"
@@ -38,6 +38,7 @@ def _run(tmp_path, patches: dict):
         f"sys.path.insert(0, {PROJECT_ROOT!r})",
         f"sys.path.insert(0, {os.path.join(PROJECT_ROOT, 'tests')!r})",
         "import config",
+        *(["config.CONFIG.clear()"] if replace_config else []),
         *[f"config.CONFIG[{k!r}] = {v!r}" for k, v in patches.items()],
         "import _databento_fake",
         f"_databento_fake.install(cache_dir={str(cache)!r})",
@@ -50,7 +51,8 @@ def _run(tmp_path, patches: dict):
     wrapper.write_text("\n".join(lines) + "\n", encoding="utf-8")
     env = {**os.environ, "DATABENTO_API_KEY": "db-fake-offline-key",
            "DATABENTO_FAKE_LOG": str(log), "POLYGON_API_KEY": ""}
-    env.pop("DATABENTO_LIVE", None)
+    if cost is not None:
+        env["DATABENTO_FAKE_COST"] = str(cost)
     proc = subprocess.run([sys.executable, str(wrapper)], capture_output=True, text=True,
                           encoding="utf-8", errors="replace", env=env, cwd=PROJECT_ROOT,
                           timeout=TIMEOUT)
@@ -67,8 +69,10 @@ def equity_run(tmp_path_factory):
     proc, runs, calls, cache = _run(tmp_path, {
         "data_provider": "databento",
         "price_adjustment": "none",
-        "start_date": "2021-01-04",
-        "end_date": "2023-12-29",
+        # Before EQUS.SUMMARY's 2024-07-02 start, with the default 400-day
+        # warm-up: the run must clamp forward rather than 422 into empty data.
+        "start_date": "2024-01-02",
+        "end_date": "2026-11-30",
         "portfolios": {"Databento E2E": ["AAPL", "MSFT", "NVDA"]},
         "strategies": ["SMA Crossover (20d/50d)", "EMA Crossover w/ VIX-Only Filter"],
         "comparison_tickers": [
@@ -134,6 +138,13 @@ def test_requests_cover_portfolio_and_benchmarks_but_no_indices(equity_run):
             assert c["stype_in"] == "raw_symbol"
 
 
+def test_early_start_is_clamped_to_dataset_start(equity_run):
+    proc, _, calls, *_ = equity_run
+    assert "starts 2024-07-02; requests before that are clamped" in proc.stdout + proc.stderr
+    starts = {c["start"][:10] for c in calls if c["call"] == "get_range"}
+    assert starts == {"2024-07-02"}
+
+
 def test_vix_dependent_strategy_is_skipped_not_crashed(equity_run):
     proc, *_ = equity_run
     out = proc.stdout + proc.stderr
@@ -175,7 +186,7 @@ def test_example_config_has_no_unknown_keys():
 def test_example_config_runs_end_to_end(tmp_path):
     cfg = _example_config()
     cfg["end_date"] = "2026-11-30"   # deterministic; the file uses today's date
-    proc, runs, calls, _ = _run(tmp_path, cfg)
+    proc, runs, calls, _ = _run(tmp_path, cfg, replace_config=True)   # example ALONE, as after `cp`
     try:
         out = proc.stdout + proc.stderr
         assert proc.returncode == 0, out[-3000:]
@@ -185,6 +196,53 @@ def test_example_config_runs_end_to_end(tmp_path):
         assert set(summary["Strategy"]) == {"SMA Crossover (20d/50d)", "MACD Crossover (12/26/9)"}
         starts = {c["start"][:10] for c in calls if c["call"] == "get_range"}
         assert starts == {"2024-07-02"}             # no warm-up request before the dataset
+    finally:
+        for r in runs:
+            shutil.rmtree(r, ignore_errors=True)
+
+
+# ---------------------------------------------------------------------------
+# A refusal the user must fix is a FAILED run (review #1: it exited 0)
+# ---------------------------------------------------------------------------
+
+def _small_run(tmp_path, **kw):
+    cfg = _example_config()
+    cfg["end_date"] = "2026-11-30"
+    proc, runs, calls, _ = _run(tmp_path, cfg, replace_config=True, **kw)
+    for r in runs:
+        shutil.rmtree(r, ignore_errors=True)
+    return proc, calls
+
+
+def test_cost_refusal_exits_nonzero(tmp_path):
+    proc, calls = _small_run(tmp_path, cost=99.0)
+    assert proc.returncode == 1, (proc.stdout + proc.stderr)[-2000:]
+    assert "databento_max_cost_usd" in proc.stdout + proc.stderr
+    assert not [c for c in calls if c["call"] == "get_range"]   # nothing downloaded
+
+
+def test_run_budget_stops_the_run_partway(tmp_path):
+    # $2 a request under the example's $5 cap: two downloads, then exit 1.
+    proc, calls = _small_run(tmp_path, cost=2.0)
+    assert proc.returncode == 1
+    assert "already spent" in proc.stdout + proc.stderr
+    assert len([c for c in calls if c["call"] == "get_range"]) == 2
+
+
+def test_wizard_generated_config_runs_end_to_end(tmp_path):
+    # The --init route: the exact config the wizard writes, run on its own.
+    from helpers.init_wizard import _build_config
+    text = _build_config("databento", 100000.0, "2024-07-02", '"2026-11-30"', "single",
+                         ["AAPL", "MSFT", "NVDA"])
+    namespace: dict = {}
+    exec(compile(text, "config.py", "exec"), namespace)  # noqa: S102
+    cfg = dict(namespace["CONFIG"], strategies=["SMA Crossover (20d/50d)"], min_bars_required=100)
+    proc, runs, calls, _ = _run(tmp_path, cfg, replace_config=True)
+    try:
+        out = proc.stdout + proc.stderr
+        assert proc.returncode == 0, out[-3000:]
+        assert "All portfolio simulations complete" in out
+        assert "does not serve index" not in out and "are clamped" not in out
     finally:
         for r in runs:
             shutil.rmtree(r, ignore_errors=True)

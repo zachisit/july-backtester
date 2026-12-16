@@ -38,6 +38,24 @@ class TestBuildConfig:
         assert DATABENTO_DAILY_START in text
         assert "POLYGON_API_KEY" not in text
 
+    def test_every_provider_config_has_parseable_comparison_tickers(self):
+        # A from-scratch --init config used to omit the key, and main.py raises without it.
+        from helpers.comparison_tickers import parse_comparison_tickers
+        for provider in ("yahoo", "polygon", "csv", "norgate", "databento"):
+            cfg = _config_dict(_build_config(provider, 1.0, "2024-07-02", END, "single", ["SPY"]))
+            parsed = parse_comparison_tickers(cfg)
+            assert "SPY" in parsed["all_symbols"]
+
+    def test_databento_config_has_no_index_tickers_and_no_warmup(self):
+        cfg = _config_dict(_build_config("databento", 1.0, "2024-07-02", END, "single", ["SPY"]))
+        assert not any(t["symbol"].startswith("I:") for t in cfg["comparison_tickers"])
+        assert cfg["pit_warmup_days"] == 0
+
+    def test_other_providers_keep_index_tickers(self):
+        cfg = _config_dict(_build_config("yahoo", 1.0, "2010-01-01", END, "single", ["SPY"]))
+        assert {"I:VIX", "I:TNX"} <= {t["symbol"] for t in cfg["comparison_tickers"]}
+        assert "pit_warmup_days" not in cfg
+
     def test_other_providers_unchanged(self):
         for provider in ("yahoo", "polygon", "csv", "norgate"):
             cfg = _config_dict(_build_config(provider, 1.0, "2010-01-01", END, "single", ["SPY"]))
@@ -55,7 +73,26 @@ class TestPatchExistingConfig:
         assert '"price_adjustment": "none"' in text
         assert any("price_adjustment" in c for c in changes)
 
+    def test_switching_to_databento_disables_warmup(self, tmp_path):
+        path = tmp_path / "config.py"
+        path.write_text('CONFIG = {\n    "data_provider": "polygon",\n    "price_adjustment": "total_return",\n'
+                        '    "pit_warmup_days": 400,\n}\n', encoding="utf-8")
+        text, _ = _patch_existing_config(path, "databento", 1.0, "2024-07-02", "single", ["SPY"])
+        assert '"pit_warmup_days": 0' in text
+
+    def test_switching_away_from_databento_restores_adjusted_prices(self, tmp_path):
+        # Review #3: leaving "none" behind silently fed unadjusted bars to Yahoo/Polygon.
+        path = tmp_path / "config.py"
+        path.write_text('CONFIG = {\n    "data_provider": "databento",\n    "price_adjustment": "none",\n'
+                        '    "pit_warmup_days": 0,\n}\n', encoding="utf-8")
+        text, changes = _patch_existing_config(path, "yahoo", 1.0, "2010-01-01", "single", ["SPY"])
+        assert '"data_provider": "yahoo"' in text
+        assert '"price_adjustment": "total_return"' in text
+        assert '"pit_warmup_days": 400' in text
+        assert any("restored" in c for c in changes)
+
     def test_other_providers_leave_price_adjustment_alone(self, tmp_path):
+        # A user's own "none" on a non-Databento config is their choice: keep it.
         path = tmp_path / "config.py"
         path.write_text('CONFIG = {\n    "price_adjustment": "none",\n}\n', encoding="utf-8")
         text, _ = _patch_existing_config(path, "yahoo", 1.0, "2010-01-01", "single", ["SPY"])

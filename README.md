@@ -288,6 +288,11 @@ historical API.
      python main.py --provider databento --set price_adjustment=none --start 2024-07-02
      ```
 
+     The default `config.py` still lists the `I:VIX` / `I:TNX` index tickers
+     and a 400-day indicator warm-up. Databento skips the index tickers with a
+     warning (strategies that need VIX are skipped), and the warm-up start is
+     moved forward. Both are harmless. The wizard and the example config avoid them.
+
 5. **Check the setup without fetching anything**, then run:
 
    ```bash
@@ -301,7 +306,7 @@ historical API.
 |---|---|---|
 | `data_provider` | — | `"databento"` |
 | `price_adjustment` | `"total_return"` | **Must be `"none"`.** Databento bars are as traded; the run stops at startup otherwise |
-| `databento_max_cost_usd` | `5.0` | Every request is priced first (a free call). Any single request priced above this is refused before downloading |
+| `databento_max_cost_usd` | `5.0` | Cap on the run's **total** Databento spend. Each request is priced first (a free call), and the run stops before any download that would exceed it |
 | `databento_api_secret_name` | `"DATABENTO_API_KEY"` | Name of the `.env` / environment variable holding the key |
 | `databento_dataset` | `None` | Equity dataset override. `None` = `EQUS.SUMMARY` for daily/weekly/monthly, `XNAS.ITCH` for hourly/minute |
 | `databento_futures_dataset` | `"GLBX.MDP3"` | Futures dataset (CME Globex) |
@@ -320,39 +325,31 @@ historical API.
 - **Unadjusted prices.** Splits and dividends aren't applied, so a split shows
   up as a one-day price jump that strategies may trade on. Use Polygon, Norgate
   or Yahoo when you need adjusted history.
-- **Daily stock history starts 2024-07-02.** That's when Databento's official
-  consolidated daily bars (`EQUS.SUMMARY`) begin. Over the second half of 2024
-  they matched Polygon's unadjusted closes and volume exactly. Earlier start
-  dates are moved forward to 2024-07-02 with one warning, so set
-  `pit_warmup_days: 0` or expect warm-up indicators to start late. The datasets
-  with longer history serve UTC-day bars that include after-hours trading
-  (closes off by 8–36 bp, single-exchange volume), so the provider doesn't use
-  them for daily bars.
-- **Intraday stock bars** (`timeframe: "H"` / `"MIN"`) come from `XNAS.ITCH`
-  (from 2018-05). They include extended hours, and volume is Nasdaq-only, which
-  makes ADV-based liquidity caps (`max_pct_adv`) stricter.
-- **Futures daily bars** are UTC days, not CME sessions, and haven't been
-  validated against another source yet. Treat futures daily results as
-  provisional.
-- **No delisting data**, so survivorship-bias handling is off (same as Yahoo/CSV).
+- **Daily stock history starts 2024-07-02**, when Databento's official
+  consolidated daily bars begin. Earlier start dates are moved forward with a
+  warning.
+- **Intraday stock bars** (`timeframe: "H"` / `"MIN"`) come from Nasdaq's own
+  feed: they include extended hours, and the volume is Nasdaq-only.
+- **Futures**: ES, NQ, CL, GC and the other roots the engine knows work as-is.
+  Any other root needs its contract size in `config.py`, or the run stops
+  and tells you what to add:
 
-### Cost and caching
+  ```python
+  "instruments": {"overrides": {"NG.c.0": {"asset_class": "future"}},
+                  "point_values": {"NG": 10000}},
+  ```
 
-Databento bills by data volume. Daily bars are very cheap: the full
-`EQUS.SUMMARY` history (2024-07 to today) priced at about $0.001 per stock. Minute bars cost roughly $0.13 per stock-year for stocks
-and about $1.30 per year for ES. Each request is cost-checked against
-`databento_max_cost_usd` before anything downloads. Results are cached in
-`data_cache/` for 24 hours, and a cached run makes no API calls and costs
-nothing.
+  Futures daily bars follow the UTC day rather than the CME session.
+- **No delisting data**, so survivorship-bias handling is off (as with Yahoo/CSV).
 
-### Tests
+### Cost
 
-`tests/test_databento_service.py` and `tests/test_databento_e2e.py` run
-offline. The e2e test runs a full `main.py` backtest against a fake Databento
-client that serves genuine Databento-format bars. `tests/test_databento_live.py`
-calls the real API and **costs money**, so it only runs when you set both
-`DATABENTO_LIVE=1` and `DATABENTO_API_KEY`. `scripts/databento_compare.py`
-(also paid; it requires `--allow-spend`) compares Databento bars with Polygon's.
+Databento bills by data volume, and daily bars cost very little. Before
+downloading anything, the backtester prices each request with a free call.
+`databento_max_cost_usd` caps the **total** for the run: if the next request
+would push the run over it, the run stops with an error and nothing more is
+downloaded. Results are cached in `data_cache/` for 24 hours, and a cached run
+makes no paid calls.
 
 ## Norgate Data
 

@@ -1,9 +1,9 @@
 """Tests for services/databento_service.py (#609).
 
-The fixture ``tests/fixtures/databento_spy_ohlcv1d.dbn`` is genuine DBN bytes
-(four SPY ohlcv-1d records, 2024-01-02..05, prices encoded at 1e-9 fixed point),
-so these tests drive the REAL ``DBNStore.to_df`` decode path. Only the network
-client is faked. Live checks are in ``test_databento_live.py``.
+``_spy_store()`` builds genuine DBN bytes with the real encoder (four SPY
+ohlcv-1d records, 2024-01-02..05, prices at 1e-9 fixed point), so these tests
+drive the REAL ``DBNStore.to_df`` decode path. Only the network client is
+faked; nothing here calls Databento.
 """
 
 from __future__ import annotations
@@ -18,7 +18,22 @@ db = pytest.importorskip("databento")
 
 from services import databento_service as svc  # noqa: E402
 
-FIXTURE = Path(__file__).parent / "fixtures" / "databento_spy_ohlcv1d.dbn"
+def _spy_store():
+    """Four genuine DBN ohlcv-1d records: open p, high p+2, low p-2, close p+0.5."""
+    import databento_dbn as dbn
+
+    t0 = int(pd.Timestamp("2024-01-02", tz="UTC").value)
+    day = 86_400_000_000_000
+    meta = dbn.Metadata(dataset="EQUS.SUMMARY", start=t0, stype_in=dbn.SType.RAW_SYMBOL,
+                        stype_out=dbn.SType.INSTRUMENT_ID, schema=dbn.Schema.OHLCV_1D,
+                        symbols=["SPY"], end=t0 + 5 * day)
+    buf = bytearray(meta.encode())
+    fx = lambda x: int(round(x * 1e9))  # noqa: E731
+    for i, p in enumerate(EXPECTED_OPEN):
+        buf += bytes(dbn.OHLCVMsg(dbn.RType.OHLCV_1D, 1, 15144, t0 + i * day,
+                                  fx(p), fx(p + 2), fx(p - 2), fx(p + 0.5), 1_000_000 + i))
+    return db.DBNStore.from_bytes(bytes(buf))
+
 EXPECTED_OPEN = [470.0, 468.5, 467.25, 472.1]
 
 
@@ -40,7 +55,7 @@ def _fake_client(cost=0.01, store=None, raise_on_range=None,
         client.timeseries.get_range.side_effect = raise_on_range
     else:
         client.timeseries.get_range.return_value = (
-            store if store is not None else db.DBNStore.from_bytes(FIXTURE.read_bytes()))
+            store if store is not None else _spy_store())
     return client
 
 
@@ -52,6 +67,7 @@ def _isolated_cache(tmp_path, monkeypatch):
     (tmp_path / "cache").mkdir()
     svc._range_cache.clear()
     svc._clamp_warned.clear()
+    svc.reset_run_spend()
     return tmp_path / "cache"
 
 
@@ -159,6 +175,55 @@ class TestGuards:
         with patch.object(svc, "_get_client", return_value=pricey):
             df = svc.get_price_data("SPY", "2024-01-01", "2024-01-31", _cfg(databento_max_cost_usd=20))
         assert df is not None
+
+    def test_cap_is_a_run_total_not_per_request(self):
+        # Review #2: $2 requests never exceed a $5 cap alone, but three of them do.
+        c = _fake_client(cost=2.0)
+        with patch.object(svc, "_get_client", return_value=c):
+            svc.get_price_data("SPY", "2024-01-01", "2024-01-31", _cfg())
+            svc.get_price_data("AAPL", "2024-01-01", "2024-01-31", _cfg())
+            with pytest.raises(svc.DatabentoCostLimitError, match=r"already spent"):
+                svc.get_price_data("MSFT", "2024-01-01", "2024-01-31", _cfg())
+        assert c.timeseries.get_range.call_count == 2
+
+    def test_cache_hits_do_not_count_toward_the_cap(self):
+        c = _fake_client(cost=3.0)
+        with patch.object(svc, "_get_client", return_value=c):
+            for _ in range(3):
+                svc.get_price_data("SPY", "2024-01-01", "2024-01-31", _cfg())
+        assert c.timeseries.get_range.call_count == 1
+
+    def test_failed_download_is_not_counted(self):
+        c = _fake_client(cost=3.0, raise_on_range=RuntimeError("503"))
+        with patch.object(svc, "_get_client", return_value=c):
+            assert svc.get_price_data("SPY", "2024-01-01", "2024-01-31", _cfg()) is None
+        ok = _fake_client(cost=3.0)
+        with patch.object(svc, "_get_client", return_value=ok):
+            assert svc.get_price_data("AAPL", "2024-01-01", "2024-01-31", _cfg()) is not None
+
+    def test_refusals_share_one_base_class(self):
+        for cls in (svc.DatabentoCostLimitError, svc.DatabentoAdjustmentError, svc.DatabentoSymbolError):
+            assert issubclass(cls, svc.DatabentoRefusal)
+
+    @pytest.mark.parametrize("sym", ["NG.c.0", "ZZZZ.c.0", "6E.v.0"])
+    def test_unknown_futures_root_refused_before_any_call(self, sym):
+        # Review #4: these used to be fetched as futures and sized at $1/point.
+        with patch.object(svc, "_get_client") as gc:
+            with pytest.raises(svc.DatabentoSymbolError, match="point_values"):
+                svc.get_price_data(sym, "2024-01-01", "2024-01-31", _cfg())
+        gc.assert_not_called()
+
+    def test_unknown_root_with_full_spec_is_allowed(self, client):
+        cfg = _cfg(instruments={"overrides": {"NG.c.0": {"asset_class": "future"}},
+                                "point_values": {"NG": 10000}})
+        svc.get_price_data("NG.c.0", "2024-01-01", "2024-01-31", cfg)
+        from helpers.instruments import resolve_instrument
+        assert resolve_instrument("NG.c.0", cfg).point_value == 10000
+
+    def test_override_without_point_value_still_refused(self):
+        cfg = _cfg(instruments={"overrides": {"NG.c.0": {"asset_class": "future"}}})
+        with pytest.raises(svc.DatabentoSymbolError):
+            svc.build_request("NG.c.0", cfg)
 
     def test_cost_check_failure_returns_none_without_download(self):
         c = _fake_client(); c.metadata.get_cost.side_effect = RuntimeError("401")
@@ -393,6 +458,13 @@ class TestWiring:
         with patch.dict(services.CONFIG, {"data_provider": "databento"}):
             assert services.get_data_service() is svc.get_price_data
 
+    def test_caching_wrapper_factory_returns_databento_unwrapped(self):
+        # services/services.py used to reference an undefined fetcher for databento
+        # (NameError on first call) and would have double-cached under generic keys.
+        import services.services as wrapper
+        with patch.dict(wrapper.CONFIG, {"data_provider": "databento"}):
+            assert wrapper.get_data_service() is svc.get_price_data
+
     def test_unknown_provider_message_lists_databento(self):
         import services
         with patch.dict(services.CONFIG, {"data_provider": "nope"}):
@@ -443,6 +515,17 @@ class TestContinuousFuturesInstrument:
 
 
 class TestMainKeyGuard:
+    @pytest.fixture(autouse=True)
+    def _no_leftover_run_folders(self):
+        """These subprocess runs write output/runs/<run_id>/: remove the ones they create."""
+        import shutil
+        runs = Path(__file__).resolve().parent.parent / "output" / "runs"
+        before = set(runs.iterdir()) if runs.is_dir() else set()
+        yield
+        after = set(runs.iterdir()) if runs.is_dir() else set()
+        for d in after - before:
+            shutil.rmtree(d, ignore_errors=True)
+
     def _run(self, tmp_path, key):
         from tests import _wrapper_harness as harness
         return harness.run_wrapper(

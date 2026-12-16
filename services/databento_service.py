@@ -19,7 +19,9 @@ Things a user must know (all enforced or logged below):
 * **Index tickers are not served.** ``I:VIX``, ``I:TNX`` and similar return
   ``None`` with a warning. Strategies that depend on them get no data.
 * **Billing is per byte.** Every request is priced with ``metadata.get_cost``
-  first and refused above ``databento_max_cost_usd``.
+  first (a free call). ``databento_max_cost_usd`` caps the TOTAL estimated
+  spend of the run: a request that would push the running total over it is
+  refused before anything downloads.
 * **Cached** in ``data_cache/`` (24h TTL) under a key prefixed with the
   provider and dataset, so it never collides with Polygon's cache for the
   same ticker. A cache hit makes no network call and costs nothing.
@@ -46,7 +48,7 @@ DEFAULT_SECRET_NAME = "DATABENTO_API_KEY"
 DEFAULT_DAILY_EQUITY_DATASET = "EQUS.SUMMARY"   # consolidated daily summary
 DEFAULT_INTRADAY_EQUITY_DATASET = "XNAS.ITCH"   # single venue: volume is Nasdaq-only
 DEFAULT_FUTURES_DATASET = "GLBX.MDP3"           # CME Globex
-DEFAULT_MAX_COST_USD = 5.0
+DEFAULT_MAX_COST_USD = 5.0   # total per run, not per request
 
 # Native Databento schema per engine timeframe. Multipliers and W/M are built
 # by resampling the native bars locally.
@@ -64,16 +66,33 @@ _CALENDAR_RULE = {"W": "W-FRI", "M": "ME"}
 _OHLCV_AGG = {"Open": "first", "High": "max", "Low": "min", "Close": "last", "Volume": "sum"}
 
 _client_cache: dict[str, object] = {}
+# Estimated Databento spend so far in this process (one backtest run = one
+# process; all fetching happens in the main process before workers start).
+_run_spend_usd = 0.0
 _range_cache: dict[tuple[str, str], tuple[pd.Timestamp, pd.Timestamp]] = {}
 _clamp_warned: set[tuple[str, str]] = set()
 
 
-class DatabentoCostLimitError(RuntimeError):
-    """A request would cost more than ``databento_max_cost_usd``."""
+class DatabentoRefusal(RuntimeError):
+    """The provider refused a request the user must fix: the run should stop."""
 
 
-class DatabentoAdjustmentError(ValueError):
+class DatabentoCostLimitError(DatabentoRefusal):
+    """The run's estimated spend would exceed ``databento_max_cost_usd``."""
+
+
+class DatabentoAdjustmentError(DatabentoRefusal, ValueError):
     """Equity data requested under a price convention Databento cannot serve."""
+
+
+class DatabentoSymbolError(DatabentoRefusal, ValueError):
+    """A futures symbol the engine cannot size correctly."""
+
+
+def reset_run_spend() -> None:
+    """Zero the run's spend tally (tests; a long-lived process starting a new run)."""
+    global _run_spend_usd
+    _run_spend_usd = 0.0
 
 
 def is_index_symbol(symbol: str) -> bool:
@@ -90,6 +109,29 @@ def is_futures_symbol(symbol: str, config: dict) -> bool:
     return is_continuous_symbol(symbol) or is_futures_data_symbol(symbol, config)
 
 
+def _require_futures_spec(symbol: str, config: dict) -> None:
+    """Refuse a futures symbol the engine would size as an equity or at $1/point.
+
+    Known roots (helpers/instruments.FUTURES_POINT_VALUES: ES, NQ, CL, GC, ...)
+    pass. Any other root needs both an asset-class override and a point value
+    in config["instruments"]; otherwise NG.c.0 would trade at $1 a point with
+    no margin.
+    """
+    from helpers.instruments import FUTURE, FUTURES_POINT_VALUES, parse_root, resolve_instrument
+
+    root = parse_root(symbol)
+    inst_cfg = config.get("instruments", {}) or {}
+    point_values = {**FUTURES_POINT_VALUES, **(inst_cfg.get("point_values") or {})}
+    if resolve_instrument(symbol, config).asset_class == FUTURE and root in point_values:
+        return
+    raise DatabentoSymbolError(
+        f"Futures symbol '{symbol}' (root '{root}') has no contract spec in the engine, so "
+        f"it would be sized as a stock at $1 a point. Add it to config.py:\n"
+        f'  "instruments": {{"overrides": {{"{symbol}": {{"asset_class": "future"}}}},\n'
+        f'                  "point_values": {{"{root}": <dollars per point>}}}}'
+    )
+
+
 def build_request(symbol: str, config: dict) -> dict:
     """Return the dataset / schema / stype for *symbol* under *config*.
 
@@ -104,6 +146,7 @@ def build_request(symbol: str, config: dict) -> dict:
     schema = _NATIVE_SCHEMA[tf]
 
     if is_futures_symbol(symbol, config):
+        _require_futures_spec(symbol, config)
         dataset = config.get("databento_futures_dataset") or DEFAULT_FUTURES_DATASET
         stype_in = "continuous" if is_continuous_symbol(symbol) else "raw_symbol"
         asset = "future"
@@ -250,22 +293,26 @@ def get_price_data(symbol: str, start_date: str, end_date: str | date | None, co
     query = dict(dataset=req["dataset"], symbols=[symbol], schema=req["schema"],
                  stype_in=req["stype_in"], start=start, end=end)
 
+    global _run_spend_usd
     max_cost = float(config.get("databento_max_cost_usd", DEFAULT_MAX_COST_USD))
     try:
         cost = float(client.metadata.get_cost(**query))
     except Exception as exc:
         logger.error("Databento cost check failed for '%s': %s", symbol, exc)
         return None
-    if cost > max_cost:
+    if _run_spend_usd + cost > max_cost:
         raise DatabentoCostLimitError(
             f"Databento request for '{symbol}' ({req['dataset']} {req['schema']} "
-            f"{start.date()} → {end.date()}) would cost ${cost:.2f}, above "
-            f"databento_max_cost_usd=${max_cost:.2f}. Raise the ceiling to proceed."
+            f"{start.date()} → {end.date()}) is priced at ${cost:.4f}; with ${_run_spend_usd:.4f} "
+            f"already spent this run that exceeds databento_max_cost_usd=${max_cost:.2f} "
+            f"(the cap is the run's total). Nothing was downloaded for it. Raise the cap, "
+            f"or shrink the run (fewer symbols, a shorter period, a coarser timeframe)."
         )
     logger.debug("Databento '%s' cost $%.4f", symbol, cost)
 
     try:
         store = client.timeseries.get_range(**query)
+        _run_spend_usd += cost   # billed once the download succeeds, whatever we do next
         raw = store.to_df(price_type="float", pretty_ts=True, map_symbols=True)
     except Exception as exc:
         logger.error("Databento ERROR fetching '%s': %s", symbol, exc)
