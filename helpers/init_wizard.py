@@ -19,6 +19,7 @@ Design constraints
 from __future__ import annotations
 
 import os
+import ast as _ast
 import re
 import sys
 import textwrap
@@ -136,7 +137,6 @@ def _comparison_tickers_block(provider: str) -> str:
     return '    "comparison_tickers": [\n' + "\n".join(rows) + '\n    ],\n'
 
 
-_COMPARISON_KEY_RE = re.compile(r'["\']comparison_tickers["\']\s*:\s*\[')
 _INDEX_ENTRY_RE = re.compile(
     r'\{\s*["\']symbol["\']\s*:\s*["\'](?:I:|\$|\^)[^"\']*["\'][^{}]*\}\s*,?[ \t]*(?:#[^\n]*)?')
 _DEFAULT_INDEX_SYMBOLS = ("I:VIX", "I:TNX")
@@ -149,13 +149,20 @@ def _is_index_symbol(symbol) -> bool:
 def _comparison_list_span(text: str) -> tuple[int, int] | None:
     """(start, end) of the comparison_tickers list's contents, between its own brackets.
 
-    Scans for the matching ']' while skipping strings and comments, so a one-line
-    list or a comment containing brackets can't end the match in the wrong place.
+    Starts at the list the parsed code actually uses (a commented-out or quoted
+    copy of the key earlier in the file can't mislead it), then scans for the
+    matching ']' while skipping strings and comments.
     """
-    m = _COMPARISON_KEY_RE.search(text)
-    if not m:
+    node = _comparison_node(text)
+    if node is None or not isinstance(node, _ast.List):
         return None
-    depth, i, n = 1, m.end(), len(text)
+    line = text.splitlines(keepends=True)[node.lineno - 1]
+    col = len(line.encode("utf-8")[:node.col_offset].decode("utf-8", errors="ignore"))
+    open_at = sum(len(l) for l in text.splitlines(keepends=True)[:node.lineno - 1]) + col
+    if text[open_at:open_at + 1] != "[":
+        return None
+    depth, i, n = 1, open_at + 1, len(text)
+    start = i
     while i < n:
         c = text[i]
         if c == "#":
@@ -173,27 +180,34 @@ def _comparison_list_span(text: str) -> tuple[int, int] | None:
         elif c == "]":
             depth -= 1
             if depth == 0:
-                return m.end(), i
+                return start, i
         i += 1
     return None
 
 
-def _comparison_symbols(text: str) -> list | None:
-    """The symbols config["comparison_tickers"] holds, or None if the file doesn't parse."""
-    import ast
+def _comparison_node(text: str):
+    """The AST node of config's "comparison_tickers" value, or None."""
     try:
-        tree = ast.parse(text)
+        tree = _ast.parse(text)
     except SyntaxError:
         return None
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Dict):
+    for node in _ast.walk(tree):
+        if isinstance(node, _ast.Dict):
             for key, value in zip(node.keys, node.values):
-                if isinstance(key, ast.Constant) and key.value == "comparison_tickers":
-                    try:
-                        return [d.get("symbol") for d in ast.literal_eval(value)]
-                    except (ValueError, TypeError, AttributeError, SyntaxError):
-                        return None
+                if isinstance(key, _ast.Constant) and key.value == "comparison_tickers":
+                    return value
     return None
+
+
+def _comparison_symbols(text: str) -> list | None:
+    """The symbols config["comparison_tickers"] holds, or None if it can't be read."""
+    node = _comparison_node(text)
+    if node is None:
+        return None
+    try:
+        return [d.get("symbol") for d in _ast.literal_eval(node)]
+    except (ValueError, TypeError, AttributeError, SyntaxError):
+        return None
 
 
 def _patch_index_tickers(text: str, provider: str, previous_provider: str) -> tuple[str, str | None]:
@@ -204,10 +218,19 @@ def _patch_index_tickers(text: str, provider: str, previous_provider: str) -> tu
     The edit is checked by parsing the result: if the list doesn't come out exactly
     as intended (an unusual layout), the text is returned unchanged.
     """
-    span = _comparison_list_span(text)
     before = _comparison_symbols(text)
-    if span is None or before is None:
+    if before is None:
         return text, None
+    if provider == "databento":
+        needed = any(_is_index_symbol(s) for s in before)
+    else:
+        needed = previous_provider == "databento" and any(s not in before for s in _DEFAULT_INDEX_SYMBOLS)
+    manual = ("comparison_tickers NOT changed (unusual layout): "
+              + ("remove the I:VIX / I:TNX entries by hand" if provider == "databento"
+                 else "add I:VIX / I:TNX back by hand"))
+    span = _comparison_list_span(text)
+    if span is None:
+        return text, (manual if needed else None)
     start, end = span
     body = text[start:end]
     if provider == "databento":
@@ -230,7 +253,7 @@ def _patch_index_tickers(text: str, provider: str, previous_provider: str) -> tu
         return text, None
     new_text = text[:start] + new_body + text[end:]
     if _comparison_symbols(new_text) != expected:
-        return text, None
+        return text, manual
     return new_text, change
 
 
@@ -676,13 +699,14 @@ def run_init_wizard() -> None:
         except SyntaxError as exc:  # never overwrite a working config with a broken one
             print(red(f"\n  Not written: the patched config.py would not be valid Python ({exc}). "
                       f"{config_path} is unchanged; edit it by hand."))
-            return
-        config_path.write_text(patched_text, encoding="utf-8")
-        print(green(f"\n  Updated: {config_path}"))
-        for ch in changes:
-            print(f"    {cyan('→')} {ch}")
-        if not changes:
-            print(yellow("  (no keys matched — no changes made)"))
+        else:
+            config_path.write_text(patched_text, encoding="utf-8")
+            print(green(f"\n  Updated: {config_path}"))
+            for ch in changes:
+                colour = yellow if "NOT changed" in ch else str
+                print(f"    {cyan('→')} {colour(ch)}")
+            if not changes:
+                print(yellow("  (no keys matched — no changes made)"))
     else:
         config_text = _build_config(provider, capital, start_date, end_expr, mode, symbols_or_portfolio)
         config_path.write_text(config_text, encoding="utf-8")

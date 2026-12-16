@@ -165,7 +165,25 @@ class TestPatchExistingConfig:
         from helpers.init_wizard import _patch_index_tickers
         text = ('CONFIG = {\n    "comparison_tickers": [\n        {"symbol": "SPY", "role": "both"},\n'
                 '        {"symbol": "I:VIX", "role": "dependency", "meta": {"a": 1}},\n    ],\n}\n')
-        assert _patch_index_tickers(text, "databento", "polygon") == (text, None)
+        out, change = _patch_index_tickers(text, "databento", "polygon")
+        assert out == text and "NOT changed" in change and "by hand" in change   # review #6: say so
+
+    def test_decoy_key_earlier_in_file_does_not_mislead(self):
+        # review #6: a commented-out old block used to make the restore skip silently.
+        from helpers.init_wizard import _patch_index_tickers
+        text = ('CONFIG = {\n    # "comparison_tickers": [ {"symbol": "OLD"},\n'
+                '    "note": "comparison_tickers: [ not this ]",\n'
+                '    "comparison_tickers": [\n        {"symbol": "SPY", "role": "both"},\n    ],\n}\n')
+        out, change = _patch_index_tickers(text, "yahoo", "databento")
+        assert [t["symbol"] for t in _config_dict(out)["comparison_tickers"]] == ["I:VIX", "I:TNX", "SPY"]
+        assert _config_dict(out)["note"] == "comparison_tickers: [ not this ]"
+
+    def test_unicode_before_the_list(self):
+        from helpers.init_wizard import _patch_index_tickers
+        text = ('CONFIG = {"name": "Café ✓", "comparison_tickers": [{"symbol": "SPY", "role": "both"}, '
+                '{"symbol": "I:VIX", "role": "dependency"}]}\n')
+        out, change = _patch_index_tickers(text, "databento", "polygon")
+        assert [t["symbol"] for t in _config_dict(out)["comparison_tickers"]] == ["SPY"] and "removed" in change
 
     def test_unpatchable_layout_is_left_unchanged(self):
         from helpers.init_wizard import _patch_index_tickers
@@ -241,6 +259,18 @@ class TestWizardFlow:
     def test_databento_without_key_skips_env(self):
         _, env_write = self._run(["databento", "", "100000", "", "single", "SPY", "y"])
         env_write.assert_not_called()
+
+    def test_refused_config_write_still_saves_the_key(self, capsys):
+        # review #6: a refused config.py write used to return before the .env step.
+        with patch("helpers.init_wizard._patch_existing_config", return_value=("CONFIG = {", ["x"])), \
+             patch.object(Path, "exists", return_value=True), \
+             patch.object(Path, "write_text") as write, \
+             patch("builtins.input", side_effect=["databento", "db-KEY", "100000", "", "single", "SPY", "y"]), \
+             patch("helpers.init_wizard._append_env_key", return_value=True) as env_write:
+            run_init_wizard()
+        write.assert_not_called()                      # config.py left alone
+        assert env_write.call_args.args[1:] == ("DATABENTO_API_KEY", "db-KEY")
+        assert "Not written" in capsys.readouterr().out
 
     def test_yahoo_default_start_unchanged(self):
         written, _ = self._run(["yahoo", "100000", "", "single", "SPY", "y"])
