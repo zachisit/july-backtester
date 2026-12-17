@@ -7,11 +7,19 @@ external network) answers 429 or 503, drops the connection, or sends headers
 urllib3 cannot parse, and the request goes through the real requests/urllib3
 stack, so the exception text is the one a live run logs. Every record from
 every logger, DEBUG and up, is captured and searched for the fake key.
+
+services/polygon_service.py, helpers/survivorship.py and
+scripts/fetch_fx_minute.py each install urllib3's filter. This process imports
+services and helpers.survivorship, so a call missing from one of them is hidden
+by the other. The last tests run a program in a new interpreter that imports
+only one of the three.
 """
 import importlib.util
 import logging
 import os
 import socket
+import subprocess
+import sys
 import threading
 import time
 import types
@@ -277,3 +285,101 @@ def test_build_merged_dataset_index_failure_logs_no_key(tmp_path, monkeypatch, r
             assert "apiKey=***" in line and "/v2/aggs/ticker/I:SPX/range/1/day/" in line
             assert "503 Server Error" in line
     assert FAKE_KEY not in records.text
+
+
+# Programs that import one module which calls Polygon itself (elajeff on #621),
+# and a backtest's fetcher. The last two arguments are the URLs of a server with
+# malformed headers and of one that answers a normal 200.
+_FX_PROGRAM = """
+from scripts import fetch_fx_minute
+from scripts.fetch_fx_minute import load_pair
+cache_dir, *bases = sys.argv[1:]
+for base in bases:
+    fetch_fx_minute.BASE = base
+    assert load_pair("C:EURUSD", 2024, 2024, cache_dir).empty
+"""
+_DELISTING_PROGRAM = """
+import requests
+from helpers.survivorship import get_delisting_dates
+real_get = requests.get
+for base in sys.argv[1:]:
+    requests.get = lambda url, base=base, **kwargs: real_get(
+        url.replace("https://api.polygon.io", base), **kwargs)
+    assert get_delisting_dates(["AAA"], "polygon", {}) == {}
+"""
+_SERVICES_PROGRAM = """
+from config import CONFIG
+from services import get_data_service, polygon_service
+CONFIG["data_provider"] = "polygon"
+polygon_service.get_cached_data = polygon_service.set_cached_data = lambda *args: None
+fetch = get_data_service()
+for base in sys.argv[1:]:
+    polygon_service._BASE_URL = base
+    assert fetch("AAA", "2023-01-01", "2023-12-31", {"timeframe": "D"}) is None
+"""
+LOGGING_SETUPS = pytest.mark.parametrize(
+    "setup", ["logging.basicConfig()", "logging.basicConfig(level=logging.DEBUG)"],
+    ids=["basicConfig", "basicConfig_DEBUG"])
+
+
+def _run_fresh(setup, program, absent, *args):
+    """Everything ``program`` prints, run in a new interpreter with logging set
+    up by ``setup`` and the fake key, against a malformed and a normal 200.
+    None of the modules in ``absent`` may be imported, so the filter can only
+    come from the module under test."""
+    bad, ok = _Server(BAD_HEADERS), _Server(200)
+    code = (f"import logging, sys\n{setup}\n{program}\n"
+            f"imported = [name for name in {absent!r} if name in sys.modules]\n"
+            "assert not imported, imported\n")
+    try:
+        out = subprocess.run([sys.executable, "-c", code, *args, bad.url, ok.url],
+                             cwd=PROJECT_ROOT, capture_output=True, text=True,
+                             encoding="utf-8", errors="replace",
+                             env={**os.environ, "POLYGON_API_KEY": FAKE_KEY}, timeout=300)
+    finally:
+        bad.close()
+        ok.close()
+    assert out.returncode == 0, out.stderr
+    assert [FAKE_KEY in path for path in bad.paths + ok.paths] == [True, True]  # key sent
+    return out.stdout + out.stderr
+
+
+def _assert_urls_masked(output, path, debug):
+    """Every line that logs the request URL with its query string masks the key:
+    urllib3's warning for the malformed headers and, at DEBUG, its line for each
+    of the two requests."""
+    lines = [line for line in output.splitlines() if f"{path}?" in line]
+    warnings = [line for line in lines
+                if line.startswith("WARNING:urllib3.connection:Failed to parse headers")]
+    requests_logged = [line for line in lines if line.startswith("DEBUG:urllib3.connectionpool:")]
+    count = 2 if debug else 0
+    assert (len(warnings), len(requests_logged), len(lines)) == (1, count, 1 + count), lines
+    for line in lines:
+        assert f"{path}?apiKey=***" in line, line
+    assert FAKE_KEY not in output
+
+
+@LOGGING_SETUPS
+def test_fx_script_without_services_logs_no_key(tmp_path, setup):
+    """load_pair(), imported as scripts/fetch_fx_minute.py's docstring says."""
+    output = _run_fresh(setup, _FX_PROGRAM, ("services", "helpers.survivorship"), str(tmp_path))
+    _assert_urls_masked(output, "/v2/aggs/ticker/C:EURUSD/range/1/minute/2024-01-01/2024-12-31",
+                        debug="DEBUG" in setup)
+
+
+@LOGGING_SETUPS
+def test_delisting_lookup_without_services_logs_no_key(setup):
+    """get_delisting_dates(..., "polygon", ...) from helpers/survivorship.py."""
+    output = _run_fresh(setup, _DELISTING_PROGRAM, ("services", "scripts.fetch_fx_minute"))
+    _assert_urls_masked(output, "/v3/reference/tickers/AAA", debug="DEBUG" in setup)
+
+
+@LOGGING_SETUPS
+def test_backtest_fetcher_logs_no_key(setup):
+    """main.py's fetcher, get_data_service(). A backtest imports
+    helpers.survivorship only when include_delisted is on, so the filter comes
+    from services/polygon_service.py's own call."""
+    output = _run_fresh(setup, _SERVICES_PROGRAM,
+                        ("helpers.survivorship", "scripts.fetch_fx_minute"))
+    _assert_urls_masked(output, "/v2/aggs/ticker/AAA/range/1/day/2023-01-01/2023-12-31",
+                        debug="DEBUG" in setup)
