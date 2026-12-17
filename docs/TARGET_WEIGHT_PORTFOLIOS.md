@@ -121,6 +121,53 @@ risk-weight drift instead of signed exposure.
   A `price_only` run is refused unless `portfolio_allow_price_only=True`. In
   that case page 1 of the report carries a PRICE-ONLY flag.
 
+## Signed target weights (long/short, opt-in)
+
+By default the engine is a long-only cash account and refuses negative
+weights. `portfolio_allow_short=True` (engine: `simulate_target_weights(...,
+allow_short=True)`) lets a plugin return **signed** weights, e.g. `-0.6` for a
+short worth 60% of NAV in IEF. The run then models a **margin account**:
+
+- **Netted book.** One signed share count per symbol, so a symbol is never
+  long and short at once. A long-to-short flip at one open is logged as two
+  fills, `SELL` (the whole long) then `SHORT` (the new size); short-to-long is
+  `COVER` then `BUY`. Each leg pays the symbol's `cost_bps` on its own notional.
+- **Funding.** Long weights must still sum to `<= 1` (no margin loan); the cash
+  sleeve's target is `1 - sum(long weights)`. Short-sale proceeds are credited
+  to cash and held there as collateral, not parked in the sleeve. No
+  settlement lag: every `portfolio_settlement` mode gives the same result.
+  Between rebalances idle cash is not swept into the sleeve.
+- **Financing.** Every close, on short notional (`|shares| x close`): borrow
+  fee debited at `portfolio_short_borrow_fee`, rebate credited at
+  `portfolio_short_rebate_rate`, both annual and converted as
+  `(1 + annual)^(1/252) - 1` (the `htb_rate_annual` convention). The engine
+  has no explicit cash rate (interest comes from holding the sleeve), so the
+  rebate defaults to 0. `"cash_sleeve"` pays instead the sleeve's own
+  close-to-close return minus `portfolio_short_rebate_spread`.
+- **Gross cap.** `portfolio_max_gross_leverage` caps `sum(|w|)`; a row above
+  it is scaled down proportionally and logged as a `gross_capped` event.
+- **Rebalance rule.** As the weight band (first session, product entry/exit,
+  `max |drift| > band`), plus a sign flip; `rebalance_signal_dates` works too.
+- **Ledger.** Adds `long_value`, `short_value` (negative), `gross_exposure`,
+  `net_exposure`, `borrow_fee`, `short_rebate` and `financing` (borrow minus
+  rebate). `cost` stays trading cost only. `metrics.json` gains a `short`
+  block, and `validation` reports `share_shorting`, `max_gross_exposure` and
+  `financing_total`.
+- **Not modelled:** margin calls and maintenance requirements (equity `<= 0`
+  raises `FundingViolation`), borrow recalls, margin-loan interest. Supported
+  with `exposure=None` only; the Phase 0A `eligible` / `allow_missing_prices`
+  / `terminal_events` options are refused.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `portfolio_allow_short` | `False` | opt in; `False` = the long-only engine, byte-identical |
+| `portfolio_short_borrow_fee` | `0.0025` | annual borrow fee on short notional (GC-level, liquid ETFs) |
+| `portfolio_short_rebate_rate` | `0.0` | annual rebate on short notional, or `"cash_sleeve"` |
+| `portfolio_short_rebate_spread` | `0.0` | annual; subtracted only in `"cash_sleeve"` mode |
+| `portfolio_max_gross_leverage` | `None` | cap on `sum(|w|)`; `None` = no cap |
+
+Tests: `tests/test_target_weight_signed.py`.
+
 ## Calendar-rebalanced universes (Phase 0A)
 
 Engine-level options of `simulate_target_weights` for a scheduled

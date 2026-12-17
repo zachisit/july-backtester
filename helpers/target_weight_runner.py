@@ -58,6 +58,12 @@ CONFIG_DEFAULTS = {
     "portfolio_benchmark_cost_bps": 5.0,
     "portfolio_allow_price_only": False,    # True = run on split-only (no dividend) prices
     "portfolio_allow_benchmark_substitution": False,  # True = allow a benchmark run on another ticker
+    # Signed target weights (margin account); all read only when portfolio_allow_short is True.
+    "portfolio_allow_short": False,
+    "portfolio_short_borrow_fee": twp.DEFAULT_SHORT_BORROW_FEE,  # annual, on short notional
+    "portfolio_short_rebate_rate": 0.0,     # annual, or "cash_sleeve"
+    "portfolio_short_rebate_spread": 0.0,   # annual, subtracted in "cash_sleeve" mode
+    "portfolio_max_gross_leverage": None,   # None = no cap on sum(|w|)
 }
 
 #: Settlement series in report order. Every run simulates all three.
@@ -230,9 +236,31 @@ def resolve_settings(entry: dict, config: dict) -> dict:
                 f"shares that name's data. Rename the signal role, drop the map entry, change "
                 f"portfolio_benchmark_ticker, or set portfolio_allow_benchmark_substitution=True "
                 f"to run anyway (the run warns and the report states the substitution).")
+    allow_short = config.get("portfolio_allow_short", False)
+    if not isinstance(allow_short, bool):
+        raise PortfolioConfigError(f"portfolio_allow_short must be True or False; got {allow_short!r}")
+    short = None
+    if allow_short:
+        if entry["exposure"] is not None:
+            raise PortfolioConfigError("portfolio_allow_short=True needs a strategy registered with "
+                                       "exposure=None (per-product weight band)")
+        raw = {"short_borrow_fee": _cfg(config, "portfolio_short_borrow_fee"),
+               "short_rebate_rate": _cfg(config, "portfolio_short_rebate_rate"),
+               "short_rebate_spread": _cfg(config, "portfolio_short_rebate_spread"),
+               "max_gross_leverage": config.get("portfolio_max_gross_leverage")}
+        try:
+            borrow, rebate, spread, cap = twp._validate_short_settings(
+                raw["short_borrow_fee"], raw["short_rebate_rate"], raw["short_rebate_spread"],
+                raw["max_gross_leverage"])
+        except ValueError as exc:
+            raise PortfolioConfigError(f"portfolio_short_* / portfolio_max_gross_leverage invalid: "
+                                       f"{exc}") from exc
+        short = {"allow_short": True, "short_borrow_fee": borrow, "short_rebate_rate": rebate,
+                 "short_rebate_spread": spread, "max_gross_leverage": cap}
     return {"settlement": settlement, "rules": rules, "band": band, "cost_bps": cost_bps,
             "symbol_map": dict(symbol_map), "benchmark_cost_bps": bench_cost,
-            "price_basis": basis, "price_basis_text": basis_text, "risk_free_rate": rf}
+            "price_basis": basis, "price_basis_text": basis_text, "risk_free_rate": rf,
+            "short": short}
 
 
 _INDEX_PREFIXES = ("$I:", "I:", "^", "$")
@@ -487,8 +515,13 @@ def run_target_weight_backtest(config: dict, run_dir: str, run_id: str, fetcher)
     common = dict(exposure=entry["exposure"], band=band, cost_bps=cost_bps,
                   settle_map=settle_map, settlement_rules=rules, initial_capital=capital)
 
+    short = settings["short"]
+    signed = dict(short) if short else {}
+    if short:
+        logger.info(f"  Shorts     : signed weights (margin account); borrow {short['short_borrow_fee']:.2%}/yr, "
+                    f"rebate {short['short_rebate_rate']}, gross cap {short['max_gross_leverage']}")
     runs = {mode: twp.simulate_target_weights(opens, closes, targets, entry["symbols"], cash_symbol,
-                                              settlement=mode, **common)
+                                              settlement=mode, **common, **signed)
             for mode in SETTLEMENT_ORDER}
     result = runs[settlement]
     # comparison_ledger.csv keeps its original meaning (the parity script reads it).
@@ -550,6 +583,16 @@ def run_target_weight_backtest(config: dict, run_dir: str, run_id: str, fetcher)
         "distribution_treatment": settings["price_basis_text"],
         "settlement_calendar": "XNYS sessions minus US federal (bank) holidays; conservative, not a certified broker clearing calendar",
     }
+    if short:
+        # Signed weights: a margin account. Short shares are expected, and every
+        # settlement mode is the same simulation (no settlement lag is modelled).
+        validation.update({
+            "cash_or_holdings_negative": bool(ledger["cash"].min() < 0),
+            "share_shorting": bool((ledger[[f"{s}_shares" for s in entry["symbols"]]] < 0).any().any()),
+            "account_type": "margin (signed target weights; settlement modes identical)",
+            "max_gross_exposure": float(ledger["gross_exposure"].max()),
+            "financing_total": float(ledger["financing"].sum()),
+        })
     states = signals["state"].value_counts().to_dict() if "state" in signals.columns else {}
     final_nav = float(ledger["nav"].iloc[-1])
     full = period_metrics["Full period"]
@@ -569,6 +612,7 @@ def run_target_weight_backtest(config: dict, run_dir: str, run_id: str, fetcher)
         "settlement": settlement,
         "settlement_modes": list(SETTLEMENT_ORDER),
         "settlement_rules": [list(r) for r in rules],
+        **({"short": dict(short)} if short else {}),
         "risk_free_rate": rf,
         "price_basis": settings["price_basis"],
         "substitutions": subs,
