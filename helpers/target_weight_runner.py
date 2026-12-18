@@ -692,8 +692,9 @@ def run_target_weight_backtest(config: dict, run_dir: str, run_id: str, fetcher)
     daily.to_csv(os.path.join(art_dir, "daily_returns.csv"), index_label="date", float_format="%.17g")
     ((1 + daily).groupby(sessions.year).prod() - 1).to_csv(
         os.path.join(art_dir, "annual_returns.csv"), index_label="year")
-    pd.Series(settle_map, name="settlement_date").to_csv(
-        os.path.join(art_dir, "settlement_calendar.csv"), index_label="trade_date")
+    if not short:   # a margin-account run has no settlement lag
+        pd.Series(settle_map, name="settlement_date").to_csv(
+            os.path.join(art_dir, "settlement_calendar.csv"), index_label="trade_date")
     with open(os.path.join(art_dir, "metrics.json"), "w", encoding="utf-8") as fh:
         json.dump(summary, fh, indent=2, default=str)
 

@@ -106,7 +106,9 @@ def _band_pp(band) -> str:
 
 
 def _is_immediate(summary: dict) -> bool:
-    return summary.get("settlement") == "immediate"
+    # A long/short margin run is one simulation; "immediate" settlement there is
+    # not a non-deployable cash-account upper bound.
+    return summary.get("settlement") == "immediate" and not summary.get("short")
 
 
 NON_DEPLOYABLE = ("NON-DEPLOYABLE BENCHMARK: this run reuses sale proceeds at the same open "
@@ -425,12 +427,15 @@ def cost_table(summary: dict) -> pd.DataFrame:
     if _is_short(summary):
         v, sh = summary["validation"], summary["short"]
         rebate = sh.get("short_rebate_rate")
+        def _credit(x):
+            return _money(-float(x or 0.0) + 0.0)   # + 0.0 turns -0.0 into 0.0
+
         rows += [
             {"Symbol": "Short borrow fee", "Cost (bps)": f"{float(sh['short_borrow_fee']) * 1e4:.1f}/yr",
              "Traded notional": "", "Cost paid": _money(v.get("borrow_fee_total"))},
             {"Symbol": "Short rebate (credit)",
              "Cost (bps)": ("sleeve" if rebate == "cash_sleeve" else f"{float(rebate or 0) * 1e4:.1f}/yr"),
-             "Traded notional": "", "Cost paid": _money(-float(v.get("short_rebate_total", 0.0)))},
+             "Traded notional": "", "Cost paid": _credit(v.get("short_rebate_total"))},
             {"Symbol": "Net financing", "Cost (bps)": "", "Traded notional": "",
              "Cost paid": _money(v.get("financing_total"))},
         ]

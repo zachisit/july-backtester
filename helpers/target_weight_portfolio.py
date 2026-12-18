@@ -1249,7 +1249,8 @@ def _simulate_signed(opens, closes, targets, risk_symbols, cash_symbol, *, expos
       *target* row whose ``sum(|w|)`` exceeds the cap is scaled down
       proportionally, and a ``gross_capped`` event is logged. It caps the
       target set at each rebalance, not realised gross exposure: between
-      rebalances price moves can carry gross above the cap (within the band).
+      rebalances price moves can carry gross above the cap, by up to about
+      ``n_risk x band`` (the band is per product).
     * **Rebalance rule.** First session; a held symbol with a zero target; an
       unheld symbol with a non-zero target; a sign flip; or
       ``max |target - current weight| > band``. With

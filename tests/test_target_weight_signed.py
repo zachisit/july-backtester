@@ -461,7 +461,9 @@ def test_end_to_end_runner_with_a_short_book(tmp_path):
     assert s["short"]["allow_short"] is True and s["short"]["max_gross_leverage"] == 1.0
     v = s["validation"]
     assert v["share_shorting"] is True
-    assert v["max_gross_exposure"] <= 1.0 + 0.05 + 1e-9
+    # Cap 1.0 on target gross; the 0.05 band is per product, so realised gross
+    # can drift up to ~n_risk x band above it before a rebalance.
+    assert v["max_gross_exposure"] <= 1.0 + 2 * 0.05 + 1e-9
     assert v["borrowing"] > 0 and v["borrow_fee_total"] > 0
     assert v["cash_interest_added"] is False          # default rebate is 0
     assert v["gross_capped_sessions"] > 0             # 0.5 + 0.6 = 1.1 > 1.0 on even months
@@ -472,6 +474,7 @@ def test_end_to_end_runner_with_a_short_book(tmp_path):
     run_dir = [os.path.join(dp) for dp, _, files in os.walk(art) if "metrics.json" in files][0]
     files = set(os.listdir(run_dir))
     assert "events.csv" in files and "comparison_ledger.csv" not in files
+    assert "settlement_calendar.csv" not in files
     events = pd.read_csv(os.path.join(run_dir, "events.csv"))
     assert (events["Event"] == "gross_capped").sum() == v["gross_capped_sessions"]
     daily = pd.read_csv(os.path.join(run_dir, "daily_returns.csv"), index_col=0)
@@ -496,6 +499,22 @@ def test_end_to_end_runner_with_a_short_book(tmp_path):
     assert "shorts below zero" in ax.get_title(loc="left")
     labels = ax.get_legend_handles_labels()[1]
     assert "Cash (short-sale collateral)" in labels and any(lbl.endswith(" short") for lbl in labels)
+
+
+def test_short_run_with_immediate_settlement_is_not_flagged_non_deployable():
+    from trade_analyzer import portfolio_report as pr
+    assert pr._is_immediate({"settlement": "immediate"})
+    assert not pr._is_immediate({"settlement": "immediate", "short": {"allow_short": True}})
+
+
+def test_zero_rebate_is_not_negative_zero_in_the_cost_table():
+    from trade_analyzer import portfolio_report as pr
+    summary = {"cash_symbol": "BIL", "cost_bps": {"BIL": 1},
+               "costs": {"total": 1.0, "by_symbol": {"BIL": 1.0}, "traded_notional_by_symbol": {"BIL": 1e4}},
+               "short": {"allow_short": True, "short_borrow_fee": 0.0025, "short_rebate_rate": 0.0},
+               "validation": {"borrow_fee_total": 5.0, "short_rebate_total": 0.0, "financing_total": 5.0}}
+    table = pr.cost_table(summary).set_index("Symbol")
+    assert table.loc["Short rebate (credit)", "Cost paid"] == "$0"
 
 
 def test_price_only_short_run_is_flagged():

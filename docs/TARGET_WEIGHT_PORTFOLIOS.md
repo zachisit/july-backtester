@@ -154,7 +154,8 @@ short worth 60% of NAV in IEF. The run then models a **margin account**:
   `sum(|w|)`: a target row above it is scaled down proportionally and logged
   as a `gross_capped` event (written to `events.csv`; counted in
   `validation.gross_capped_sessions`). Realised gross between rebalances can
-  drift above the cap by up to the band.
+  drift above the cap: the band is per product, so by up to about
+  `n_risk x band` before a rebalance fires.
 - **Rebalance rule.** As the weight band (first session, product entry/exit,
   `max |drift| > band`), plus a sign flip; `rebalance_signal_dates` works too.
 - **Ledger.** Adds `long_value`, `short_value` (negative), `gross_exposure`,
