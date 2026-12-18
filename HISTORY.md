@@ -16,6 +16,7 @@ Dates are GitHub release dates; v1.6.1 and v1.7.0, which have tags but no GitHub
 
 ### Fixes
 
+- **Two-argument `build_rebalance_dates` overrides run again** (#622). Since v1.18.0 the hook was always called with a third `schedule` argument, so external drivers that replace `rotation.build_rebalance_dates` with `lambda data, n: dates` failed with `TypeError`. `run_rotation` now falls back to the two-argument call for such overrides and emits a `DeprecationWarning` pointing to `rotation.rebalance_schedule=[dates]` as the supported way to supply custom decision dates.
 - **Sortino ratio calculation corrected** (#573). `calculate_sortino_ratio` averaged the squared shortfalls over only the bars below the minimum acceptable return, instead of over all bars (bars at or above it count as 0, per Sortino & Price). The downside deviation was too large by sqrt(N / N_below), so Sortino was too low by the same factor. **Results change (PDF tearsheet and text report only):** the Sortino on the PDF KPI tile and in the text report. `main.py`'s terminal output and `overall_portfolio_summary.csv` are unchanged.
   - **Size:** returns +2%, +2%, +2%, −2% at a 0% target: 7.94 → 15.87 (×2.0). With about half the bars below target the old value was about 29% too low (new/old ≈ 1.41).
   - Tests: `tests/test_sortino_downside_deviation.py`.
