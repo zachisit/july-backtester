@@ -1246,8 +1246,10 @@ def _simulate_signed(opens, closes, targets, risk_symbols, cash_symbol, *, expos
       rebalance cash equals the short notional. Between rebalances cash is
       not swept (the cash engine's daily parking is off).
     * **Gross cap.** ``max_gross_leverage`` (default ``None`` = no cap): a
-      target row whose ``sum(|w|)`` exceeds the cap is scaled down
-      proportionally, and a ``gross_capped`` event is logged.
+      *target* row whose ``sum(|w|)`` exceeds the cap is scaled down
+      proportionally, and a ``gross_capped`` event is logged. It caps the
+      target set at each rebalance, not realised gross exposure: between
+      rebalances price moves can carry gross above the cap (within the band).
     * **Rebalance rule.** First session; a held symbol with a zero target; an
       unheld symbol with a non-zero target; a sign flip; or
       ``max |target - current weight| > band``. With
@@ -1269,11 +1271,17 @@ def _simulate_signed(opens, closes, targets, risk_symbols, cash_symbol, *, expos
       converted the same way), which follows how this engine already models
       interest (through the sleeve). The default rebate is ``0.0``: the
       engine has no explicit cash rate, and retail accounts are usually paid
-      none.
+      none. Accrual is **one day per session** (1/252 of a year per session,
+      weekends and holidays not counted separately), on the short held at
+      that close. A short opened at an open therefore pays (and earns) a full
+      session on its entry day; a short covered at an open pays nothing that
+      day.
     * **Not modelled.** Margin calls and maintenance requirements, hard-to-
       borrow recalls, dividends owed on shorts beyond what total-return prices
       imply, and margin-loan interest (longs are capped at equity instead).
-      Equity at or below zero raises :class:`FundingViolation`.
+      Equity at or below zero, at any open or close, raises
+      :class:`FundingViolation`. On price-only inputs shorts owe no
+      dividends, which overstates short P&L.
 
     Ledger columns are those of the cash engine (``unsettled`` is always 0)
     plus ``long_value``, ``short_value`` (negative), ``gross_exposure``,
@@ -1316,7 +1324,7 @@ def _simulate_signed(opens, closes, targets, risk_symbols, cash_symbol, *, expos
         for r in np.flatnonzero(over):
             risk_w[r] *= cap / gross[r]
             event_log.append({"Date": dates[r], "Symbol": "", "Event": "gross_capped",
-                              "Detail": f"gross={gross[r]!r} scaled to {cap!r}"})
+                              "Detail": f"target gross={gross[r]:.6g} scaled to {cap:.6g}"})
     schedule = None if rebalance_signal_dates is None else _signal_sessions(dates, rebalance_signal_dates)
     borrow_d = _annual_to_daily(borrow)
     spread_d = _annual_to_daily(spread)
@@ -1340,7 +1348,7 @@ def _simulate_signed(opens, closes, targets, risk_symbols, cash_symbol, *, expos
         old = q * op[i]
         before = float(old.sum()) + cash
         if not before > tiny:
-            raise FundingViolation(f"{date.date()}: account equity {before!r} <= 0 at the open "
+            raise FundingViolation(f"{date.date()}: account equity {before:.6g} <= 0 at the open "
                                    f"(margin calls are not modelled)")
         weights = np.zeros(len(symbols))
         if i > 0:
@@ -1387,7 +1395,7 @@ def _simulate_signed(opens, closes, targets, risk_symbols, cash_symbol, *, expos
         after_open = float((q * op[i]).sum()) + cash
         if not np.isclose(after_open, before - cost, rtol=1e-11, atol=1e-12 * scale):
             raise FundingViolation(f"{date.date()}: open is not self-financing "
-                                   f"({after_open!r} != {before - cost!r})")
+                                   f"({after_open:.6g} != {before - cost:.6g})")
         if (q[k] < -1e-12) or (rebalance and float(np.maximum(q[:n_risk] * op[i, :n_risk], 0).sum())
                                > after_open * (1 + 1e-9)):
             raise FundingViolation(f"{date.date()}: longs exceed equity (margin loans are not modelled)")
@@ -1405,6 +1413,10 @@ def _simulate_signed(opens, closes, targets, risk_symbols, cash_symbol, *, expos
         rebate_paid = short_notional * day_rebate
         cash += rebate_paid - borrow_cost
         nav = float(values.sum()) + cash
+        if not nav > tiny:
+            # Checked at every close, so a wipe-out on the last session is not missed.
+            raise FundingViolation(f"{date.date()}: account equity {nav:.6g} <= 0 at the close "
+                                   f"(margin calls are not modelled)")
         long_value = float(np.maximum(values[:n_risk], 0.0).sum())
         row = {"date": date, "nav": nav, "return": nav / previous - 1,
                "target": target, "exposure_open_before": current,

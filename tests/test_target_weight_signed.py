@@ -155,10 +155,14 @@ class TestFlipAndCosts:
     def test_long_to_short_in_one_rebalance(self):
         fee = 0.002
         r = self._run([0.5, -0.5, -0.5, -0.5, -0.5, -0.5])
-        long_sh = r.ledger["A_shares"].iloc[1]
-        assert long_sh > 0
-        before = r.ledger["CASH_value"].iloc[1] + r.ledger["cash"].iloc[1] + long_sh * self.A_OPEN[2]
+        # Hand-built, independent of the engine's ledger. Session 0: 10,000 in
+        # the sleeve (CASH at 100, no cost). Session 1: long 0.5 N1 of A, sleeve
+        # 0.5 N1, N1 = 10000 - fee * 0.5 N1; cash ends at 0.
+        n1 = 10000.0 / (1 + 0.5 * fee)
+        long_sh = 0.5 * n1 / self.A_OPEN[1]
+        assert r.ledger["A_shares"].iloc[1] == pytest.approx(long_sh, rel=1e-12)
         long_value = long_sh * self.A_OPEN[2]
+        before = 0.5 * n1 + long_value
         # N = before - fee*(long sold + new short); the sleeve trades free here.
         n = (before - fee * long_value) / (1 + 0.5 * fee)
         day = r.fills[r.fills["Date"] == DATES[2]]
@@ -194,6 +198,88 @@ class TestFlipAndCosts:
         # A zero target closes the short exactly.
         assert r.ledger["A_shares"].iloc[5] == 0.0
         assert r.ledger["A_shares"].iloc[4] < 0
+
+
+    def test_band_triggered_partial_cover(self):
+        """A rally grows a -0.5 short past the band; the rebalance covers part of it."""
+        fee, cap = 0.002, 10000.0
+        a_op = [50.0, 50.0, 60.0, 60.0, 61.0, 61.0]
+        a_cl = [50.0, 59.0, 60.0, 60.0, 61.0, 61.0]
+        op, cl = _frames({"A": a_op}, {"A": a_cl})
+        r = twp.simulate_target_weights(op, cl, _targets(A=[-0.5] * 6), ["A"], "CASH", band=0.05,
+                                        cost_bps={"A": 20}, initial_capital=cap, allow_short=True,
+                                        short_borrow_fee=0.0)
+        n1 = cap / (1 + 0.5 * fee)              # session 1: short 0.5 N1, sleeve stays N1
+        sh = 0.5 * n1 / a_op[1]
+        # Short proceeds 0.5 N1, plus the sleeve sold to pay the fee (cap - N1),
+        # minus that fee (0.5 fee N1): cap - N1 = 0.5 fee N1, so cash = 0.5 N1.
+        cash = 0.5 * n1 + (cap - n1) - 0.5 * fee * n1
+        before = n1 + cash - sh * a_op[2]       # session 2 open: short is now ~-0.71 of NAV
+        assert sh * a_op[2] / before > 0.55
+        n2 = (before - fee * sh * a_op[2]) / (1 - 0.5 * fee)
+        a = r.fills[(r.fills["Date"] == DATES[2]) & (r.fills["Symbol"] == "A")]
+        assert list(a["Side"]) == ["COVER"]
+        assert a["Notional"].iloc[0] == pytest.approx(sh * a_op[2] - 0.5 * n2, rel=1e-12)
+        assert a["Cost"].iloc[0] == pytest.approx(fee * (sh * a_op[2] - 0.5 * n2), rel=1e-12)
+        assert r.ledger["A_shares"].iloc[2] == pytest.approx(-0.5 * n2 / a_op[2], rel=1e-12)
+        assert not r.ledger["rebalanced"].iloc[3]
+
+
+# ---------------------------------------------------------------------------
+# Financing combinations and equity checks
+# ---------------------------------------------------------------------------
+
+class TestFinancing:
+    A_OPEN = [100.0, 100.0, 98.0, 95.0, 97.0, 90.0]
+    A_CLOSE = [100.0, 99.0, 96.0, 96.0, 92.0, 91.0]
+    B_OPEN = [20.0, 20.0, 21.0, 20.5, 20.0, 19.0]
+    B_CLOSE = [20.0, 20.5, 21.0, 20.0, 19.5, 19.0]
+
+    def test_two_short_symbols_with_borrow_and_fixed_rebate(self):
+        borrow, rebate = 0.03, 0.01
+        op, cl = _frames({"A": self.A_OPEN, "B": self.B_OPEN}, {"A": self.A_CLOSE, "B": self.B_CLOSE})
+        cap = 1000.0
+        r = twp.simulate_target_weights(op, cl, _targets(A=[-0.3] * 6, B=[-0.2] * 6), ["A", "B"],
+                                        "CASH", band=10.0, initial_capital=cap, allow_short=True,
+                                        short_borrow_fee=borrow, short_rebate_rate=rebate)
+        bd, rd = _daily(borrow), _daily(rebate)
+        a_sh, b_sh = 0.3 * cap / self.A_OPEN[1], 0.2 * cap / self.B_OPEN[1]
+        cash, navs = 0.5 * cap, [cap]
+        for i in range(1, 6):
+            notional = a_sh * self.A_CLOSE[i] + b_sh * self.B_CLOSE[i]
+            assert r.ledger["borrow_fee"].iloc[i] == pytest.approx(notional * bd, rel=1e-12)
+            assert r.ledger["short_rebate"].iloc[i] == pytest.approx(notional * rd, rel=1e-12)
+            cash += notional * (rd - bd)
+            navs.append(cap + cash - notional)
+        np.testing.assert_allclose(r.ledger["nav"], navs, rtol=1e-12)
+
+    def test_borrow_and_cash_sleeve_rebate_together(self):
+        sleeve = [100.0, 100.02, 100.03, 100.05, 100.06, 100.08]
+        borrow, spread = 0.004, 0.001
+        op, cl = _frames({"A": self.A_OPEN}, {"A": self.A_CLOSE}, cash_closes=sleeve)
+        op["CASH"] = [100.0] + sleeve[:-1]
+        cap = 1000.0
+        r = twp.simulate_target_weights(op, cl, _targets(A=[-0.8] * 6), ["A"], "CASH", band=10.0,
+                                        initial_capital=cap, allow_short=True, short_borrow_fee=borrow,
+                                        short_rebate_rate="cash_sleeve", short_rebate_spread=spread)
+        sleeve_sh = cap / 100.0                 # session 0; untouched at session 1 (no longs)
+        # NAV at the session-1 open is the sleeve marked at its open (100.0 here).
+        sh = 0.8 * (sleeve_sh * op["CASH"].iloc[1]) / self.A_OPEN[1]
+        cash = sh * self.A_OPEN[1]
+        for i in range(1, 6):
+            notional = sh * self.A_CLOSE[i]
+            fin = notional * (_daily(borrow) - (sleeve[i] / sleeve[i - 1] - 1 - _daily(spread)))
+            assert r.ledger["financing"].iloc[i] == pytest.approx(fin, rel=1e-9)
+            cash -= fin
+            assert r.ledger["nav"].iloc[i] == pytest.approx(sleeve_sh * sleeve[i] + cash - notional,
+                                                            rel=1e-12)
+
+    def test_equity_wiped_out_at_a_close_raises(self):
+        """A short squeeze on the last session takes NAV below zero at the close."""
+        op, cl = _frames({"A": [100.0] * 6}, {"A": [100.0, 100.0, 100.0, 100.0, 100.0, 260.0]})
+        with pytest.raises(twp.FundingViolation, match="at the close"):
+            twp.simulate_target_weights(op, cl, _targets(A=[-1.0] * 6), ["A"], "CASH", band=10.0,
+                                        allow_short=True)
 
 
 # ---------------------------------------------------------------------------
@@ -373,6 +459,49 @@ def test_end_to_end_runner_with_a_short_book(tmp_path):
     finally:
         _REGISTRY.pop(name, None)
     assert s["short"]["allow_short"] is True and s["short"]["max_gross_leverage"] == 1.0
-    assert s["validation"]["share_shorting"] is True
-    assert s["validation"]["max_gross_exposure"] <= 1.0 + 0.05 + 1e-9
+    v = s["validation"]
+    assert v["share_shorting"] is True
+    assert v["max_gross_exposure"] <= 1.0 + 0.05 + 1e-9
+    assert v["borrowing"] > 0 and v["borrow_fee_total"] > 0
+    assert v["cash_interest_added"] is False          # default rebate is 0
+    assert v["gross_capped_sessions"] > 0             # 0.5 + 0.6 = 1.1 > 1.0 on even months
     assert np.isfinite(s["final_nav"]) and s["final_nav"] > 0
+    # One simulation, one strategy series; the engine's events are written.
+    assert s["settlement_modes"] == ["settled_only"]
+    art = os.path.join(str(tmp_path), "portfolio_runs")
+    run_dir = [os.path.join(dp) for dp, _, files in os.walk(art) if "metrics.json" in files][0]
+    files = set(os.listdir(run_dir))
+    assert "events.csv" in files and "comparison_ledger.csv" not in files
+    events = pd.read_csv(os.path.join(run_dir, "events.csv"))
+    assert (events["Event"] == "gross_capped").sum() == v["gross_capped_sessions"]
+    daily = pd.read_csv(os.path.join(run_dir, "daily_returns.csv"), index_col=0)
+    assert not any("settlement" in c for c in daily.columns)
+
+    # The tearsheet renders the short book and states the margin-account terms.
+    from trade_analyzer import portfolio_report as pr
+    csv = [os.path.join(dp, f) for dp, _, fs in os.walk(os.path.join(str(tmp_path), "analyzer_csvs"))
+           for f in fs if f.endswith(".csv") and not f.endswith("_equity.csv")][0]
+    out = pr.generate_portfolio_report(csv, str(tmp_path / "report"), "signed")
+    assert out["pages"] == 4 and os.path.isfile(out["pdf"])
+    md = open(out["md"], encoding="utf-8").read()
+    assert "LONG/SHORT MARGIN ACCOUNT" in md
+    assert "No borrowing or share shorting" not in md
+    assert "Short borrow fee" in md and "Net financing" in md
+    assert "settled_only: only settled cash buys" not in md
+    note_text = " ".join(pr.notes(pr.load_artifacts(csv)["summary"]))
+    assert "borrow fee 0.25%/yr" in note_text and "gross cap 1x NAV" in note_text
+    led = pr.load_artifacts(csv)["ledger"]
+    ax = pr.plot_holdings(led, ["TLT", "IEF"], "BIL", signed=True).axes[0]
+    assert ax.get_ylim()[0] < -10                        # shorts drawn below zero
+    assert "shorts below zero" in ax.get_title(loc="left")
+    labels = ax.get_legend_handles_labels()[1]
+    assert "Cash (short-sale collateral)" in labels and any(lbl.endswith(" short") for lbl in labels)
+
+
+def test_price_only_short_run_is_flagged():
+    from trade_analyzer import portfolio_report as pr
+    summary = {"cash_symbol": "BIL", "short": {"allow_short": True},
+               "validation": {"price_basis": "price_only", "distribution_treatment": "split-only"}}
+    assert any("shorts owe no dividends" in line for line in pr.flag_lines(summary))
+    del summary["short"]
+    assert not any("shorts owe no dividends" in line for line in pr.flag_lines(summary))

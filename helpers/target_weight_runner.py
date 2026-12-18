@@ -520,13 +520,19 @@ def run_target_weight_backtest(config: dict, run_dir: str, run_id: str, fetcher)
     if short:
         logger.info(f"  Shorts     : signed weights (margin account); borrow {short['short_borrow_fee']:.2%}/yr, "
                     f"rebate {short['short_rebate_rate']}, gross cap {short['max_gross_leverage']}")
+        if settings["price_basis"] == PRICE_ONLY:
+            logger.warning("  Price-only inputs: shorts do not pay the dividends they would owe, "
+                           "so short P&L is overstated.")
+    # A signed (margin-account) run has no settlement lag, so every mode is the
+    # same simulation: run it once and report one series.
+    modes = (settlement,) if short else SETTLEMENT_ORDER
     runs = {mode: twp.simulate_target_weights(opens, closes, targets, entry["symbols"], cash_symbol,
                                               settlement=mode, **common, **signed)
-            for mode in SETTLEMENT_ORDER}
+            for mode in modes}
     result = runs[settlement]
     # comparison_ledger.csv keeps its original meaning (the parity script reads it).
     other = twp.IMMEDIATE if settlement != twp.IMMEDIATE else twp.SETTLED_ONLY
-    alt = runs[other]
+    alt = runs.get(other)
     zero = pd.DataFrame(0.0, index=sessions, columns=list(entry["symbols"]))
     cash_only = twp.simulate_target_weights(opens, closes, zero, entry["symbols"], cash_symbol,
                                             settlement=twp.SETTLED_ONLY, **common)
@@ -534,7 +540,7 @@ def run_target_weight_backtest(config: dict, run_dir: str, run_id: str, fetcher)
     cash_ref.iloc[0] = closes[cash_symbol].iloc[0] / opens[cash_symbol].iloc[0] - 1
 
     series = {"Strategy": result.returns}
-    for mode in SETTLEMENT_ORDER:
+    for mode in modes:
         if mode != settlement:
             series[f"Strategy ({mode} settlement)"] = runs[mode].returns
     series[f"{cash_symbol} (cash sleeve)"] = cash_only.returns
@@ -589,9 +595,20 @@ def run_target_weight_backtest(config: dict, run_dir: str, run_id: str, fetcher)
         validation.update({
             "cash_or_holdings_negative": bool(ledger["cash"].min() < 0),
             "share_shorting": bool((ledger[[f"{s}_shares" for s in entry["symbols"]]] < 0).any().any()),
-            "account_type": "margin (signed target weights; settlement modes identical)",
+            "account_type": "margin (signed target weights; no settlement lag, one simulation)",
+            # Peak value of borrowed shares (the short book); there is no margin loan.
+            "borrowing": float(-ledger["short_value"].min()),
+            "cash_interest_added": bool(ledger["short_rebate"].abs().sum() > 0),
+            "cash_interest_note": "short rebate on short notional only; idle cash earns through the cash sleeve",
             "max_gross_exposure": float(ledger["gross_exposure"].max()),
+            "min_net_exposure": float(ledger["net_exposure"].min()),
+            "max_net_exposure": float(ledger["net_exposure"].max()),
+            "borrow_fee_total": float(ledger["borrow_fee"].sum()),
+            "short_rebate_total": float(ledger["short_rebate"].sum()),
             "financing_total": float(ledger["financing"].sum()),
+            "gross_capped_sessions": int((result.events["Event"] == "gross_capped").sum()),
+            "signal_timing": validation["signal_timing"].replace(
+                "starts in the cash sleeve", "starts in the cash sleeve; financing accrues per session at each close"),
         })
     states = signals["state"].value_counts().to_dict() if "state" in signals.columns else {}
     final_nav = float(ledger["nav"].iloc[-1])
@@ -610,7 +627,7 @@ def run_target_weight_backtest(config: dict, run_dir: str, run_id: str, fetcher)
         "cost_bps": cost_bps,
         "band": band,
         "settlement": settlement,
-        "settlement_modes": list(SETTLEMENT_ORDER),
+        "settlement_modes": list(modes),
         "settlement_rules": [list(r) for r in rules],
         **({"short": dict(short)} if short else {}),
         "risk_free_rate": rf,
@@ -652,15 +669,21 @@ def run_target_weight_backtest(config: dict, run_dir: str, run_id: str, fetcher)
     os.makedirs(csv_dir, exist_ok=True)
 
     ledger.to_csv(os.path.join(art_dir, "ledger.csv"), index_label="date", float_format="%.17g")
-    alt.ledger.to_csv(os.path.join(art_dir, "comparison_ledger.csv"), index_label="date", float_format="%.17g")
-    runs[twp.GFV_AWARE].restrictions.to_csv(os.path.join(art_dir, "gfv_restricted_lots.csv"), index=False,
-                                            float_format="%.17g")
-    # The lots come from the gfv_aware simulation, so their BUYs are in that
-    # run's fills, not in fills.csv when the headline is another mode (PR #489
-    # review F7). Written for every headline so the pair is always present.
-    runs[twp.GFV_AWARE].fills.to_csv(os.path.join(art_dir, "fills_gfv_aware.csv"), index=False,
-                                     float_format="%.17g")
-    for mode in SETTLEMENT_ORDER:
+    if short:
+        # One margin-account simulation: no comparison ledgers or gfv lots, but
+        # the engine's events (e.g. gross_capped) are written.
+        result.events.to_csv(os.path.join(art_dir, "events.csv"), index=False, float_format="%.17g")
+    else:
+        alt.ledger.to_csv(os.path.join(art_dir, "comparison_ledger.csv"), index_label="date",
+                          float_format="%.17g")
+        runs[twp.GFV_AWARE].restrictions.to_csv(os.path.join(art_dir, "gfv_restricted_lots.csv"),
+                                                index=False, float_format="%.17g")
+        # The lots come from the gfv_aware simulation, so their BUYs are in that
+        # run's fills, not in fills.csv when the headline is another mode (PR #489
+        # review F7). Written for every headline so the pair is always present.
+        runs[twp.GFV_AWARE].fills.to_csv(os.path.join(art_dir, "fills_gfv_aware.csv"), index=False,
+                                         float_format="%.17g")
+    for mode in modes:
         if mode != settlement:
             runs[mode].ledger.to_csv(os.path.join(art_dir, f"comparison_ledger_{mode}.csv"),
                                      index_label="date", float_format="%.17g")

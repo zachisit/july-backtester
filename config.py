@@ -716,5 +716,5 @@ CONFIG = {
     "portfolio_short_rebate_rate": 0.0,     # annual rebate on short notional, or "cash_sleeve"
                                             #   (sleeve's daily return minus the spread below)
     "portfolio_short_rebate_spread": 0.0,   # annual, subtracted only in "cash_sleeve" mode
-    "portfolio_max_gross_leverage": None,   # cap on sum(|w|); rows above it are scaled down
+    "portfolio_max_gross_leverage": None,   # cap on TARGET sum(|w|); rows above it are scaled down
 }

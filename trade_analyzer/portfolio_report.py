@@ -12,6 +12,13 @@ Every run shows three settlement series (``settled_only``, ``gfv_aware``,
 ``immediate``); the headline is ``portfolio_settlement``. Price-only inputs
 and ``portfolio_symbol_map`` substitutions are flagged on page 1.
 
+A signed-weight run (``metrics.json`` has a ``short`` block,
+``portfolio_allow_short=True``) is a single margin-account series: the
+holdings chart is signed (shorts below zero, short proceeds shown as cash
+collateral), the exposure chart adds gross exposure, the cost table adds
+borrow fee and rebate, and the notes state the short configuration. Reports
+of other runs are unchanged.
+
 Output: ``<output_dir>/<report_name>/<report_name>.pdf`` (4 A4-landscape
 pages, house navy/gold identity) and ``.md`` with PNG charts in ``images/``.
 """
@@ -88,6 +95,11 @@ def _money(v):
     return "N/A" if v is None else f"${v:,.0f}"
 
 
+def _amount(v):
+    """Currency amount without a "$" (notes are drawn as matplotlib text, where "$" starts math)."""
+    return "N/A" if v is None else f"{float(v):,.0f}"
+
+
 def _band_pp(band) -> str:
     """Band in percentage points, without rounding 2.5 pp to "2%"."""
     return f"{float(band) * 100:g} pp"
@@ -114,6 +126,21 @@ SETTLEMENT_TEXT = {
 }
 
 
+def _is_short(summary: dict) -> bool:
+    """A signed-weight (long/short, margin-account) run."""
+    return bool(summary.get("short"))
+
+
+def _short_config_text(summary: dict) -> str:
+    sh = summary["short"]
+    rebate = sh.get("short_rebate_rate")
+    rebate_text = (f"{summary['cash_symbol']} daily return minus {float(sh.get('short_rebate_spread', 0)):.2%}/yr"
+                   if rebate == "cash_sleeve" else f"{float(rebate or 0):.2%}/yr")
+    cap = sh.get("max_gross_leverage")
+    return (f"borrow fee {float(sh.get('short_borrow_fee', 0)):.2%}/yr, rebate {rebate_text}, "
+            f"gross cap {'none' if cap is None else f'{float(cap):.6g}x NAV (target weights)'}")
+
+
 def _price_only(summary: dict) -> bool:
     return summary.get("validation", {}).get("price_basis") == "price_only"
 
@@ -138,6 +165,9 @@ def flag_lines(summary: dict) -> list:
                     if logical.endswith(")") and " (" in logical else logical)
         out.append(f"SUBSTITUTED INPUT: {logical} is run on {ticker} (portfolio_symbol_map); "
                    f"results are not those of {replaced}.")
+    if _is_short(summary) and _price_only(summary):
+        out.append("PRICE-ONLY INPUTS WITH SHORTS: shorts owe no dividends on this data, so short P&L "
+                   "is overstated.")
     return out
 
 
@@ -217,7 +247,50 @@ def plot_drawdowns(daily: pd.DataFrame, ax=None):
     return fig or ax.figure
 
 
-def plot_holdings(ledger: pd.DataFrame, symbols: list, cash_symbol: str, ax=None):
+def plot_holdings_signed(ledger: pd.DataFrame, symbols: list, cash_symbol: str, ax=None):
+    """Signed holdings of a long/short run: longs, sleeve and cash collateral
+    above zero, shorts below zero (% of NAV at each close)."""
+    fig = None
+    if ax is None:
+        fig, ax = plt.subplots(figsize=(10, 3), dpi=130)
+    up, up_labels, up_colors = [], [], []
+    down, down_labels, down_colors = [], [], []
+    for i, s in enumerate(symbols):
+        w = ledger[f"{s}_weight"] * 100
+        color = _PRODUCT_COLORS[i % len(_PRODUCT_COLORS)]
+        if (w > 0).any():
+            up.append(w.clip(lower=0))
+            up_labels.append(f"{s} long")
+            up_colors.append(color)
+        if (w < 0).any():
+            down.append(w.clip(upper=0))
+            down_labels.append(f"{s} short")
+            down_colors.append(color)
+    up.append(ledger[f"{cash_symbol}_weight"] * 100)
+    up_labels.append(f"{cash_symbol} (cash sleeve)")
+    up_colors.append(_CASH_COLOR)
+    up.append((ledger["cash"] / ledger["nav"] * 100).clip(lower=0))
+    up_labels.append("Cash (short-sale collateral)")
+    up_colors.append("#e0e0e0")
+    ax.stackplot(ledger.index, *up, labels=up_labels, colors=up_colors, linewidth=0)
+    if down:
+        ax.stackplot(ledger.index, *down, labels=down_labels, colors=down_colors, linewidth=0,
+                     alpha=0.75, hatch="//")
+    ax.axhline(0, color="#424242", lw=0.7)
+    top = float(sum(layer for layer in up).max())
+    bottom = float(sum(layer for layer in down).min()) if down else 0.0
+    # Head-room inside the axes for the legend (the title sits above it).
+    ax.set_ylim(min(bottom * 1.1, 0.0), max(top, 1.0) + 0.35 * (max(top, 1.0) - min(bottom, 0.0)))
+    ax.set_ylabel("% of NAV (close)", fontsize=8)
+    ax.legend(fontsize=6.5, loc="upper left", ncol=min(len(up_labels) + len(down_labels), 6),
+              frameon=False)
+    _style_axis(ax, "Holdings at each close: shorts below zero; short proceeds held as cash collateral")
+    return fig or ax.figure
+
+
+def plot_holdings(ledger: pd.DataFrame, symbols: list, cash_symbol: str, ax=None, signed: bool = False):
+    if signed:
+        return plot_holdings_signed(ledger, symbols, cash_symbol, ax=ax)
     fig = None
     if ax is None:
         fig, ax = plt.subplots(figsize=(10, 3), dpi=130)
@@ -245,7 +318,8 @@ def plot_holdings(ledger: pd.DataFrame, symbols: list, cash_symbol: str, ax=None
     return fig or ax.figure
 
 
-def plot_exposure(ledger: pd.DataFrame, band: float, ax=None, signed: bool = True):
+def plot_exposure(ledger: pd.DataFrame, band: float, ax=None, signed: bool = True,
+                  long_short: bool = False):
     fig = None
     if ax is None:
         fig, ax = plt.subplots(figsize=(10, 3), dpi=130)
@@ -259,6 +333,13 @@ def plot_exposure(ledger: pd.DataFrame, band: float, ax=None, signed: bool = Tru
         ax.scatter(unfilled, ledger.loc[unfilled, "target"] * 100, s=6, color=T["negative"], zorder=3,
                    label=f"Target not reached at open (> {_band_pp(band)} band; settling cash)")
     ax.axhline(0, color="#9e9e9e", lw=0.6)
+    if long_short:
+        ax.plot(ledger.index, ledger["gross_exposure"] * 100, color=T["text_muted"], lw=0.8, ls="--",
+                label="Gross at close (sum |w|)")
+        ax.set_ylabel("% of NAV", fontsize=8)
+        ax.legend(fontsize=7, loc="lower right", bbox_to_anchor=(1.0, 1.0), frameon=False, ncol=4)
+        _style_axis(ax, "Net risk weight (long - short): target vs executed; gross dashed")
+        return fig or ax.figure
     ax.set_ylabel("Signed exposure (%)" if signed else "Risk weight (%)", fontsize=8)
     ax.legend(fontsize=7, loc="lower right", bbox_to_anchor=(1.0, 1.0), frameon=False, ncol=3)
     _style_axis(ax, "Signed underlying exposure: target vs executed" if signed
@@ -341,6 +422,18 @@ def cost_table(summary: dict) -> pd.DataFrame:
     rows.append({"Symbol": "Total", "Cost (bps)": "", "Traded notional":
                  _money(sum(costs["traded_notional_by_symbol"].values())),
                  "Cost paid": _money(costs["total"])})
+    if _is_short(summary):
+        v, sh = summary["validation"], summary["short"]
+        rebate = sh.get("short_rebate_rate")
+        rows += [
+            {"Symbol": "Short borrow fee", "Cost (bps)": f"{float(sh['short_borrow_fee']) * 1e4:.1f}/yr",
+             "Traded notional": "", "Cost paid": _money(v.get("borrow_fee_total"))},
+            {"Symbol": "Short rebate (credit)",
+             "Cost (bps)": ("sleeve" if rebate == "cash_sleeve" else f"{float(rebate or 0) * 1e4:.1f}/yr"),
+             "Traded notional": "", "Cost paid": _money(-float(v.get("short_rebate_total", 0.0)))},
+            {"Symbol": "Net financing", "Cost (bps)": "", "Traded notional": "",
+             "Cost paid": _money(v.get("financing_total"))},
+        ]
     return pd.DataFrame(rows)
 
 
@@ -390,6 +483,8 @@ def notes(summary: dict) -> list:
         costs += f" Benchmark {bench}: buy at first open with {summary['benchmark_cost_bps']:g} bps, then hold."
     else:
         costs += " No buy-and-hold benchmark is configured."
+    if _is_short(summary):
+        return _short_notes(summary, products, cash, basis, costs)
     lines = [
         *flag_lines(summary),
         first,
@@ -408,6 +503,35 @@ def notes(summary: dict) -> list:
         "Not evaluated: " + ", ".join(summary.get("not_evaluated", [])) + ". Historical results only.",
     ]
     return lines
+
+
+def _short_notes(summary: dict, products: str, cash: str, basis: str, costs: str) -> list:
+    """Assumption notes for a signed-weight (margin-account) run."""
+    v = summary["validation"]
+    return [
+        *flag_lines(summary),
+        "LONG/SHORT MARGIN ACCOUNT (portfolio_allow_short=True): negative target weights are short "
+        "positions. One simulation; settlement modes do not apply (no settlement lag).",
+        f"Returns are the NAV of the whole book ({products} long and short + {cash} cash sleeve + cash). "
+        f"NAV = cash + longs + sleeve - short liability. Fills are rebalances, not round-trip trades.",
+        f"Signals use completed sessions only: target decided at close t-1, executed at open t. Rebalance "
+        f"band {_band_pp(summary['band'])} on {basis}, plus any sign flip; a long-to-short flip sells the "
+        f"long, then shorts, each leg costed.",
+        f"Shorting: {_short_config_text(summary)}. Short proceeds are held as cash collateral; long weights "
+        f"are capped at 100% of NAV (no margin loan). Financing accrues one session (1/252 year) per "
+        f"session on the short held at each close, entry day included. Margin calls, maintenance margin "
+        f"and borrow recalls are not modelled; equity <= 0 at any open or close stops the run.",
+        f"Amounts in account currency: peak short book {_amount(v.get('borrowing'))}; gross exposure up to {_pct(v.get('max_gross_exposure'))}; "
+        f"net exposure {_pct(v.get('min_net_exposure'))} to {_pct(v.get('max_net_exposure'))}; borrow fees "
+        f"{_amount(v.get('borrow_fee_total'))}, rebate {_amount(v.get('short_rebate_total'))}, net financing "
+        f"{_amount(v.get('financing_total'))}; gross-capped sessions {v.get('gross_capped_sessions', 0)}.",
+        costs,
+        f"Distributions: {v['distribution_treatment']}. Cash earns only through the {cash} price and the "
+        f"short rebate; shorts owe dividends only as far as the prices are total-return adjusted.",
+        f"Sharpe vs {cash} uses {cash}'s own daily return as the cash rate; the rf Sharpe uses the run's "
+        f"risk_free_rate ({_pct(summary.get('risk_free_rate', 0.02))}).",
+        "Not evaluated: " + ", ".join(summary.get("not_evaluated", [])) + ". Historical results only.",
+    ]
 
 
 def _draw_table(ax, df: pd.DataFrame, title: str, font=6.8, col_widths=None):
@@ -479,8 +603,9 @@ def _kpis(fig, summary, fills=None, rect_y=0.80, h=0.085):
 def build_pages(art: dict, name: str) -> list:
     summary, ledger, daily = art["summary"], art["ledger"], art["daily"]
     symbols, cash = summary["symbols"], summary["cash_symbol"]
+    account = "long/short margin" if _is_short(summary) else summary["settlement"]
     subtitle = (f"TARGET-WEIGHT PORTFOLIO · {', '.join(symbols)} + {cash} · "
-                f"{summary['settlement']} · {ledger.index[0]:%Y-%m-%d} → {ledger.index[-1]:%Y-%m-%d}")
+                f"{account} · {ledger.index[0]:%Y-%m-%d} → {ledger.index[-1]:%Y-%m-%d}")
     pages = []
 
     fig = plt.figure(figsize=config.FIG_FULL)
@@ -505,9 +630,10 @@ def build_pages(art: dict, name: str) -> list:
 
     fig = plt.figure(figsize=config.FIG_FULL)
     _header(fig, "Holdings, exposure & signal activity", subtitle)
-    plot_holdings(ledger, symbols, cash, fig.add_axes([0.06, 0.63, 0.90, 0.24]))
+    plot_holdings(ledger, symbols, cash, fig.add_axes([0.06, 0.63, 0.90, 0.24]),
+                  signed=_is_short(summary))
     plot_exposure(ledger, summary["band"], fig.add_axes([0.06, 0.35, 0.90, 0.22]),
-                  signed=summary.get("exposure") is not None)
+                  signed=summary.get("exposure") is not None, long_short=_is_short(summary))
     plot_signals(art["signals"], ledger.index, symbols, fig.add_axes([0.06, 0.06, 0.90, 0.23]))
     pages.append(fig)
 
@@ -561,9 +687,11 @@ def write_markdown(art: dict, md_path: str, image_dir: str) -> None:
     charts = [
         ("portfolio_nav.png", "Portfolio NAV vs benchmarks", plot_growth(daily)),
         ("drawdown.png", "Drawdown", plot_drawdowns(daily)),
-        ("holdings.png", "Holdings", plot_holdings(ledger, summary["symbols"], summary["cash_symbol"])),
+        ("holdings.png", "Holdings", plot_holdings(ledger, summary["symbols"], summary["cash_symbol"],
+                                                   signed=_is_short(summary))),
         ("exposure.png", "Signed exposure",
-         plot_exposure(ledger, summary["band"], signed=summary.get("exposure") is not None)),
+         plot_exposure(ledger, summary["band"], signed=summary.get("exposure") is not None,
+                       long_short=_is_short(summary))),
         ("signals.png", "Signal activity", plot_signals(art["signals"], ledger.index, summary["symbols"])),
     ]
     for fname, _t, fig in charts:
@@ -574,13 +702,15 @@ def write_markdown(art: dict, md_path: str, image_dir: str) -> None:
     parts = [
         f"# {summary['strategy']} — target-weight portfolio tearsheet\n",
         f"Run `{summary.get('run_id')}` · portfolio `{summary['portfolio']}` · "
-        f"{full['start']} → {full['end']} ({full['observations']} sessions) · settlement "
-        f"`{summary['settlement']}` · initial capital {_money(summary['initial_capital'])} → final NAV "
+        f"{full['start']} → {full['end']} ({full['observations']} sessions) · "
+        + ("account `long/short margin`" if _is_short(summary) else f"settlement `{summary['settlement']}`")
+        + f" · initial capital {_money(summary['initial_capital'])} → final NAV "
         f"{_money(summary['final_nav'])}\n",
         "> All figures are portfolio-NAV based: the strategy is the funded basket "
         f"({', '.join(summary['symbols'])} + {summary['cash_symbol']}), not any single ticker.\n",
         *([f"> **{NON_DEPLOYABLE}**\n"] if _is_immediate(summary) else []),
         *[f"> **{line}**\n" for line in flag_lines(summary)],
+        *([f"> **LONG/SHORT MARGIN ACCOUNT:** {_short_config_text(summary)}.\n"] if _is_short(summary) else []),
         f"{summary.get('description', '')}\n",
         "## Performance by period\n", _md_table(period_table(summary)),
         f"![Portfolio NAV]({rel}/portfolio_nav.png)\n", f"![Drawdown]({rel}/drawdown.png)\n",
