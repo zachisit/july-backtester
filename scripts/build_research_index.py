@@ -9,7 +9,7 @@ Merges:
     output/runs/*/llm_verdict.json when available
   - code_file and param_count parsed from each @register_strategy block found
     anywhere under custom_strategies/ — the bundled plugins plus any private
-    submodule mounted underneath. Strategies with no matching source file just
+    strategy folder mounted underneath. Strategies with no matching source file just
     leave those two columns blank.
 
 Run from the project root:
@@ -78,7 +78,7 @@ def _extract_strategies_from_file(py_path: Path) -> dict[str, dict]:
 def build_strategy_lookup() -> dict[str, dict]:
     lookup = {}
     # Recursive: picks up the plugins bundled in custom_strategies/ as well as
-    # any private submodule mounted underneath it.
+    # any private strategy folder mounted underneath it.
     for py_path in sorted(STRATEGY_DIR.rglob("*.py")):
         if py_path.name == "_TEMPLATE_strategy.py" or py_path.name.startswith("__"):
             continue
