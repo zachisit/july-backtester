@@ -24,10 +24,12 @@ Configuration key:
 
 import logging
 import os
+from datetime import date
 
 import pandas as pd
 
 from helpers.ticker_normalizer import normalize_ticker
+from ._date_range import on_or_before_end
 
 logger = logging.getLogger(__name__)
 
@@ -156,7 +158,7 @@ def _to_utc_index(df: pd.DataFrame, filepath: str) -> pd.DataFrame | None:
     return df
 
 
-def get_price_data(symbol: str, start_date: str, end_date: str, config: dict):
+def get_price_data(symbol: str, start_date: str, end_date: str | date | None, config: dict):
     """
     Load OHLCV history for *symbol* from a local CSV file.
 
@@ -164,7 +166,7 @@ def get_price_data(symbol: str, start_date: str, end_date: str, config: dict):
     ----------
     symbol     : ticker string — looked up as ``{csv_data_dir}/{SYMBOL}.csv``
     start_date : ISO date string "YYYY-MM-DD" (inclusive filter)
-    end_date   : ISO date string "YYYY-MM-DD" (inclusive filter)
+    end_date   : inclusive UTC calendar date, or None for all available later bars
     config     : CONFIG dict from config.py
 
     Returns
@@ -264,8 +266,7 @@ def get_price_data(symbol: str, start_date: str, end_date: str, config: dict):
         start_ts = pd.Timestamp(start_date, tz="UTC")
         df = df[df.index >= start_ts]
     if end_date:
-        end_ts = pd.Timestamp(end_date, tz="UTC")
-        df = df[df.index <= end_ts]
+        df = df[on_or_before_end(df.index, end_date)]
 
     if df.empty:
         logger.debug(

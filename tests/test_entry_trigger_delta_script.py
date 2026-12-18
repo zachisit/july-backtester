@@ -40,7 +40,11 @@ def test_a_private_folder_with_any_name_is_private(tmp_path):
 
 def test_a_public_plugin_is_public():
     D = _script()
-    from custom_strategies import sma_crossovers  # noqa: F401  (registers)
+    import importlib
+    from custom_strategies import sma_crossovers
+    # Re-run its decorators: other test modules clear the registry, and an
+    # already-imported module would not register again (order-dependent fail).
+    importlib.reload(sma_crossovers)
     from helpers.registry import get_active_strategies
     strats = get_active_strategies(os.path.join(ROOT, "custom_strategies"))
     meta = next(m for m in strats.values()

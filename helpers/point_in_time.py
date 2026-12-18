@@ -120,14 +120,29 @@ def _canonical_index(index: str) -> str:
     return INDEX_ALIASES[key]
 
 
-def normalise_pit_ticker(symbol: str, date: str | None = None) -> str:
+def normalise_pit_ticker(symbol: str, date: str | None = None, *,
+                         identity_safe: bool = False) -> str:
     """Return the ticker format expected by local price providers.
 
     ``date`` is accepted for future date-aware mappings; current mappings are
     stable aliases used by the available PIT repositories.
+
+    ``identity_safe=True`` (``config["identity_safe_loading"]``, Phase 0A)
+    skips :data:`PIT_TICKER_NORMALISATION`: the alias ignores the date, so ``CHK`` in 2015 would get ``EXE``'s bars (the
+    post-bankruptcy equity, first bar 2021-02-10). Only the spelling is
+    normalised.
     """
     sym = str(symbol).strip().upper().replace(".", "-")
+    if identity_safe:
+        return sym
     return PIT_TICKER_NORMALISATION.get(sym, sym)
+
+
+def identity_safe_loading(config: dict | None) -> bool:
+    """``config["identity_safe_loading"]`` (default False). See
+    :func:`normalise_pit_ticker` and ``services.parquet_service.identity_safe``."""
+    from helpers.config_validator import config_flag
+    return config_flag(config, "identity_safe_loading")
 
 
 def _raw_pit_ticker(symbol: str, date: str | None = None) -> str:
@@ -455,14 +470,18 @@ def tickers_as_of(index: str, date: str, config: dict | None = None) -> list[str
     path = _find_year_yaml(idx, year, config)
     data = _load_year_yaml(path)
 
-    members = {normalise_pit_ticker(t, qdate) for t in (data.get("tickers_on_Jan_1") or [])}
+    safe = identity_safe_loading(config)
+    members = {normalise_pit_ticker(t, qdate, identity_safe=safe)
+               for t in (data.get("tickers_on_Jan_1") or [])}
     changes = data.get("changes") or {}
     for change_date in sorted(str(d) for d in changes.keys()):
         if change_date > qdate:
             break
         entry = changes[change_date] or {}
-        removed = {normalise_pit_ticker(t, change_date) for t in (entry.get("difference") or [])}
-        added = {normalise_pit_ticker(t, change_date) for t in (entry.get("union") or [])}
+        removed = {normalise_pit_ticker(t, change_date, identity_safe=safe)
+                   for t in (entry.get("difference") or [])}
+        added = {normalise_pit_ticker(t, change_date, identity_safe=safe)
+                 for t in (entry.get("union") or [])}
         members = (members - removed) | added
 
     return sorted(members)
@@ -531,12 +550,15 @@ def tickers_union_for_period(
     sy = int(start_date[:4])
     ey = int(end_date[:4])
     union: set[str] = set()
+    safe = identity_safe_loading(config)
     for _year, path in _roster_year_files(idx, sy, ey, config):
         data = _load_year_yaml(path)
-        union.update(normalise_pit_ticker(t) for t in (data.get("tickers_on_Jan_1") or []))
+        union.update(normalise_pit_ticker(t, identity_safe=safe)
+                     for t in (data.get("tickers_on_Jan_1") or []))
         for entry in ((data.get("changes") or {}).values()):
             if entry:
-                union.update(normalise_pit_ticker(t) for t in (entry.get("union") or []))
+                union.update(normalise_pit_ticker(t, identity_safe=safe)
+                             for t in (entry.get("union") or []))
     return sorted(union)
 
 
@@ -581,7 +603,13 @@ def build_membership_schedule(
     ey = int(end_date[:4])
     # Parquet resolves raw roster tickers itself (alias only as a fallback);
     # every other provider keeps the established normalisation.
-    norm = _raw_pit_ticker if _is_parquet_provider(config) else normalise_pit_ticker
+    if _is_parquet_provider(config):
+        norm = _raw_pit_ticker
+    elif identity_safe_loading(config):
+        def norm(t):
+            return normalise_pit_ticker(t, identity_safe=True)
+    else:
+        norm = normalise_pit_ticker
 
     # One roster for the whole run, completeness-checked: raises PitRosterError
     # rather than replaying a timeline with missing years (#422 review).
@@ -914,7 +942,7 @@ PIT_PARQUET_SECURITY_OVERRIDES: dict[str, list[tuple[str, str, str]]] = {
     "VIAC": [(*_ALL, "PSKY")],
     # Paramount Global traded as PARA 2022-02-16..2025-08-06, then became
     # Paramount Skydance (PSKY, now SKYD). Bare PARA.parquet is the company
-    # that renamed BNZI -> PARA in 2026 (norgate-data#53); #523's rule that a
+    # that renamed BNZI -> PARA in 2026 (data-repo#53); #523's rule that a
     # rename target's bare file is no candidate before its rename date leaves
     # the S&P spell unresolved without this.
     "PARA": [("2022-02-16", "2025-08-08", "PSKY")],
@@ -939,7 +967,7 @@ PIT_PARQUET_SECURITY_OVERRIDES: dict[str, list[tuple[str, str, str]]] = {
     # DeVry (CRSP PERMNO 76708) traded as DV until 2017-05-23, then renamed to
     # Adtalem (ATGE). The roster names it ATGE for its 2009-06-09..2012-09-05
     # tenure, but the corpus has no ATGE file and bare DV is DoubleVerify (2021+).
-    # The history lives in DV-201705 (norgate-data#52); this needs that file.
+    # The history lives in DV-201705 (data-repo#52); this needs that file.
     "ATGE": [("2004-01-01", "2017-05-23", "DV-201705")],
     # Bed Bath & Beyond traded as BBBY until its 2023 bankruptcy; its history is
     # BBBYQ-202309. Beyond Inc. (Overstock) took BBBY in 2025-08 and renamed it
@@ -948,7 +976,7 @@ PIT_PARQUET_SECURITY_OVERRIDES: dict[str, list[tuple[str, str, str]]] = {
     # (#523; before #523 they silently traded NXH).
     "BBBY": [("2004-01-01", "2023-09-29", "BBBYQ-202309")],
     # BK -> BNY (2026-05-21). Needed while the corpus held the rename as two
-    # files (norgate-data#16); once repaired, BNY holds BK's whole history and
+    # files (data-repo#16); once repaired, BNY holds BK's whole history and
     # _renames.json resolves earlier dates too, so this stays correct either way.
     "BK": [("2026-05-21", "2026-12-31", "BNY")],
 }
@@ -973,7 +1001,7 @@ def _parse_day(value):
 def _old_since_problem(e: dict) -> str | None:
     """Why a *present* ``old_since`` is unusable, or ``None`` (absent, null or valid).
 
-    Mirrors norgate-data's ``scripts/renames.py::entry_problems`` for a key that
+    Mirrors the data repo's ``scripts/renames.py::entry_problems`` for a key that
     is there: a YYYY-MM-DD string before ``date``. Absent = pre-#60 format and
     ``null`` = "no earlier holder" are both well-formed and handled elsewhere.
     """
@@ -1009,7 +1037,7 @@ class CorpusRenames(dict):
 
     :meth:`successor_on` answers the other question, step 2's "which file holds
     what the roster meant by ticker T on date D". Since
-    zachisit/july-backtester-norgate-data#60 each entry records ``old_since``,
+    the private data repo#60 each entry records ``old_since``,
     the day the renaming company took OLD (``null`` = it held OLD from the
     start). ``OLD -> NEW`` applies only on ``old_since <= D < date + lag``.
     Before ``old_since`` another company held OLD (``BBBY -> NXH`` is Beyond
@@ -1021,7 +1049,7 @@ class CorpusRenames(dict):
     **Chains** (``A -> B`` then ``B -> C``): the second hop applies only if it
     is dated after the first and its ``old_since`` is null or on or before the
     first hop's ``date``, i.e. the same company still held B. Otherwise someone
-    took B later and its rename is not this file's (norgate-data#61 review).
+    took B later and its rename is not this file's (data-repo#61 review).
 
     **Pre-#60 entries** (no ``old_since`` key, or an unparseable ``date``)
     keep today's behaviour exactly: unbounded, chained unconditionally, and
@@ -1030,7 +1058,7 @@ class CorpusRenames(dict):
     bound.
 
     **Malformed entries** (``old_since`` present, not null, and not a
-    YYYY-MM-DD date before ``date``; norgate-data's ``entry_problems()``
+    YYYY-MM-DD date before ``date``; the data repo's ``entry_problems()``
     refuses them) are corrupt records, not old ones. Their tenure is unknown,
     so they are never applied: a ticker with one resolves to nothing in step 2
     and in the forward map (so step 0 refuses an override target that has
@@ -1112,16 +1140,22 @@ class CorpusRenames(dict):
                  or (e["date"] > since and (e["old_since"] is None or e["old_since"] <= since))]
         return min(later, key=lambda e: e["raw_date"]) if later else None
 
-    def _follow(self, first: dict, seen: set) -> str:
+    def _follow(self, first: dict, seen: set, require_dated: bool = False) -> str:
         """Follow the file from *first*'s target through later hops.
+
+        ``require_dated`` (identity-safe resolution, PR #574 audit #3): every
+        hop, *first* included, must be a dated (post data-repo#60) entry;
+        a chain with an unbounded legacy hop is refused (``_RefusedRename``).
 
         A dated hop after a dated hop is taken only if it is strictly later
         (:meth:`_next_hop`), so dated chains terminate on their own and may
         revisit a ticker: ``A -> E``, ``E -> A``, ``A -> B`` ends at B, as
-        norgate-data's reference ``successor_on`` does (norgate-data#61). The
+        the data repo's reference ``successor_on`` does (data-repo#61). The
         visited-ticker stop applies only to hops involving a pre-#60 entry,
         which carry no usable date order (unchanged from before #523).
         """
+        if require_dated and not first["dated"]:
+            raise _RefusedRename(first["old"])
         hop, target = first, first["new"]
         seen = set(seen)
         # Belt and braces: non-monotonic hops each add a new ticker to *seen*,
@@ -1131,6 +1165,8 @@ class CorpusRenames(dict):
             nxt = self._next_hop(target, hop)
             if nxt is None:
                 break
+            if require_dated and not nxt["dated"]:
+                raise _RefusedRename(target)
             monotonic = hop["dated"] and nxt["dated"] and nxt["date"] > hop["date"]
             if not monotonic and target.upper() in seen:
                 break
@@ -1138,14 +1174,22 @@ class CorpusRenames(dict):
             hop, target = nxt, nxt["new"]
         return target
 
-    def successor_on(self, ticker: str, when, lag_days: int) -> str | None:
-        """The file holding what *ticker* meant on *when* (step 2), or ``None``."""
+    def successor_on(self, ticker: str, when, lag_days: int,
+                     require_dated: bool = False) -> str | None:
+        """The file holding what *ticker* meant on *when* (step 2), or ``None``.
+
+        ``require_dated`` (identity-safe): undated legacy entries for *ticker*
+        and chains through one are refused (``None``), since their tenure is
+        unknown (PR #574 audit #3).
+        """
         import pandas as pd
 
         old = str(ticker).strip().upper()
         cands = [e for e in self.entries if e["old"] == old]
         if not cands or old in self._malformed_olds:
             return None                           # malformed: refuse, leave for review
+        if require_dated and any(not e["dated"] for e in cands):
+            return None                           # an unbounded mapping for this ticker
         if all(not e["dated"] for e in cands):
             return self.get(old)                  # pre-#60: today's undated map
         lag = pd.Timedelta(days=lag_days)
@@ -1159,7 +1203,29 @@ class CorpusRenames(dict):
             # for one ticker: refuse rather than pick a company
             return None
         try:
-            return self._follow(pick[0], {old})
+            return self._follow(pick[0], {old}, require_dated=require_dated)
+        except _RefusedRename:
+            return None
+
+    def storage_of(self, security: str, require_dated: bool = False) -> str | None:
+        """Where the file of *security* lives now (step 0's forward lookup).
+
+        Without ``require_dated`` this is the undated forward map
+        (``self.get(security, security)``; ``None`` if refused). With it
+        (identity-safe), only a chain of dated storage relocations is
+        followed; a legacy hop or a malformed record gives ``None``.
+        """
+        key = str(security).upper()
+        if not require_dated:
+            return None if key in self.refused else self.get(key, security)
+        cands = [e for e in self.entries if e["old"] == key]
+        if not cands:
+            return security
+        if key in self._malformed_olds or any(not e["dated"] for e in cands):
+            return None
+        first = sorted(cands, key=lambda e: e["raw_date"])[-1]
+        try:
+            return self._follow(first, {key}, require_dated=True)
         except _RefusedRename:
             return None
 
@@ -1172,12 +1238,12 @@ def load_corpus_renames(config: dict | None) -> CorpusRenames:
     """The corpus's ``_renames.json`` as a :class:`CorpusRenames`.
 
     The parquet corpus records every ticker it retired in ``_renames.json``
-    (zachisit/july-backtester-norgate-data#16, #18): a rename merges the history
+    (the private data repo#16, #18): a rename merges the history
     under the new ticker (``BK -> BNY``), and a stale duplicate maps to its dated
     security (``SEE -> SEE-202604``). Chains are followed (``A -> B``, ``B -> C``
     gives ``A -> C``, subject to the same-holder check). Absent or unreadable
     file -> empty. A file whose entries predate ``old_since``
-    (norgate-data#60) logs ONE warning here and resolves as it did before #523.
+    (data-repo#60) logs ONE warning here and resolves as it did before #523.
     Entries with a present but malformed ``old_since`` log ONE further warning
     naming them, and are refused (see :class:`CorpusRenames`).
 
@@ -1201,15 +1267,15 @@ def load_corpus_renames(config: dict | None) -> CorpusRenames:
     renames = CorpusRenames(entries)
     if renames.legacy_count:
         logger.warning(
-            "%s: %d of %d rename(s) have no usable 'old_since' (pre norgate-data#60 format). "
+            "%s: %d of %d rename(s) have no usable 'old_since' (pre data-repo#60 format). "
             "Those resolve undated, as before #523: a ticker another company held "
             "earlier can resolve to the renamed company. Backfill the corpus with "
-            "norgate-data's scripts/rename_tenure.py.",
+            "the data repo's scripts/rename_tenure.py.",
             path, renames.legacy_count, len(renames.entries))
     if renames.malformed:
         logger.warning(
             "%s: %d of %d rename(s) have a malformed 'old_since' and are refused, not applied "
-            "(norgate-data's entry_problems() rejects them; fix the record): %s",
+            "(the data repo's entry_problems() rejects them; fix the record): %s",
             path, len(renames.malformed), len(renames.entries), "; ".join(renames.malformed))
     return renames
 
@@ -1277,7 +1343,8 @@ def _resolve_bare(bare: str, when, candidate_map: dict, lag_days: int, renames=N
 
 def resolve_security_id(ticker: str, date, candidate_map: dict,
                         lag_days: int = PIT_RESOLUTION_LAG_DAYS,
-                        corpus_renames: dict | None = None) -> tuple[str | None, list[str]]:
+                        corpus_renames: dict | None = None,
+                        identity_safe: bool = False) -> tuple[str | None, list[str]]:
     """Map a roster ticker + membership date to one security ID.
 
     Returns ``(security_id, candidate_descriptions)``; ``security_id`` is
@@ -1311,6 +1378,15 @@ def resolve_security_id(ticker: str, date, candidate_map: dict,
 
     Each lookup accepts a single candidate within ``lag_days`` of its bars when
     nothing covers the date exactly.
+
+    ``identity_safe=True`` (``config["identity_safe_loading"]``) skips step 3:
+    the alias table is undated, so it can hand an old ticker a successor
+    security's bars. It also restricts steps 0 and 2 to **dated**
+    ``_renames.json`` storage relocations: a legacy entry with no
+    ``old_since`` key, any chain containing one, and a plain ``dict`` of
+    renames (no dates at all) are refused (PR #574 audit #3). Such a member
+    then fails resolution (and the run aborts with
+    :class:`PitResolutionError`) instead of being guessed.
     """
     import pandas as pd
 
@@ -1332,7 +1408,19 @@ def resolve_security_id(ticker: str, date, candidate_map: dict,
             # A target whose rename record is malformed is refused (#524).
             if isinstance(corpus_renames, CorpusRenames) and target.upper() in corpus_renames.refused:
                 return None, _describe(seen)
-            storage_target = (corpus_renames or {}).get(target.upper(), target)
+            if identity_safe:
+                # Audit #3: only dated storage relocations; an undated legacy
+                # mapping (or a plain dict, which carries no dates) is refused.
+                if isinstance(corpus_renames, CorpusRenames):
+                    storage_target = corpus_renames.storage_of(target, require_dated=True)
+                elif target.upper() in (corpus_renames or {}):
+                    storage_target = None
+                else:
+                    storage_target = target
+                if storage_target is None:
+                    return None, _describe(seen)
+            else:
+                storage_target = (corpus_renames or {}).get(target.upper(), target)
             bare = parse_security(storage_target)[0]
             match = [c for c in candidate_map.get(bare, []) if c[0] == storage_target]
             seen += match
@@ -1353,7 +1441,9 @@ def resolve_security_id(ticker: str, date, candidate_map: dict,
     # 2. the corpus's own record of tickers it retired, inside the tenure of
     #    the company that renamed it (old_since <= when < date + lag, #523)
     if isinstance(corpus_renames, CorpusRenames):
-        successor = corpus_renames.successor_on(raw, when, lag_days)
+        successor = corpus_renames.successor_on(raw, when, lag_days, require_dated=identity_safe)
+    elif identity_safe:
+        successor = None          # a plain mapping carries no tenure dates (audit #3)
     else:
         successor = (corpus_renames or {}).get(raw)
     if successor:
@@ -1363,8 +1453,8 @@ def resolve_security_id(ticker: str, date, candidate_map: dict,
         if exact and exact[0][1] - lag <= when <= exact[0][2] + lag:
             return successor, _describe(seen)
 
-    # 3. the established alias, live bare file first
-    target = PIT_TICKER_NORMALISATION.get(raw.replace(".", "-"))
+    # 3. the established alias, live bare file first (skipped when identity-safe)
+    target = None if identity_safe else PIT_TICKER_NORMALISATION.get(raw.replace(".", "-"))
     if target:
         live = [c for c in candidate_map.get(target, []) if c[0] == target]
         seen += live
@@ -1423,7 +1513,8 @@ def security_intervals(schedule, end_date: str) -> dict:
 
 
 def resolve_members_to_securities(members, date, candidate_map: dict, failures: list,
-                                  roster_tickers: dict | None = None, corpus_renames: dict | None = None):
+                                  roster_tickers: dict | None = None, corpus_renames: dict | None = None,
+                                  identity_safe: bool = False):
     """Resolve one membership snapshot; append unresolvable members to *failures*.
 
     Does not raise -- the caller collects across the whole schedule and raises
@@ -1432,7 +1523,8 @@ def resolve_members_to_securities(members, date, candidate_map: dict, failures: 
     resolved = set()
     for ticker in sorted(members):
         security, candidates = resolve_security_id(ticker, date, candidate_map,
-                                                   corpus_renames=corpus_renames)
+                                                   corpus_renames=corpus_renames,
+                                                   identity_safe=identity_safe)
         if security is None:
             failures.append((str(ticker), str(date)[:10], candidates))
         else:
@@ -1454,7 +1546,7 @@ def resolve_schedule_to_securities(schedule, config: dict | None):
     roster_tickers: dict[str, set[str]] = {}
     out = SecuritySchedule(
         [(date, resolve_members_to_securities(members, date, candidate_map, failures, roster_tickers,
-                                              corpus_renames))
+                                              corpus_renames, identity_safe_loading(config)))
          for date, members in schedule],
         roster_tickers,
     )

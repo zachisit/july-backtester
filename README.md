@@ -34,13 +34,22 @@ For Polygon data, add your API key to `.env` (copy `.env.example` to get started
 POLYGON_API_KEY=your_key_here
 ```
 
-**For interns with private strategies**: After cloning, initialize the private strategies submodule:
+### Keeping your own strategies out of this repo
 
-```bash
-git submodule update --init --recursive
-```
+Strategies you don't want in this public repo load from two places, and you can use both. Full guide: [docs/external_strategies.md](docs/external_strategies.md).
 
-See [PRIVATE_STRATEGIES.md](PRIVATE_STRATEGIES.md) for the full guide.
+- **`custom_strategies/private*/`:** every folder directly under `custom_strategies/` whose name starts with lowercase `private` (`private`, `private2`, `private_bonds`, ...) is gitignored and loaded. Name the folder yourself when you clone, because git's default name is often hyphenated: `git clone <url> custom_strategies/private`.
+- **`STRATEGY_PATHS`:** folders anywhere else, set in `.env` or in the environment. Separate folders with `:` on macOS/Linux and `;` on Windows. Relative paths resolve against the repo root. A value in the environment overrides `.env`.
+
+**Folder names** may use only letters, digits and `_`, because each folder is imported as a Python package. Folders like these are skipped with a warning: `Private_x` (capital P) and `private-x` under `custom_strategies/`, and `my-repo` or `helpers` (already a package) in `STRATEGY_PATHS`. The guide lists every case. Any other folder under `custom_strategies/`, such as `my_repo`, is ignored without a warning.
+
+**Setup script:** list your repos in `private_repos.local` at the repo root (gitignored), one `folder url [branch]` per line. Then run `python scripts/private_repos.py` to clone the missing ones and pull the rest, or `python scripts/private_repos.py --list` to see which are cloned. The script won't pull a clone that is on a different branch from the one listed, or whose HEAD is detached. If any folder can't be cloned or pulled, the script's last line names the failed folders and it exits with code 1.
+
+**Checking what loaded:** `python main.py --dry-run` prints the number of strategies, not their names.
+
+**Tests:** a bare `pytest` collects only `tests/` (`testpaths` in `pytest.ini`), so a clone's own test files are not run with this repo's.
+
+**Moving from the old submodule:** `custom_strategies/private` used to be a git submodule. The first pull that removes it prints `unable to rmdir 'custom_strategies/private': Directory not empty`. That's expected: leave the folder in place, and don't run `git submodule deinit`. Your clone there keeps working. In a fresh clone of this repo, clone your strategies repo into the folder as above, instead of running `git submodule update`.
 
 ---
 
@@ -195,7 +204,29 @@ def my_strategy(df, **kwargs):
 
 ### Dependencies (SPY, VIX)
 
-Declare `dependencies=["spy"]` or `dependencies=["vix"]` to have the engine inject `spy_df` / `vix_df` into `**kwargs` automatically. See [`examples/strategies/`](examples/strategies/) for annotated examples including dependency usage, parameter definitions, and the forward-fill pattern for discrete entry/exit signals.
+Declare `dependencies=["spy"]` or `dependencies=["vix"]` to have the engine inject `spy_df` / `vix_df` into `**kwargs` automatically. These keys resolve through `comparison_tickers` entries with role `"dependency"` or `"both"`. See [`examples/strategies/`](examples/strategies/) for annotated examples including dependency usage, parameter definitions, and the forward-fill pattern for discrete entry/exit signals.
+
+### Extra symbols a strategy needs
+
+A strategy that needs other symbols as inputs (for example a couple of ETFs for a regime filter) declares them itself, without editing `comparison_tickers`:
+
+```python
+@register_strategy(
+    name="My Regime Strategy",
+    extra_symbols={"efa": "EFA", "gld": "GLD"},   # key -> symbol; or a list: ["EFA", "GLD"]
+)
+def my_regime_strategy(df, **kwargs):
+    efa = kwargs["efa_df"]   # aligned to df.index, like spy_df
+    gld = kwargs["gld_df"]
+    ...
+```
+
+- Fetched only when the strategy is selected for the run (`strategies` / `--strategies`), with the same provider, price adjustment and date range (warm-up included) as `comparison_tickers`.
+- Injected as `<key>_df` into that strategy only. Not benchmarks: no B&H column, no effect on the data period or on other strategies. `CONFIG` is never changed.
+- Recorded in the run's `config_snapshot.json` under `_strategy_extra_symbols` (requested per strategy, fetched rows / dates, failures).
+- A symbol that cannot be fetched logs a warning naming the strategy, and that strategy is skipped (zero trades) rather than run without its input.
+- A list derives keys like a dependency (`"I:VIX3M"` -> `vix3m_df`). Keys must be valid identifiers and may not also appear in `dependencies`.
+- `@register_rotation(extra_symbols=...)`: passed to the ranking function as `<key>_df` (full frame, not aligned) by `run_rotation_from_config`. `@register_target_weight(extra_symbols=...)`: merged into `signal_symbols`, read as `data[key]`.
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for the full plugin reference including parameters, timeframe utilities, and the PR checklist.
 

@@ -19,6 +19,8 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from services import yahoo_service
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -356,9 +358,20 @@ class TestInclusiveEndDate:
         assert len(res) == 2
         assert res.index.max() < pd.Timestamp("2025-01-01", tz="UTC")
 
-    def test_end_date_none_passes_none_and_keeps_all_bars(self, mock_yf):
+    @pytest.mark.parametrize("end", [None, "9999-12-31"], ids=["open-end", "last-calendar-date"])
+    def test_requests_all_available_history(self, mock_yf, end):
         t = _configure_ticker(mock_yf, _make_yf_df(5))
-        from services import yahoo_service
-        res = yahoo_service.get_price_data("AAPL", "2023-01-01", None, _BASE_CONFIG)
+        res = yahoo_service.get_price_data("AAPL", "2023-01-01", end, _BASE_CONFIG)
         assert t.history.call_args.kwargs["end"] is None
         assert len(res) == 5
+
+    def test_aware_end_uses_utc_date_for_request_and_filter(self, mock_yf):
+        idx = pd.to_datetime(["2026-12-02 23:59:59.999999", "2026-12-03 00:00"],
+                             format="ISO8601", utc=True)
+        ticker = _configure_ticker(mock_yf, _df_from_index(idx))
+        end = pd.Timestamp("2026-12-01 22:00", tz="America/New_York")
+        cfg = {**_BASE_CONFIG, "timeframe": "MIN"}
+        result = yahoo_service.get_price_data("AAPL", "2026-12-01", end, cfg)
+        assert ticker.history.call_args.kwargs["end"] == "2026-12-03"
+        assert result is not None
+        assert result.index.tolist() == idx[:1].tolist()
