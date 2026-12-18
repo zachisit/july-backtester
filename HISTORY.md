@@ -16,6 +16,12 @@ Dates are GitHub release dates; v1.6.1 and v1.7.0, which have tags but no GitHub
 
 ### Fixes
 
+- **The parquet dated-file lookup matches only `TICKER-YYYYMM.parquet`** (#581). **Results-changing for `data_provider = "parquet"`** runs that request a bare ticker with no live file next to hyphenated files. The fallback treated every `TICKER-*.parquet` as that ticker's delisted history.
+  - **Loaded another security:** `ALL` with only `ALL-B.parquet` (a preferred share) loaded it. The symbol is now skipped as having no file, with the usual "Parquet file not found" warning.
+  - **Refused, now loads:** `ALTR-201512.parquet` next to `ALTR-B.parquet` was refused as ambiguous, so `ALTR` dropped out. It now loads `ALTR-201512`.
+  - **Warnings:** the "masked delisted history" warning and the ambiguity message no longer list unrelated files.
+  - **Unchanged:** an exact file still wins, `BRK-B` still finds `BRK.B`, and several genuine dated securities under one ticker are still refused.
+  - **Tests:** `tests/test_parquet_security_identity.py`.
 - **Polygon futures includes the full final UTC date in intraday backtests** (#568). Hourly and minute runs now receive the bars after midnight on the end date, which can change backtest results, including intrabar stop fills. Daily runs using Polygon's midnight-stamped session bars produce the same results.
 - **Futures `vol_parity` / `risk_parity` no longer size at `1 / initial_margin_pct` times their risk budget.** **Results-changing** for margined futures (`margin_mode == INITIAL_MARGIN`) sized with either method, long and short. Both methods return a count sized so one ATR (vol_parity) or the method's stop distance (risk_parity) costs `target_risk_per_trade` of equity at point_value 1. The engine converted that count to contracts the way #238 converts `fixed`'s dollar allocation, `shares * price / margin_required(1)`, which multiplied it by `1 / initial_margin_pct` (10x at the default). They now convert by `point_value`, as the cash-settled `point_value != 1` branch already did. This removes the erroneous multiplier only.
   - **Size:** MES (point value $5, 10% margin), $1M equity, price 5000, ATR 50, 2% target: risk_parity with a 5% stop sized **160** contracts and now sizes **16**; vol_parity sized 400 (800 before the margin clamp) and now sizes 80. Equities, and `fixed`, `kelly`, `risk_pct_capped`, `fixed_contracts`, `fixed_risk` on futures, are unchanged.

@@ -3,7 +3,7 @@
 import pandas as pd
 import pytest
 
-from services.parquet_service import get_price_data
+from services.parquet_service import _dated_parquet_files, get_price_data
 
 
 def _write_bars(directory, stem, closes=(25.0, 30.0)):
@@ -92,6 +92,7 @@ def test_unrelated_hyphenated_file_does_not_override_dotted_share_class(tmp_path
     assert result is not None
     pd.testing.assert_frame_equal(result, expected, check_freq=False)
 
+
 def test_ambiguity_diagnostics_exclude_unrelated_securities(tmp_path, caplog):
     _write_bars(tmp_path, "CB-201601")
     _write_bars(tmp_path, "CB-199901")
@@ -105,6 +106,7 @@ def test_ambiguity_diagnostics_exclude_unrelated_securities(tmp_path, caplog):
     assert "CB-201601" in caplog.text
     assert "CB-199901" in caplog.text
     assert "CB-B" not in caplog.text
+
 
 def test_guarded_dated_security_still_loads(tmp_path):
     expected = _write_bars(tmp_path, "_CON-199804", (100.0, 105.0))
@@ -132,3 +134,45 @@ def test_legacy_dated_security_still_loads(tmp_path):
 
     assert result is not None
     pd.testing.assert_frame_equal(result, expected, check_freq=False)
+
+
+def test_mixed_case_dated_file_still_loads(tmp_path):
+    expected = _write_bars(tmp_path, "altr-201512", (100.0, 105.0))
+
+    result = _load(tmp_path, "ALTR")
+
+    assert result is not None
+    pd.testing.assert_frame_equal(result, expected, check_freq=False)
+
+
+def test_dotted_share_class_with_dated_file_loads_from_dashed_request(tmp_path):
+    expected = _write_bars(tmp_path, "BRK.B-201512", (100.0, 105.0))
+    _write_bars(tmp_path, "BRK-B-WI", (25.0, 30.0))
+
+    result = _load(tmp_path, "BRK-B")
+
+    assert result is not None
+    pd.testing.assert_frame_equal(result, expected, check_freq=False)
+
+
+@pytest.mark.parametrize("stem", ["ABC-20151", "ABC-2015121"])
+def test_suffix_that_is_not_six_digits_is_not_dated_history(tmp_path, stem):
+    _write_bars(tmp_path, stem)
+
+    result = _load(tmp_path, "ABC")
+
+    assert result is None
+
+
+@pytest.mark.parametrize(
+    "listing, safe, expected",
+    [
+        (["ALL-B.parquet", "ALL-B-201512.parquet", "ALL-201512.parquet"], "ALL", ["ALL-201512.parquet"]),
+        (["altr-201512.PARQUET", "ALTR-201601.parquet"], "ALTR", ["ALTR-201601.parquet", "altr-201512.PARQUET"]),
+        (["BRK.B-201512.parquet", "BRKXB-201512.parquet"], "BRK.B", ["BRK.B-201512.parquet"]),
+        (["ABC-20151.parquet", "ABC-2015121.parquet", "ABC-201512.csv", "ABC-.parquet"], "ABC", []),
+        (["ALL.parquet", "ALLY-201512.parquet"], "ALL", []),
+    ],
+)
+def test_dated_parquet_files_matches_only_the_ticker_and_a_six_digit_suffix(listing, safe, expected):
+    assert _dated_parquet_files(listing, safe) == expected
