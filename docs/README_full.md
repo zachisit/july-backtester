@@ -860,7 +860,7 @@ Enable in `config.py`:
 "sensitivity_sweep_enabled": True,
 "sensitivity_sweep_pct": 0.20,    # +/-20% per step
 "sensitivity_sweep_steps": 2,     # 2 steps each side -> 5 values per param
-"sensitivity_sweep_min_val": 2,   # floor (prevents e.g. SMA period = 0)
+"sensitivity_sweep_min_val": 2,   # floor for positive int params (prevents e.g. SMA period = 0)
 ```
 
 **How it works:**
@@ -871,6 +871,8 @@ For a strategy registered with `params={"fast": 20, "slow": 50}`, the sweep gene
 - `slow`: `[30, 40, 50, 60, 70]` (5 values at +/-20% steps)
 
 This produces a **25-point cartesian grid** (5 x 5). Each grid point runs as an independent simulation — they appear as separate rows in all summary tables. Non-numeric params (strings, bools) are carried through unchanged in every variant.
+
+A positive `int` param is treated as a period: its variants are rounded to whole numbers and floored at `sensitivity_sweep_min_val`. Floats, zero and negative ints are not floored. Write multipliers, band widths and thresholds as floats (`"std_dev": 2.0`, not `2`), or the sweep only tries `2` and `3`.
 
 **Strategy naming in results:**
 
@@ -1229,7 +1231,7 @@ their `@register_strategy` decorator.
 | `sensitivity_sweep_enabled` | `False` | Opt-in parameter sensitivity sweep — varies each numeric param +/-pct across +/-steps steps |
 | `sensitivity_sweep_pct` | `0.20` | Fractional step size (0.20 = +/-20% per step) |
 | `sensitivity_sweep_steps` | `2` | Steps each side of base value (2 steps -> 5 values per param) |
-| `sensitivity_sweep_min_val` | `2` | Floor for generated values (prevents e.g. SMA period = 0) |
+| `sensitivity_sweep_min_val` | `2` | Floor for positive int params (prevents e.g. SMA period = 0) |
 | `rolling_sharpe_window` | `126` | Rolling Sharpe window in trading days (~6 months). Set to `0` or `None` to disable. |
 | `htb_rate_annual` | `0.0` | Annual Hard-To-Borrow rate, debited daily while a short position is held. `0.0` (default) = no borrow cost. Typical values: `0.02` easy-to-borrow large cap; `0.10` HTB small/mid cap. |
 

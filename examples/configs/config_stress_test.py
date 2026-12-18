@@ -95,7 +95,7 @@ CONFIG = {
     "sensitivity_sweep_enabled": True,
     "sensitivity_sweep_pct": 0.20,    # ±20% per step
     "sensitivity_sweep_steps": 2,     # 2 steps each side
-    "sensitivity_sweep_min_val": 2,   # Floor (prevents e.g. SMA period = 0)
+    "sensitivity_sweep_min_val": 2,   # Floor for positive int params (prevents e.g. SMA period = 0)
 
     # --- 3. Block-Bootstrap Monte Carlo ---
     # Samples consecutive blocks of trades instead of independent draws.

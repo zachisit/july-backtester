@@ -8,6 +8,7 @@ Covers:
   is_sweep_enabled  — config gate (no-regression default path)
 """
 
+import importlib
 import os
 import sys
 
@@ -20,6 +21,7 @@ if PROJECT_ROOT not in sys.path:
 from unittest.mock import patch
 
 from config import CONFIG
+from helpers.registry import _REGISTRY
 from helpers.sensitivity import build_param_grid, is_sweep_enabled, label_for_params
 
 
@@ -248,9 +250,18 @@ class TestMinValFloorsPeriodsOnly:
         assert label_for_params(base, {"sell_threshold": vals[0]}) == "sell_threshold=-0.07"
 
     def test_positive_int_period_still_floored(self):
-        # 3 * 0.6 = 1.8 -> 2 and 3 * 0.8 = 2.4 -> 2; nothing below min_val
-        vals = self._values({"length": 3}, "length")
-        assert vals == [2, 3, 4]
+        # 2 * 0.6 = 1.2 rounds to 1, so only the floor keeps it at 2
+        vals = self._values({"length": 2}, "length")
+        assert vals == [2, 3]
+
+    def test_negative_int_variants_stay_ints(self):
+        # -3 * 0.8 = -2.4 and -3 * 1.2 = -3.6
+        vals = self._values({"level": -3}, "level")
+        assert vals == [-4, -3, -2]
+        assert all(isinstance(v, int) for v in vals)
+
+    def test_zero_int_base_is_not_floored(self):
+        assert self._values({"offset": 0}, "offset") == [0]
 
     def test_unfloored_param_never_crosses_zero(self):
         # pct * steps >= 1 would otherwise produce 0 or a flipped sign
@@ -260,6 +271,47 @@ class TestMinValFloorsPeriodsOnly:
             vals = self._values(params, key, pct=0.50, steps=3)
             assert base in vals
             assert all(v * base > 0 for v in vals), f"{key}: {vals}"
+
+    @pytest.mark.parametrize("base", [1 / 3, 0.1 + 0.2, sys.float_info.max])
+    @pytest.mark.parametrize("kw", [{"steps": 0}, {"pct": 0.0}])
+    def test_base_with_more_than_15_digits_has_no_near_copy(self, base, kw):
+        assert build_param_grid({"x": base}, **{"pct": 0.20, "steps": 2, **kw}) == [{"x": base}]
+
+    def test_long_float_base_keeps_a_full_grid(self):
+        grid = build_param_grid({"x": 1 / 3, "length": 20}, pct=0.20, steps=2, min_val=2)
+        assert len(grid) == 25
+        assert sum(g["x"] == 1 / 3 for g in grid) == 5
+
+    def test_base_below_floor_is_swept_with_other_params(self):
+        # base 1 is kept as is, so length is still varied around it
+        grid = build_param_grid({"x": 1, "length": 20}, pct=0.20, steps=2, min_val=2)
+        assert sorted(g["length"] for g in grid if g["x"] == 1) == [12, 16, 20, 24, 28]
+
+    def test_tiny_base_is_swept(self):
+        # 1e-200 ** 2 underflows to 0.0
+        grid = build_param_grid({"threshold": 1e-200, "length": 20}, pct=0.20, steps=2, min_val=2)
+        assert len(grid) == 25
+
+    @pytest.mark.parametrize("value", [float("nan"), float("inf")])
+    def test_nonfinite_param_is_carried_through(self, value):
+        grid = build_param_grid({"cap": value, "length": 20}, pct=0.20, steps=2, min_val=2)
+        assert [g["length"] for g in grid] == [12, 16, 20, 24, 28]
+        assert all(g["cap"] is value for g in grid)
+
+    def test_shipped_widths_and_multipliers_are_floats(self):
+        # An int is swept as a period: std_dev=2 gave only {2, 3}
+        saved = dict(_REGISTRY)
+        try:
+            importlib.reload(importlib.import_module("custom_strategies.mean_reversion"))
+            found = {(name, k): v for name, e in _REGISTRY.items()
+                     for k, v in e["params"].items()
+                     if k == "std_dev" or k.endswith("_multiplier")}
+        finally:
+            _REGISTRY.clear()
+            _REGISTRY.update(saved)
+        assert ("Bollinger Band Breakout (20d)", "std_dev") in found
+        assert [k for k, v in found.items() if not isinstance(v, float)] == []
+
 
 # ---------------------------------------------------------------------------
 # TestLabelForParams

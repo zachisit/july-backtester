@@ -30,8 +30,8 @@ def build_param_grid(
 ) -> list[dict]:
     """Return the cartesian product of per-param value ranges.
 
-    Only ``int`` and ``float`` values are varied; strings, bools, and ``None``
-    are carried through unchanged in every grid point.
+    Only finite ``int`` and ``float`` values are varied; strings, bools, ``None``,
+    NaN and inf are carried through unchanged in every grid point.
 
     Parameters
     ----------
@@ -61,7 +61,7 @@ def build_param_grid(
 
     numeric_keys = [
         k for k, v in params.items()
-        if isinstance(v, (int, float)) and not isinstance(v, bool)
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
     ]
 
     if not numeric_keys:
@@ -73,17 +73,24 @@ def build_param_grid(
         base = params[key]
         is_int = isinstance(base, int)
         raw_vals = [base * (1 + s * pct) for s in range(-steps, steps + 1)]
-        if is_int and base > 0:
-            # periods / lookbacks: keep e.g. an SMA length off 0
-            rounded = [max(int(min_val), round(v)) for v in raw_vals]
-        else:
-            # Thresholds, band widths, negative levels: min_val is a bar count
-            # and must not apply here (it turned CMF's -0.05 into 2.0). Only
-            # stop a variant crossing zero. Floats are trimmed to 15 sig.
-            # digits so labels read -0.07, not -0.06999999999999999.
-            vals = ([round(v) for v in raw_vals] if is_int
-                    else [float(f"{v:.15g}") for v in raw_vals])
-            rounded = [v for v in vals if base == 0 or v * base > 0]
+        rounded = []
+        for v in raw_vals:
+            if v == base:
+                # Exact, or a base like 1/3 gets a near-copy of itself.
+                v = base
+            elif is_int and base > 0:
+                # periods / lookbacks: keep e.g. an SMA length off 0
+                v = max(int(min_val), round(v))
+            else:
+                # Thresholds, band widths, negative levels: min_val is a bar
+                # count and must not apply here (it turned CMF's -0.05 into
+                # 2.0). Floats are trimmed to 15 sig. digits so labels read
+                # -0.07, not -0.06999999999999999.
+                v = round(v) if is_int else float(f"{v:.15g}")
+            # Drop a variant that reaches or crosses zero. A ratio, because
+            # v * base underflows to 0 for tiny bases.
+            if base == 0 or v / base > 0:
+                rounded.append(v)
         # De-duplicate while preserving order
         seen: set = set()
         deduped: list = []

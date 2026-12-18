@@ -672,7 +672,7 @@ A short, wide banner figure (`figsize=(10, 3), dpi=150`) that shows the full dra
 
 - **`helpers/sensitivity.py`** — pure, stateless module. Public entry points: `build_param_grid`, `label_for_params`, `is_sweep_enabled`.
 - **Purpose**: detects p-hacking by varying each numeric param in a strategy's `@register_strategy(params={...})` dict by ±pct across ±steps steps and printing a fragility verdict.
-- **How it works**: `build_param_grid` takes a base params dict and returns the cartesian product of all per-param value ranges. Only `int`/`float` values are varied; strings, bools, and `None` pass through unchanged. Positive `int` values (periods, lookbacks) are floored at `sensitivity_sweep_min_val`. Floats and ints <= 0 (thresholds such as CMF `-0.05`, band widths such as `std_dev` `2.0`, levels such as Williams %R `-80`) are not floored, because a bar-count floor would replace every variant with `min_val`; their variants keep the base's sign, and a base of `0` is not varied.
+- **How it works**: `build_param_grid` takes a base params dict and returns the cartesian product of all per-param value ranges. Only finite `int`/`float` values are varied; strings, bools, `None`, NaN and inf pass through unchanged. Positive `int` values (periods, lookbacks) are floored at `sensitivity_sweep_min_val`. Floats and ints <= 0 (thresholds such as CMF `-0.05`, band widths such as `std_dev` `2.0`, levels such as Williams %R `-80`) are not floored, because a bar-count floor would replace every variant with `min_val`; their variants keep the base's sign, and a base of `0` is not varied. **The Python type decides whether a param is a period**, so write multipliers, band widths and thresholds as floats (`2.0`, not `2`): `std_dev: 2` is swept as `{2, 3}`.
 - **Config keys**:
 
   | Key | Default | Description |
@@ -687,7 +687,7 @@ A short, wide banner figure (`figsize=(10, 3), dpi=150`) that shows the full dra
 - **Fragility threshold**: `< 30%` of variants profitable → `*** FRAGILE ***` printed in the sensitivity report. ≥ 30% → `Robust`.
 - **Performance note**: 2 params × `steps=2` produces 25 grid points (5² cartesian). Keep disabled for normal runs; enable only for targeted fragility checks.
 - **No-regression guarantee**: when `sensitivity_sweep_enabled: False` (default), `param_variants = [base_params]` — identical to pre-sweep behaviour. The existing task-building loop runs exactly as before.
-- **Tests**: `tests/test_sensitivity.py` — covers `build_param_grid` (12 tests), `label_for_params`, the no-regression default path, and report grouping.
+- **Tests**: `tests/test_sensitivity.py` — covers `build_param_grid`, `label_for_params`, the no-regression default path, and report grouping.
 
 ## Rolling Sharpe (126-Day)
 
