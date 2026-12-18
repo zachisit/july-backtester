@@ -4,6 +4,10 @@ Dates are GitHub release dates; v1.6.1 and v1.7.0, which have tags but no GitHub
 
 ## [Unreleased]
 
+### Fixes
+
+- **Two-argument `build_rebalance_dates` overrides run again** (#622). Since v1.18.0 the hook was always called with a third `schedule` argument, so external drivers that replace `rotation.build_rebalance_dates` with `lambda data, n: dates` failed with `TypeError`. `run_rotation` now falls back to the two-argument call for such overrides and emits a `DeprecationWarning` pointing to `rotation.rebalance_schedule=[dates]` as the supported way to supply custom decision dates.
+
 ## [1.19.0] — 2026-12-21
 
 Full release notes: [v1.19.0](docs/releases/v1.19.0.md). Covers everything merged since [v1.18.0](docs/releases/v1.18.0.md).
