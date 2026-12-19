@@ -8,6 +8,7 @@ open position, keeping the remainder. Full exit remains s <= -1.
   TestEquityPartial   — 50% scale-out then full exit on an equity long
   TestFuturesPartial  — integer-contract scale-out on a futures long
   TestGuards          — single-contract futures can't partial; s<=-1 still full exits
+  TestPartialMarketImpact — a scale-out pays volume market impact like a full exit
 """
 
 import os
@@ -118,3 +119,38 @@ class TestGuards:
         assert res is not None
         assert len(res["trade_log"]) == 1
         assert res["trade_log"][0]["ExitReason"] != "Partial Scale-Out"
+
+
+class TestPartialMarketImpact:
+    """A scale-out pays the same square-root market impact as a full exit."""
+
+    @staticmethod
+    def _partial(symbol, close, volume=10_000.0, **cfg):
+        df = _df([close] * 7)
+        df["Volume"] = volume
+        res = _run({symbol: df}, {symbol: _sig(df, {1: 1, 3: -0.5, 5: -1})},
+                   cfg_over={"volume_impact_coeff": 0.1, **cfg}, allocation_pct=0.5)
+        return [t for t in res["trade_log"] if t["ExitReason"] == "Partial Scale-Out"][0]
+
+    @pytest.mark.parametrize("symbol,close,slip", [
+        ("AAA", 100.0, 100.0 * 0.0005),
+        ("MESM6", 2400.0, 0.25),   # one tick of slippage
+    ])
+    def test_fill_and_bps_include_impact(self, symbol, close, slip):
+        p = self._partial(symbol, close)
+        exit_impact = 0.1 * np.sqrt(p["Shares"] / 10_000.0)
+        assert p["ExitPrice"] == pytest.approx((close - slip) * (1 - exit_impact))
+        # Round trip, like a full exit: entry impact plus this sale's.
+        entry_impact = p["EntryPrice"] / (close + slip) - 1
+        assert p["VolumeImpact_bps"] == pytest.approx((entry_impact + exit_impact) * 1e4, abs=0.11)
+
+    def test_open_execution_uses_prior_bar_volume(self):
+        """The scale-out fills at bar 4's open, so bar 4's own volume is not known yet."""
+        calm = np.full(7, 10_000.0)
+        spike = calm.copy()
+        spike[4] = 10_000_000.0
+        a = self._partial("AAA", 100.0, volume=calm, execution_time="open")
+        b = self._partial("AAA", 100.0, volume=spike, execution_time="open")
+        assert a["ExitDate"].startswith("2023-01-06")
+        assert a["ExitPrice"] < 100.0 * (1 - 0.0005)
+        assert b["ExitPrice"] == a["ExitPrice"]

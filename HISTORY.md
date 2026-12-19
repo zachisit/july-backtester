@@ -45,6 +45,9 @@ Dates are GitHub release dates; v1.6.1 and v1.7.0, which have tags but no GitHub
   - The equity reader's three HTTP-error lines and the split-history warning already masked the key (#437, #556). They now use the same helper.
   - A key that appears in a log you have shared should be treated as exposed and rotated.
   - Tests: `tests/test_api_key_redaction_578.py`.
+- **Partial scale-outs now pay volume market impact.** **Results-changing** for runs with `volume_impact_coeff > 0` whose strategy scales out (exit signals between −1 and 0), equities and futures. A partial sale filled at the slippage-only price and logged `VolumeImpact_bps` 0.0, while a full exit of the same size paid the impact. It now pays the same square-root impact on the shares sold, and `VolumeImpact_bps` is the round trip (entry + exit), as on full exits. The default `volume_impact_coeff` is 0.0, so default runs are unchanged.
+  - **Size:** 50 shares of a $100 stock with an ADV of 10,000 at `volume_impact_coeff` 0.1: the scale-out filled at $99.95 and now fills at $99.24, the same as the full exit of the other 50 shares.
+  - Tests: `tests/test_scaled_exits.py::TestPartialMarketImpact`.
 
 ## [1.18.0] — 2026-12-06
 
