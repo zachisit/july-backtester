@@ -2727,6 +2727,10 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                             _s_impact_add = _s_impact_coeff * np.sqrt(_s_order_pct)
                             _s_entry_fill = _s_entry_fill * (1 - _s_impact_add)
                             _s_entry_impact_bps = round(_s_impact_add * 10000, 1)
+                            # Impact moves the fill away from the stop, so the
+                            # InitialRisk basis moves with it, as on the futures leg.
+                            if _s_ir is not None:
+                                _s_ir = float(_s_stop - _s_entry_fill)
 
                     # Whole-unit instruments are floored here, after the cash
                     # clamp and ADV cap, as the long path rounds after its cap
