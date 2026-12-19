@@ -630,6 +630,129 @@ class TestReportPyEquityFileEdges:
         assert got.iloc[0] == pytest.approx(curve.iloc[0]) and got.iloc[-1] == pytest.approx(curve.iloc[-1])
 
 
+class TestDuplicateStamps:
+    """#545: a curve with two rows for the same time used to give a headline
+    that depended on the file's row order. A true duplicate (the same instant
+    twice) now drops the curve with one WARNING whatever the order; the
+    repeated wall-clock hour of a DST fall-back is not a duplicate, and the
+    curve keeps its true time order."""
+
+    _run = TestReportPyEquityFileEdges._run
+
+    @staticmethod
+    def _load(path):
+        import sys
+        sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        import report
+        return report._load_equity_file(path)
+
+    @staticmethod
+    def _daily_with_duplicate():
+        trades = _trades()
+        curve = _timeline(trades, non_trade_total=50_000.0)
+        last = curve.index[-1]
+        orig = curve.iloc[-1:]
+        dup = pd.Series([curve.iloc[-1] - 10_000.0], index=[last], name="Equity")
+        body = curve.iloc[:-1]
+        orders = {
+            "file_order": pd.concat([body, orig, dup]),
+            "pair_swapped": pd.concat([body, dup, orig]),   # still in date order
+            "reversed": pd.concat([body, orig, dup]).iloc[::-1],
+        }
+        return trades, orders
+
+    def test_every_row_order_gives_the_same_fallback(self, tmp_path, monkeypatch, capsys):
+        trades, orders = self._daily_with_duplicate()
+        warnings = set()
+        for name, rows in orders.items():
+            M = self._run(tmp_path / name, monkeypatch, trades, rows, "--equity", str(INIT))
+            assert M["total_profit"] == pytest.approx(trades["Profit"].sum(), abs=1e-6), name
+            assert M["non_trade_pnl"] is None, name
+            out = [ln for ln in capsys.readouterr().out.splitlines() if "appear more than once" in ln]
+            assert len(out) == 1, name
+            warnings.add(out[0])
+        assert len(warnings) == 1  # word for word the same in every order
+
+    @staticmethod
+    def _dst_case():
+        """An engine-written 5-minute curve across the 2024-11-03 fall-back:
+        main.py's timeline is tz-aware, so summary.py writes each stamp with its
+        offset and the 01:00-01:55 wall-clock hour appears twice (-04:00, then
+        -05:00) while every instant is distinct."""
+        idx = pd.date_range("2024-11-01 00:00", "2024-11-05 23:55", freq="5min",
+                            tz="America/New_York")
+        exits = [pd.Timestamp(f"2024-11-0{d} 15:00") for d in (1, 2, 3, 4, 5)]
+        profits = [120.0, -80.0, 210.0, -40.0, 95.0]
+        trades = pd.DataFrame([{
+            "Symbol": "NQ", "Date": x - pd.Timedelta(hours=2), "Ex. date": x,
+            "Price": 100.0, "Ex. Price": 100.0 + p / 100.0, "Profit": p,
+            "% Profit": p / 10_000.0 * 100.0, "Shares": 100.0, "Win": int(p > 0),
+            "# bars": 24.0, "MAE": -1.0, "MFE": 1.0,
+        } for x, p in zip(exits, profits)])
+        wall = idx.tz_localize(None)
+        realised = sum(np.where(wall >= x, p, 0.0) for x, p in zip(exits, profits))
+        accrual = np.linspace(0.0, 2_000.0, len(idx))       # non-trade change
+        # A distinct step in each 5-minute bar, so any reordering is visible.
+        curve = pd.Series(INIT + realised + accrual + np.arange(len(idx)) * 0.01,
+                          index=idx, name="Equity")
+        return trades, curve
+
+    def _write(self, tmp_path, curve, name="x"):
+        p = tmp_path / f"{name}_equity.csv"
+        curve.rename("Equity").rename_axis("Date").to_csv(p)   # as helpers/summary.py writes it
+        return p
+
+    def test_dst_fall_back_curve_keeps_true_time_order(self, tmp_path):
+        _, curve = self._dst_case()
+        p = self._write(tmp_path, curve)
+        raw = p.read_text()
+        assert "2024-11-03 01:00:00-04:00" in raw and "2024-11-03 01:00:00-05:00" in raw
+        got = self._load(p)
+        assert got is not None
+        assert len(got) == len(curve)
+        # read_csv's float parser can differ from the written value in the last
+        # ulp; a reordered bar is off by ~1e-4 relative, far outside this.
+        np.testing.assert_allclose(got.to_numpy(), curve.to_numpy(), rtol=1e-12, atol=0)
+        # wall time, as helpers.wfa sees main.py's in-memory curve (#477)
+        assert got.index.equals(curve.index.tz_localize(None))
+
+    def test_dst_fall_back_curve_any_row_order_loads_the_same(self, tmp_path):
+        _, curve = self._dst_case()
+        fwd = self._load(self._write(tmp_path, curve, "f"))
+        shuffled = curve.sample(frac=1.0, random_state=3)
+        for name, rows in (("r", curve.iloc[::-1]), ("s", shuffled)):
+            got = self._load(self._write(tmp_path, rows, name))
+            np.testing.assert_array_equal(got.to_numpy(), fwd.to_numpy())
+            assert got.index.equals(fwd.index)
+
+    def test_dst_fall_back_curve_is_used_by_report(self, tmp_path, monkeypatch, capsys):
+        trades, curve = self._dst_case()
+        M = self._run(tmp_path, monkeypatch, trades, curve, "--equity", str(INIT))
+        assert M["total_profit"] == pytest.approx(curve.iloc[-1] - INIT, abs=1e-6)
+        assert M["non_trade_pnl"] is not None
+        assert "appear more than once" not in capsys.readouterr().out
+
+    def test_same_instant_twice_with_offsets_is_a_duplicate(self, tmp_path, capsys):
+        _, curve = self._dst_case()
+        i = len(curve) // 2
+        dup = pd.Series([curve.iloc[i] + 500.0], index=[curve.index[i]])
+        for name, rows in (("a", pd.concat([curve.iloc[:i + 1], dup, curve.iloc[i + 1:]])),
+                           ("b", pd.concat([curve, dup]))):
+            assert self._load(self._write(tmp_path, rows, name)) is None
+            assert "appear more than once" in capsys.readouterr().out
+
+    def test_single_offset_and_naive_files_reject_duplicates(self, tmp_path, capsys):
+        days = pd.bdate_range("2024-01-02", periods=10)
+        vals = INIT + np.arange(10.0)
+        for name, idx in (("naive", days), ("utc", days.tz_localize("UTC"))):
+            s = pd.Series(vals, index=idx)
+            ok = self._load(self._write(tmp_path, s, name))
+            assert ok is not None and len(ok) == 10
+            dup = pd.concat([s, s.iloc[[4]] + 1.0])
+            assert self._load(self._write(tmp_path, dup, name + "_dup")) is None
+            assert "appear more than once" in capsys.readouterr().out
+
+
 class TestSinglePointCurve:
     def test_resolve_headline_needs_two_points(self):
         one = pd.Series([INIT], index=pd.bdate_range("2020-01-01", periods=1))
