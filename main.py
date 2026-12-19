@@ -460,7 +460,10 @@ def run_single_simulation(args):
                     # Unfilled copy as downloaded: only the days the symbol really
                     # printed. Lets a plugin tell a stale (forward-filled) price
                     # from a live one without reaching into engine globals.
-                    kwargs[f'{extra_key}_raw_df'] = extra_df
+                    # Copied per call (#595): extra_df is shared by every call in this
+                    # worker, and is the dependency frame itself when the symbol is also
+                    # a comparison_tickers dependency, so a write to it would reach later calls.
+                    kwargs[f'{extra_key}_raw_df'] = extra_df.copy()
 
             if strategy_params:
                 kwargs.update(strategy_params)

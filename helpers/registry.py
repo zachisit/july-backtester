@@ -138,9 +138,11 @@ def register_strategy(
         ``efa``, ``vix``). They are fetched only when this strategy is
         selected for the run, with the same provider / price adjustment /
         date range as ``comparison_tickers``, and injected as ``<key>_df``
-        (aligned to the symbol's index) into this strategy's kwargs only.
-        They are never benchmarks and never added to ``CONFIG``. A key may
-        not also appear in ``dependencies``. Validated at registration.
+        (aligned to the symbol's index) and ``<key>_raw_df`` (the download
+        as is, not forward-filled; a new copy per call) into this strategy's
+        kwargs only. They are never benchmarks and never added to
+        ``CONFIG``. A key may not also appear in ``dependencies``. Validated
+        at registration.
     params : dict, optional
         Static parameters stored alongside the strategy.  main.py merges
         these into **kwargs before calling the logic function so the function

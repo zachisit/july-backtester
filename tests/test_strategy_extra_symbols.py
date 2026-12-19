@@ -247,6 +247,42 @@ class TestWorkerInjection:
                   extra_dfs={"EFA": _frame(START, END)})
         assert "efa_raw_df" not in seen[0]
 
+    def test_raw_df_written_by_one_strategy_does_not_reach_the_next(self):
+        # #595: one worker runs Writer's task, then Reader's. Writer changes its
+        # efa_raw_df in place on each symbol. Every call must still get the
+        # download as fetched, and the worker's own frame must not change.
+        data = {"AAA": _frame(START, END), "BBB": _frame(START, END, base=20.0)}
+        efa = _frame("2020-06-01", END, base=50.0).iloc[::2]
+        original = efa.copy()
+        seen = []
+
+        def writer(df, **kw):
+            raw = kw["efa_raw_df"]
+            seen.append(("Writer", kw["symbol"], raw.copy()))
+            raw["ret"] = raw["Close"].pct_change()   # adds a column
+            raw["Close"] *= 2                         # changes prices in place
+            return df.assign(Signal=0)
+
+        def reader(df, **kw):
+            seen.append(("Reader", kw["symbol"], kw["efa_raw_df"].copy()))
+            return df.assign(Signal=0)
+
+        main_mod.init_worker({}, {}, {}, data,
+                             extra_symbol_map_dict={"Writer": {"efa": "EFA"},
+                                                    "Reader": {"efa": "EFA"}},
+                             extra_symbol_dfs_dict={"EFA": efa})
+        try:
+            for strategy, logic in (("Writer", writer), ("Reader", reader)):
+                main_mod.run_single_simulation(("P", strategy, logic, [], {"type": "none"},
+                                                {}, None, None, None))
+        finally:
+            main_mod.init_worker({}, {}, {}, None)
+        assert [(n, s) for n, s, _ in seen] == [
+            ("Writer", "AAA"), ("Writer", "BBB"), ("Reader", "AAA"), ("Reader", "BBB")]
+        for name, symbol, raw in seen:
+            pd.testing.assert_frame_equal(raw, original, obj=f"{name}'s efa_raw_df on {symbol}")
+        pd.testing.assert_frame_equal(efa, original, obj="the worker's EFA frame")
+
     def test_not_leaked_to_another_strategy(self):
         data = {"AAA": _frame(START, END)}
         seen = []
