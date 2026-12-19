@@ -46,6 +46,7 @@ helpers/init_wizard.py             # First-time setup wizard invoked via python 
 helpers/correlation.py             # Strategy correlation matrix (run_correlation_analysis, compute_avg_correlations)
 helpers/caching.py                 # Local Parquet cache (24h TTL)
 helpers/aws_utils.py               # S3 upload helper (upload_file_to_s3); reads API key from env or .env via get_secret
+helpers/redaction.py               # redact_api_key(): masks apiKey= in text before it is logged; urllib3 log filter (#578)
 helpers/timeframe_utils.py         # Converts '200d' -> bar count for given timeframe
 custom_strategies/                 # Plugin directory — drop *.py files here to add strategies
 custom_strategies/sma_crossovers.py  # Active strategies: SMA Crossover (20d/50d) and (50d/200d)

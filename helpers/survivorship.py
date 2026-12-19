@@ -14,10 +14,16 @@ from typing import TYPE_CHECKING
 
 import pandas as pd
 
+from helpers.redaction import install_urllib3_redaction, redact_api_key
+
 if TYPE_CHECKING:
     from typing import Any
 
 logger = logging.getLogger(__name__)
+# urllib3 puts request URLs, apiKey included, in its own log lines (#578). The
+# Polygon delisting lookup calls Polygon without services, so this module
+# installs the filter itself.
+install_urllib3_redaction()
 
 
 def _parquet_delisting_flag(config: dict | None) -> bool:
@@ -168,7 +174,7 @@ def _get_delisting_dates_polygon(symbols: list[str], config: dict) -> dict[str, 
                 break
 
         except Exception as exc:
-            logger.debug(f"Failed to fetch delisting date for {symbol}: {exc}")
+            logger.debug(f"Failed to fetch delisting date for {symbol}: {redact_api_key(exc)}")
             continue
 
     return delisting_dates

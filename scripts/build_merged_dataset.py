@@ -23,6 +23,14 @@ from src.data.pipeline import paths, merge, polygon_io
 REQUIRED_INDICES = ["SPX", "NDX", "RUT", "DJI", "OEX", "VIX", "VXN", "TNX"]
 
 
+def _redact_api_key(err):
+    """``helpers.redaction.redact_api_key`` (#578), imported on first use:
+    importing ``helpers`` loads most of the backtester, which a merge run
+    does not otherwise need (see src/data/unified_market_data_provider.py)."""
+    from helpers.redaction import redact_api_key
+    return redact_api_key(err)
+
+
 def load_classification():
     return pd.read_csv(os.path.join(paths.METADATA, "symbol_classification.csv"),
                        keep_default_na=False, na_values=[""])
@@ -44,7 +52,7 @@ def build(skip_delisted=False, indices_only=False, asof=None, log=None):
             if merge.merge_required_index(sym, paths.PATCH_START, asof):
                 idx_done += 1
         except Exception as e:
-            log.warning(f"index {sym} failed: {e}")
+            log.warning(f"index {sym} failed: {_redact_api_key(e)}")
     counts["required_indices"] = idx_done
     log.info(f"required indices merged: {idx_done}/{len(REQUIRED_INDICES)}")
     if indices_only:
@@ -115,7 +123,7 @@ def build(skip_delisted=False, indices_only=False, asof=None, log=None):
             if merge.merge_required_index(sym, paths.PATCH_START, asof):
                 reidx += 1
         except Exception as e:
-            log.warning(f"index {sym} re-merge failed: {e}")
+            log.warning(f"index {sym} re-merge failed: {_redact_api_key(e)}")
     counts["required_indices"] = reidx
     log.info(f"required indices re-merged last (collision guard): {reidx}/{len(REQUIRED_INDICES)}")
 
