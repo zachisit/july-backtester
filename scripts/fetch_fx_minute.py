@@ -36,6 +36,11 @@ import requests
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from helpers.aws_utils import get_secret  # noqa: E402
+from helpers.redaction import install_urllib3_redaction  # noqa: E402
+
+# urllib3 puts request URLs, apiKey included, in its own log lines (#578).
+# This script calls Polygon without services, so it installs the filter itself.
+install_urllib3_redaction()
 
 ET = "America/New_York"
 BASE = "https://api.polygon.io"

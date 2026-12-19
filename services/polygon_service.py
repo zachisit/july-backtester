@@ -6,13 +6,13 @@ import requests
 import pandas as pd
 import orjson
 import logging
-import re
 import time as _time
 from requests.adapters import HTTPAdapter
 from urllib3.util import Retry
 from datetime import datetime, timedelta
 from dotenv import load_dotenv
 from helpers.caching import get_cached_data, set_cached_data
+from helpers.redaction import install_urllib3_redaction, redact_api_key
 from helpers.ticker_normalizer import normalize_ticker
 
 load_dotenv()
@@ -25,11 +25,6 @@ _RETRY_STATUSES = (429, 500, 502, 503, 504)
 _BACKOFF_FACTOR = 1.0                  # sleeps 0, 2, 4, 8... s between retries (tests set 0)
 _DEFAULT_MAX_RETRIES = 5
 _mounted_retries = None
-
-
-def _redact(err):
-    """str(err) with any apiKey query value masked (urllib3/requests embed the URL)."""
-    return re.sub(r"(apiKey=)[^&\s'\"]+", r"\1***", str(err))
 
 
 def _mount_retry_adapter(max_retries=_DEFAULT_MAX_RETRIES):
@@ -52,6 +47,8 @@ def _mount_retry_adapter(max_retries=_DEFAULT_MAX_RETRIES):
 
 
 _mount_retry_adapter()
+# urllib3 puts request URLs, apiKey included, in its own log lines (#578).
+install_urllib3_redaction()
 
 def get_previous_close_data(symbol, config):
     """
@@ -90,7 +87,7 @@ def get_previous_close_data(symbol, config):
         return None
         
     except requests.exceptions.RequestException as e:
-        logger.error(f"Polygon HTTP ERROR for previous close on '{symbol}': {_redact(e)}")
+        logger.error(f"Polygon HTTP ERROR for previous close on '{symbol}': {redact_api_key(e)}")
         return None
        
 def get_price_data(symbol, start_date, end_date, config):
@@ -174,7 +171,7 @@ def get_price_data(symbol, start_date, end_date, config):
             next_url = data.get('next_url')
             
         except requests.exceptions.RequestException as e:
-            logger.error(f"Polygon HTTP ERROR on page {request_count} for '{symbol}': {_redact(e)}")
+            logger.error(f"Polygon HTTP ERROR on page {request_count} for '{symbol}': {redact_api_key(e)}")
             return None
 
     if not all_results:
@@ -251,7 +248,7 @@ def get_last_n_bars(symbol, n_bars, config):
         logger.warning(f"No previous day data returned for '{symbol}'. Status: {data.get('status')}, Results Count: {data.get('resultsCount')}")
         return None
     except requests.exceptions.RequestException as e:
-        logger.error(f"Polygon HTTP ERROR for last N bars on '{symbol}': {_redact(e)}")
+        logger.error(f"Polygon HTTP ERROR for last N bars on '{symbol}': {redact_api_key(e)}")
         return None
 
 # --- Split history (#509) ----------------------------------------------------
@@ -365,7 +362,7 @@ def get_splits(symbol, config=None, fresh_since=None):
                     out.append((str(s["execution_date"])[:10], t / f))
             url, params = body.get("next_url"), None
     except (requests.exceptions.RequestException, ValueError, KeyError, TypeError) as err:
-        logger.warning("split history lookup failed for %s: %s", symbol, _redact(err))
+        logger.warning("split history lookup failed for %s: %s", symbol, redact_api_key(err))
         return None
     out = _dedupe_splits(out)
     try:
