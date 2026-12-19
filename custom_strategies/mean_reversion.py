@@ -113,7 +113,7 @@ def bb_fade_20_2_5(df, **kwargs):
     dependencies=[],
     params={
         "length":  get_bars_for_period("20d", _TF, _MUL),
-        "std_dev": 2,
+        "std_dev": 2.0,
     },
 )
 def bb_breakout_20(df, **kwargs):
