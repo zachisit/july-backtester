@@ -16,6 +16,12 @@ Dates are GitHub release dates; v1.6.1 and v1.7.0, which have tags but no GitHub
 
 ### Fixes
 
+- **The parquet dated-file lookup matches only `TICKER-YYYYMM.parquet`** (#581). **Results-changing for `data_provider = "parquet"`** runs that request a bare ticker with no live file next to hyphenated files. The fallback treated every `TICKER-*.parquet` as that ticker's delisted history.
+  - **Loaded another security:** `ALL` with only `ALL-B.parquet` (a preferred share) loaded it. The symbol is now skipped as having no file, with the usual "Parquet file not found" warning.
+  - **Refused, now loads:** `ALTR-201512.parquet` next to `ALTR-B.parquet` was refused as ambiguous, so `ALTR` dropped out. It now loads `ALTR-201512`.
+  - **Warnings:** the "masked delisted history" warning and the ambiguity message no longer list unrelated files.
+  - **Unchanged:** an exact file still wins, `BRK-B` still finds `BRK.B`, and several genuine dated securities under one ticker are still refused.
+  - **Tests:** `tests/test_parquet_security_identity.py`.
 - **Sortino ratio calculation corrected** (#573). `calculate_sortino_ratio` averaged the squared shortfalls over only the bars below the minimum acceptable return, instead of over all bars (bars at or above it count as 0, per Sortino & Price). The downside deviation was too large by sqrt(N / N_below), so Sortino was too low by the same factor. **Results change (PDF tearsheet and text report only):** the Sortino on the PDF KPI tile and in the text report. `main.py`'s terminal output and `overall_portfolio_summary.csv` are unchanged.
   - **Size:** returns +2%, +2%, +2%, −2% at a 0% target: 7.94 → 15.87 (×2.0). With about half the bars below target the old value was about 29% too low (new/old ≈ 1.41).
   - Tests: `tests/test_sortino_downside_deviation.py`.
