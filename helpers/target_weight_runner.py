@@ -58,6 +58,12 @@ CONFIG_DEFAULTS = {
     "portfolio_benchmark_cost_bps": 5.0,
     "portfolio_allow_price_only": False,    # True = run on split-only (no dividend) prices
     "portfolio_allow_benchmark_substitution": False,  # True = allow a benchmark run on another ticker
+    # Signed target weights (margin account); all read only when portfolio_allow_short is True.
+    "portfolio_allow_short": False,
+    "portfolio_short_borrow_fee": twp.DEFAULT_SHORT_BORROW_FEE,  # annual, on short notional
+    "portfolio_short_rebate_rate": 0.0,     # annual, or "cash_sleeve"
+    "portfolio_short_rebate_spread": 0.0,   # annual, subtracted in "cash_sleeve" mode
+    "portfolio_max_gross_leverage": None,   # None = no cap on sum(|w|)
 }
 
 #: Settlement series in report order. Every run simulates all three.
@@ -230,9 +236,31 @@ def resolve_settings(entry: dict, config: dict) -> dict:
                 f"shares that name's data. Rename the signal role, drop the map entry, change "
                 f"portfolio_benchmark_ticker, or set portfolio_allow_benchmark_substitution=True "
                 f"to run anyway (the run warns and the report states the substitution).")
+    allow_short = config.get("portfolio_allow_short", False)
+    if not isinstance(allow_short, bool):
+        raise PortfolioConfigError(f"portfolio_allow_short must be True or False; got {allow_short!r}")
+    short = None
+    if allow_short:
+        if entry["exposure"] is not None:
+            raise PortfolioConfigError("portfolio_allow_short=True needs a strategy registered with "
+                                       "exposure=None (per-product weight band)")
+        raw = {"short_borrow_fee": _cfg(config, "portfolio_short_borrow_fee"),
+               "short_rebate_rate": _cfg(config, "portfolio_short_rebate_rate"),
+               "short_rebate_spread": _cfg(config, "portfolio_short_rebate_spread"),
+               "max_gross_leverage": config.get("portfolio_max_gross_leverage")}
+        try:
+            borrow, rebate, spread, cap = twp._validate_short_settings(
+                raw["short_borrow_fee"], raw["short_rebate_rate"], raw["short_rebate_spread"],
+                raw["max_gross_leverage"])
+        except ValueError as exc:
+            raise PortfolioConfigError(f"portfolio_short_* / portfolio_max_gross_leverage invalid: "
+                                       f"{exc}") from exc
+        short = {"allow_short": True, "short_borrow_fee": borrow, "short_rebate_rate": rebate,
+                 "short_rebate_spread": spread, "max_gross_leverage": cap}
     return {"settlement": settlement, "rules": rules, "band": band, "cost_bps": cost_bps,
             "symbol_map": dict(symbol_map), "benchmark_cost_bps": bench_cost,
-            "price_basis": basis, "price_basis_text": basis_text, "risk_free_rate": rf}
+            "price_basis": basis, "price_basis_text": basis_text, "risk_free_rate": rf,
+            "short": short}
 
 
 _INDEX_PREFIXES = ("$I:", "I:", "^", "$")
@@ -487,13 +515,24 @@ def run_target_weight_backtest(config: dict, run_dir: str, run_id: str, fetcher)
     common = dict(exposure=entry["exposure"], band=band, cost_bps=cost_bps,
                   settle_map=settle_map, settlement_rules=rules, initial_capital=capital)
 
+    short = settings["short"]
+    signed = dict(short) if short else {}
+    if short:
+        logger.info(f"  Shorts     : signed weights (margin account); borrow {short['short_borrow_fee']:.2%}/yr, "
+                    f"rebate {short['short_rebate_rate']}, gross cap {short['max_gross_leverage']}")
+        if settings["price_basis"] == PRICE_ONLY:
+            logger.warning("  Price-only inputs: shorts do not pay the dividends they would owe, "
+                           "so short P&L is overstated.")
+    # A signed (margin-account) run has no settlement lag, so every mode is the
+    # same simulation: run it once and report one series.
+    modes = (settlement,) if short else SETTLEMENT_ORDER
     runs = {mode: twp.simulate_target_weights(opens, closes, targets, entry["symbols"], cash_symbol,
-                                              settlement=mode, **common)
-            for mode in SETTLEMENT_ORDER}
+                                              settlement=mode, **common, **signed)
+            for mode in modes}
     result = runs[settlement]
     # comparison_ledger.csv keeps its original meaning (the parity script reads it).
     other = twp.IMMEDIATE if settlement != twp.IMMEDIATE else twp.SETTLED_ONLY
-    alt = runs[other]
+    alt = runs.get(other)
     zero = pd.DataFrame(0.0, index=sessions, columns=list(entry["symbols"]))
     cash_only = twp.simulate_target_weights(opens, closes, zero, entry["symbols"], cash_symbol,
                                             settlement=twp.SETTLED_ONLY, **common)
@@ -501,7 +540,7 @@ def run_target_weight_backtest(config: dict, run_dir: str, run_id: str, fetcher)
     cash_ref.iloc[0] = closes[cash_symbol].iloc[0] / opens[cash_symbol].iloc[0] - 1
 
     series = {"Strategy": result.returns}
-    for mode in SETTLEMENT_ORDER:
+    for mode in modes:
         if mode != settlement:
             series[f"Strategy ({mode} settlement)"] = runs[mode].returns
     series[f"{cash_symbol} (cash sleeve)"] = cash_only.returns
@@ -550,6 +589,27 @@ def run_target_weight_backtest(config: dict, run_dir: str, run_id: str, fetcher)
         "distribution_treatment": settings["price_basis_text"],
         "settlement_calendar": "XNYS sessions minus US federal (bank) holidays; conservative, not a certified broker clearing calendar",
     }
+    if short:
+        # Signed weights: a margin account. Short shares are expected, and every
+        # settlement mode is the same simulation (no settlement lag is modelled).
+        validation.update({
+            "cash_or_holdings_negative": bool(ledger["cash"].min() < 0),
+            "share_shorting": bool((ledger[[f"{s}_shares" for s in entry["symbols"]]] < 0).any().any()),
+            "account_type": "margin (signed target weights; no settlement lag, one simulation)",
+            # Peak value of borrowed shares (the short book); there is no margin loan.
+            "borrowing": float(-ledger["short_value"].min()),
+            "cash_interest_added": bool(ledger["short_rebate"].abs().sum() > 0),
+            "cash_interest_note": "short rebate on short notional only; idle cash earns through the cash sleeve",
+            "max_gross_exposure": float(ledger["gross_exposure"].max()),
+            "min_net_exposure": float(ledger["net_exposure"].min()),
+            "max_net_exposure": float(ledger["net_exposure"].max()),
+            "borrow_fee_total": float(ledger["borrow_fee"].sum()),
+            "short_rebate_total": float(ledger["short_rebate"].sum()),
+            "financing_total": float(ledger["financing"].sum()),
+            "gross_capped_sessions": int((result.events["Event"] == "gross_capped").sum()),
+            "signal_timing": validation["signal_timing"].replace(
+                "starts in the cash sleeve", "starts in the cash sleeve; financing accrues per session at each close"),
+        })
     states = signals["state"].value_counts().to_dict() if "state" in signals.columns else {}
     final_nav = float(ledger["nav"].iloc[-1])
     full = period_metrics["Full period"]
@@ -567,8 +627,9 @@ def run_target_weight_backtest(config: dict, run_dir: str, run_id: str, fetcher)
         "cost_bps": cost_bps,
         "band": band,
         "settlement": settlement,
-        "settlement_modes": list(SETTLEMENT_ORDER),
+        "settlement_modes": list(modes),
         "settlement_rules": [list(r) for r in rules],
+        **({"short": dict(short)} if short else {}),
         "risk_free_rate": rf,
         "price_basis": settings["price_basis"],
         "substitutions": subs,
@@ -608,15 +669,21 @@ def run_target_weight_backtest(config: dict, run_dir: str, run_id: str, fetcher)
     os.makedirs(csv_dir, exist_ok=True)
 
     ledger.to_csv(os.path.join(art_dir, "ledger.csv"), index_label="date", float_format="%.17g")
-    alt.ledger.to_csv(os.path.join(art_dir, "comparison_ledger.csv"), index_label="date", float_format="%.17g")
-    runs[twp.GFV_AWARE].restrictions.to_csv(os.path.join(art_dir, "gfv_restricted_lots.csv"), index=False,
-                                            float_format="%.17g")
-    # The lots come from the gfv_aware simulation, so their BUYs are in that
-    # run's fills, not in fills.csv when the headline is another mode (PR #489
-    # review F7). Written for every headline so the pair is always present.
-    runs[twp.GFV_AWARE].fills.to_csv(os.path.join(art_dir, "fills_gfv_aware.csv"), index=False,
-                                     float_format="%.17g")
-    for mode in SETTLEMENT_ORDER:
+    if short:
+        # One margin-account simulation: no comparison ledgers or gfv lots, but
+        # the engine's events (e.g. gross_capped) are written.
+        result.events.to_csv(os.path.join(art_dir, "events.csv"), index=False, float_format="%.17g")
+    else:
+        alt.ledger.to_csv(os.path.join(art_dir, "comparison_ledger.csv"), index_label="date",
+                          float_format="%.17g")
+        runs[twp.GFV_AWARE].restrictions.to_csv(os.path.join(art_dir, "gfv_restricted_lots.csv"),
+                                                index=False, float_format="%.17g")
+        # The lots come from the gfv_aware simulation, so their BUYs are in that
+        # run's fills, not in fills.csv when the headline is another mode (PR #489
+        # review F7). Written for every headline so the pair is always present.
+        runs[twp.GFV_AWARE].fills.to_csv(os.path.join(art_dir, "fills_gfv_aware.csv"), index=False,
+                                         float_format="%.17g")
+    for mode in modes:
         if mode != settlement:
             runs[mode].ledger.to_csv(os.path.join(art_dir, f"comparison_ledger_{mode}.csv"),
                                      index_label="date", float_format="%.17g")
@@ -625,8 +692,9 @@ def run_target_weight_backtest(config: dict, run_dir: str, run_id: str, fetcher)
     daily.to_csv(os.path.join(art_dir, "daily_returns.csv"), index_label="date", float_format="%.17g")
     ((1 + daily).groupby(sessions.year).prod() - 1).to_csv(
         os.path.join(art_dir, "annual_returns.csv"), index_label="year")
-    pd.Series(settle_map, name="settlement_date").to_csv(
-        os.path.join(art_dir, "settlement_calendar.csv"), index_label="trade_date")
+    if not short:   # a margin-account run has no settlement lag
+        pd.Series(settle_map, name="settlement_date").to_csv(
+            os.path.join(art_dir, "settlement_calendar.csv"), index_label="trade_date")
     with open(os.path.join(art_dir, "metrics.json"), "w", encoding="utf-8") as fh:
         json.dump(summary, fh, indent=2, default=str)
 

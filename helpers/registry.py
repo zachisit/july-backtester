@@ -639,7 +639,10 @@ def register_target_weight(
     The return value is indexed by session date; row ``t`` holds the target
     weight of each risk product (one column per ``symbols`` entry, ``>= 0``,
     summing to ``<= 1``) decided at the close of ``t``. The engine executes it
-    at the next open; the cash sleeve takes ``1 - sum(weights)``. Extra
+    at the next open; the cash sleeve takes ``1 - sum(weights)``. With
+    ``portfolio_allow_short=True`` weights may be negative (shorts in a margin
+    account; long weights still sum to ``<= 1``, the sleeve takes
+    ``1 - sum(long weights)``); see ``docs/TARGET_WEIGHT_PORTFOLIOS.md``. Extra
     columns (e.g. the signal's inputs and state) are kept as diagnostics and
     shown in the report.
 
