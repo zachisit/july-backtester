@@ -45,6 +45,9 @@ Dates are GitHub release dates; v1.6.1 and v1.7.0, which have tags but no GitHub
   - The equity reader's three HTTP-error lines and the split-history warning already masked the key (#437, #556). They now use the same helper.
   - A key that appears in a log you have shared should be treated as exposed and rotated.
   - Tests: `tests/test_api_key_redaction_578.py`.
+- **An equity short's `InitialRisk` includes the entry's market impact.** **Results-changing** for equity shorts with a stop when `volume_impact_coeff > 0`: their `InitialRisk` and `RMultiple`, and the expectancy and SQN built from them. The impact lowers the short's fill, which puts it further from the stop, but the risk was still measured from the fill before impact, so R-multiples came out too large in both directions. It is now `stop − recorded fill`, as on longs and futures shorts. Fills, sizes and P&L are unchanged, and so are default runs (`volume_impact_coeff` 0.0).
+  - **Size:** a $100 short with a 5% stop, an order of 1% of ADV and `volume_impact_coeff` 0.1: `InitialRisk` 5.05 → 6.05, and a stop-out logs −1.18R instead of −1.42R.
+  - Tests: `tests/test_volume_impact.py::TestShortInitialRiskAfterImpact`.
 
 ## [1.18.0] — 2026-12-06
 
