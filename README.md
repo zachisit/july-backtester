@@ -166,6 +166,11 @@ For a separate clone, point this project at it via **one** of:
 2. Config keys in `config.py`: `nq100_pit_path` / `sp500_pit_path`.
 3. Drop the YAML files directly under `tickers_to_scan/point_in_time/nq100/` or `tickers_to_scan/point_in_time/sp500/`.
 
+If `--end` is later than the last entry in the latest available roster, the
+run warns with both dates and carries the last known membership forward.
+Check for a newer roster before relying on that period. If a PIT portfolio
+cannot be resolved or contains no symbols, the run exits with an error.
+
 Validate before a long run: `python main.py --dry-run`
 
 See [examples/](examples/) for ready-to-use config files and annotated strategy examples.
