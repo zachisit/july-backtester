@@ -4,6 +4,12 @@ Dates are GitHub release dates; v1.6.1 and v1.7.0, which have tags but no GitHub
 
 ## [Unreleased]
 
+### Fixes
+
+- **Newest-first CSV and Parquet files are no longer backtested backwards.** **Results-changing for `data_provider = "csv"` or `"parquet"`** with files that aren't in date order, which includes Nasdaq.com exports. The loaders kept the file's row order and the engine reads rows in that order, so signals and P&L were computed on reversed prices. Both loaders now sort by date; files already in date order load the same as before.
+  - **Size:** the same synthetic AAPL prices, SMA Crossover (20d/50d), 2015 to 2024: +8.05% oldest-first and -0.59% newest-first before, +8.05% for both now.
+  - **Tests:** `tests/test_csv_service.py`, `tests/test_parquet_service.py`.
+
 ## [1.19.0] — 2026-12-21
 
 Full release notes: [v1.19.0](docs/releases/v1.19.0.md). Covers everything merged since [v1.18.0](docs/releases/v1.18.0.md).
