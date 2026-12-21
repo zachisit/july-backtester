@@ -4,6 +4,11 @@ Dates are GitHub release dates; v1.6.1 and v1.7.0, which have tags but no GitHub
 
 ## [Unreleased]
 
+### Fixes
+
+- **Building the membership masks for `pit:` and `rule:` portfolios no longer walks the whole schedule for every symbol and bar.** `pit_members_on` rebuilt the list of change dates on each call. The masks are the same. With 783 change dates and 5,478 bars, a symbol's lookups go from about 50 ms to 1 ms.
+  - **Tests:** `tests/test_point_in_time.py`.
+
 ## [1.19.0] — 2026-12-21
 
 Full release notes: [v1.19.0](docs/releases/v1.19.0.md). Covers everything merged since [v1.18.0](docs/releases/v1.18.0.md).

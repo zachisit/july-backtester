@@ -257,6 +257,18 @@ def test_pit_members_on_before_schedule_returns_empty(tmp_path):
     assert result == frozenset()
 
 
+def test_pit_members_on_does_not_scan_the_schedule():
+    """main.py calls it once per symbol and bar, so it must not walk the list."""
+    class NoScan(list):
+        def __iter__(self):
+            raise AssertionError("scanned the whole schedule")
+
+    schedule = NoScan([("2020-01-01", frozenset({"A"})), ("2021-01-01", frozenset({"B"}))])
+    assert pit_members_on(schedule, "2019-12-31") == frozenset()
+    assert pit_members_on(schedule, "2020-12-31") == frozenset({"A"})
+    assert pit_members_on(schedule, "2021-01-01") == frozenset({"B"})
+
+
 def test_schedule_spans_multiple_years(tmp_path):
     root = tmp_path / "nq_repo"
     for yr, content in [
