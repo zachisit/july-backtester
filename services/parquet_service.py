@@ -269,6 +269,12 @@ def _normalise_columns(df: pd.DataFrame) -> pd.DataFrame:
     Ensure the DataFrame has the canonical column names
     [Open, High, Low, Close, Volume] regardless of source casing.
     """
+    # With both present, 'Close' is on the same price basis as Open/High/Low.
+    # Two spellings of 'Close' itself are still refused (#371).
+    if any(col.strip().lower() == "close" for col in df.columns):
+        df = df.drop(columns=[col for col in df.columns
+                              if col.strip().lower() in ("adj close", "adjusted close")])
+
     col_map = {}
     for col in df.columns:
         lower = col.strip().lower()

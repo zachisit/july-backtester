@@ -4,6 +4,11 @@ Dates are GitHub release dates; v1.6.1 and v1.7.0, which have tags but no GitHub
 
 ## [Unreleased]
 
+### Fixes
+
+- **A Parquet file with both `Close` and `Adj Close` loads instead of stopping the run.** Both columns were renamed to `Close`, and the numeric conversion failed with "arg must be a list, tuple, 1-d array, or Series". `Close` is used, because it's on the same price basis as `Open`, `High` and `Low`. A file with only `Adj Close` loads as before, and two spellings of `Close` itself are still refused (#371).
+  - **Tests:** `tests/test_parquet_service.py`.
+
 ## [1.19.0] — 2026-12-21
 
 Full release notes: [v1.19.0](docs/releases/v1.19.0.md). Covers everything merged since [v1.18.0](docs/releases/v1.18.0.md).
