@@ -4,6 +4,12 @@ Dates are GitHub release dates; v1.6.1 and v1.7.0, which have tags but no GitHub
 
 ## [Unreleased]
 
+### Fixes
+
+- **The simulation's entry loops skip bars that have no entry signal.** They looked up the signal for every symbol on every bar, and most of those bars have none. Results are unchanged. 100 symbols over 15 years of daily bars, one strategy: from 7 to 9s down to 1.3 to 2.4s.
+  - **Two bars on one date** in a symbol's data still stop the simulation, now with the symbol and date in the error instead of "The truth value of a Series is ambiguous".
+  - **Tests:** `tests/test_entry_trigger.py`.
+
 ## [1.19.0] — 2026-12-21
 
 Full release notes: [v1.19.0](docs/releases/v1.19.0.md). Covers everything merged since [v1.18.0](docs/releases/v1.18.0.md).
