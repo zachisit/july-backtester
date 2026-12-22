@@ -154,7 +154,7 @@ class TestBuildStrategyLookup:
         assert "Alpha Strategy" in bri.build_strategy_lookup()
 
     def test_finds_strategies_in_nested_subdirectories(self, proj):
-        """Regression: a flat *.py glob missed both the private submodule and
+        """Regression: a flat *.py glob missed both the private strategy folder and
         anything nested inside it."""
         nested = proj / "custom_strategies" / "private" / "promotions" / "DB" / "nested.py"
         nested.write_text(STRAT_TWO, encoding="utf-8")

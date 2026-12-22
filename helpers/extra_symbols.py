@@ -16,9 +16,10 @@ used as regime or relative-strength inputs::
 The engine fetches them only when a strategy that declares them is selected
 for the run, with the same provider, price adjustment and date range
 (warm-up included) as the ``comparison_tickers`` dependencies, and injects
-them as ``<key>_df`` into **that strategy's** kwargs only. They are not
-benchmarks: no buy-and-hold column, no effect on the run's data period, and
-they never touch ``CONFIG["comparison_tickers"]``.
+them into **that strategy's** kwargs only, as ``<key>_df`` and as
+``<key>_raw_df`` (the download as is, not aligned or forward-filled; a new
+copy per call). They are not benchmarks: no buy-and-hold column, no effect on
+the run's data period, and they never touch ``CONFIG["comparison_tickers"]``.
 
 String ``dependencies=[...]`` are unchanged: they still resolve through
 ``comparison_tickers`` entries with role ``"dependency"`` / ``"both"``.

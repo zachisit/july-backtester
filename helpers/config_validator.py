@@ -53,7 +53,7 @@ KNOWN_KEYS: set[str] = {
     "databento_dataset",
     "databento_futures_dataset",
     "databento_max_cost_usd",
-    # --- Rule-based point-in-time universe (zachisit/july-backtester-private-strategies#70) ---
+    # --- Rule-based point-in-time universe (a private strategies repo, #70) ---
     "universe_min_price",
     "universe_price_basis",   # "adjusted" (default) | "split_unadjusted" (#508)
     "universe_min_dollar_volume",

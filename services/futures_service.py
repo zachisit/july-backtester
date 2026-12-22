@@ -34,6 +34,8 @@ from numbers import Integral, Number
 import pandas as pd
 import requests
 
+from helpers.redaction import redact_api_key
+
 from ._date_range import exclusive_utc_end
 
 logger = logging.getLogger(__name__)
@@ -164,7 +166,7 @@ def get_price_data(symbol, start_date, end_date, config):
     try:
         rows = _paginate(url, params)
     except requests.exceptions.RequestException as e:
-        logger.error("Polygon futures HTTP error for '%s': %s", symbol, e)
+        logger.error("Polygon futures HTTP error for '%s': %s", symbol, redact_api_key(e))
         return None
 
     df = _bars_to_frame(rows)

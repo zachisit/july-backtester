@@ -14,10 +14,16 @@ from typing import TYPE_CHECKING
 
 import pandas as pd
 
+from helpers.redaction import install_urllib3_redaction, redact_api_key
+
 if TYPE_CHECKING:
     from typing import Any
 
 logger = logging.getLogger(__name__)
+# urllib3 puts request URLs, apiKey included, in its own log lines (#578). The
+# Polygon delisting lookup calls Polygon without services, so this module
+# installs the filter itself.
+install_urllib3_redaction()
 
 
 def _parquet_delisting_flag(config: dict | None) -> bool:
@@ -60,7 +66,7 @@ def get_delisting_dates(symbols: list[str], data_provider: str, config: dict) ->
     elif data_provider == "polygon":
         return _get_delisting_dates_polygon(symbols, config)
     elif data_provider == "parquet" and _parquet_delisting_flag(config):
-        # Opt-in (Phase 0A, private-strategies-2#2): default keeps the
+        # Opt-in (Phase 0A): default keeps the
         # "unknown provider" path below, so existing parquet runs are unchanged.
         return _get_delisting_dates_parquet(symbols, config)
     elif data_provider in ("yahoo", "csv", "databento"):
@@ -168,7 +174,7 @@ def _get_delisting_dates_polygon(symbols: list[str], config: dict) -> dict[str, 
                 break
 
         except Exception as exc:
-            logger.debug(f"Failed to fetch delisting date for {symbol}: {exc}")
+            logger.debug(f"Failed to fetch delisting date for {symbol}: {redact_api_key(exc)}")
             continue
 
     return delisting_dates
@@ -274,7 +280,7 @@ def load_terminal_dates(source) -> dict[str, pd.Timestamp]:
 def parquet_delisting_records(symbols: list[str], config: dict, *,
                               corpus_end=None, stale_after_sessions: int = 5,
                               terminal_dates=None) -> dict[str, dict]:
-    """Terminal-date audit of parquet security keys (Phase 0A, private-strategies-2#2).
+    """Terminal-date audit of parquet security keys (Phase 0A).
 
     The Norgate-derived corpus names a delisted security ``TICKER-YYYYMM``
     ("held this ticker until YYYYMM"); a live security is a bare ``TICKER``
