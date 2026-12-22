@@ -97,7 +97,7 @@ def my_strategy(df, **kwargs):
 #### Dependencies and extra symbols
 
 - `dependencies=["spy", "vix"]` injects `spy_df` / `vix_df`. The keys resolve through `comparison_tickers` entries with role `"dependency"` / `"both"` in `config.py`.
-- `extra_symbols={"efa": "EFA"}` (or `["EFA"]`) is for any other symbol your strategy needs. The engine fetches it only when your strategy is selected for the run, with the same provider, price adjustment and dates as `comparison_tickers`, injects it as `kwargs["efa_df"]` into your strategy only, and records it in the run's `config_snapshot.json`. Do not edit `comparison_tickers` or mutate `CONFIG` from a plugin to get extra data: that changes every other run and is not recorded in the snapshot.
+- `extra_symbols={"efa": "EFA"}` (or `["EFA"]`) is for any other symbol your strategy needs. The engine fetches it only when your strategy is selected for the run, with the same provider, price adjustment and dates as `comparison_tickers`, injects it as `kwargs["efa_df"]` (aligned to `df.index`, forward-filled) and `kwargs["efa_raw_df"]` (the bars as downloaded, only the days EFA traded; your own copy) into your strategy only, and records it in the run's `config_snapshot.json`. Do not edit `comparison_tickers` or mutate `CONFIG` from a plugin to get extra data: that changes every other run and is not recorded in the snapshot.
 
 ### Step 3: Verify discovery
 
@@ -167,7 +167,7 @@ Before opening a pull request, confirm each of the following:
 
 ## Same-Bar Re-Entry Invariant
 
-**No harness may book an entry on a bar that already closed a trade on the same symbol, unless both fills sit at the same point in that bar and the entry is a new decision.** Bar data has no intrabar path. An exit and a re-entry inside one bar need the price to travel out through the exit and back to the entry trigger, and the bar cannot show whether that happened. Booking both inflates trade count and every per-trade statistic with it (private-strategies#135, #401).
+**No harness may book an entry on a bar that already closed a trade on the same symbol, unless both fills sit at the same point in that bar and the entry is a new decision.** Bar data has no intrabar path. An exit and a re-entry inside one bar need the price to travel out through the exit and back to the entry trigger, and the bar cannot show whether that happened. Booking both inflates trade count and every per-trade statistic with it (a private repo issue, #401).
 
 The portfolio engine (`helpers/portfolio_simulations.py`) enforces this in two layers:
 
@@ -182,7 +182,7 @@ Do not turn off either default to raise trade counts. Results produced with eith
 
 This covers any harness that can enter more than once per symbol: an intraday script, a custom engine, or a re-entry path in an existing harness.
 
-- **The guard ships in the same PR as the re-entry capability.** Record the bar each exit happened on and refuse entry for that symbol on that bar. That is the shape of `_open_entry_blocked` in the portfolio engine, and of the ORB harness fix in private-strategies PR #133.
+- **The guard ships in the same PR as the re-entry capability.** Record the bar each exit happened on and refuse entry for that symbol on that bar. That is the shape of `_open_entry_blocked` in the portfolio engine, and of the ORB harness fix in a private strategies repo.
 - **A test pins the behaviour.** Include a scenario where the exit bar would also satisfy the entry trigger, and assert that it produces one trade, not two.
 - **The test is mutation-checked.** Remove or disable the guard and show that the test fails. Then add a positive control that shows the scenario really reaches the guard (see `TestOpenExecSameBarGuard::test_legacy_flag_books_the_inverted_fill` in `tests/test_entry_trigger.py`). A test that also passes with the guard deleted proves nothing.
 - **Use hold-state signals in the test, not only isolated pulses.** Pulses (`0 → 1`) cannot tell "the signal is 1" apart from "the signal became 1". This is why the golden master missed #401 until `hold_state_stop` was added.

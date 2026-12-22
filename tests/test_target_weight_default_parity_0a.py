@@ -1,6 +1,6 @@
 """Default-path parity for the target-weight engine (PR #574 audit, test-quality gap).
 
-Phase 0A (zachisit/july-backtester-private-strategies-2#2) added opt-in options
+Phase 0A (a private research ticket) added opt-in options
 to :func:`helpers.target_weight_portfolio.simulate_target_weights`. With every
 option at its default the engine must stay **byte-identical** to the engine on
 ``origin/main`` before the PR.

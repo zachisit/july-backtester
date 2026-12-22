@@ -2,7 +2,7 @@
 
 Adaptation of Zarattini, Mele & Aziz, "The Volatility Edge: A Dual Approach
 For VIX ETNs Trading" (2025) to actual ETFs, a cash account and next-open
-execution. Locked conventions (private-strategies PR #179):
+execution. Locked conventions (from the private VIX eVRP study):
 
 * ``eVRP = VIX - 100 * sqrt(252) * sample_std(last 10 simple SPY daily returns)``,
   using the prior completed session only (the engine executes at the next open).

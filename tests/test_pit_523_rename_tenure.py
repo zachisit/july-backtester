@@ -1,7 +1,7 @@
 # tests/test_pit_523_rename_tenure.py
 """#523: corpus renames honour the renaming company's tenure of the old ticker.
 
-``_renames.json`` (zachisit/july-backtester-norgate-data#60/#61) records
+``_renames.json`` (the private data repo#60/#61) records
 ``old_since`` on every rename: the day the renaming company took OLD. Three
 wrong-company swaps followed from reading it as an undated ``{old: new}`` map:
 
@@ -10,7 +10,7 @@ wrong-company swaps followed from reading it as an undated ``{old: new}`` map:
 * VIP   -- ``GREE -> VIP`` made a bare ``VIP.parquet`` holding Greenidge. NQ100's
   2013-2015 VIP is VimpelCom (``VEON``); the bare file must not win before 2026.
 * chains -- ``A -> B`` then ``B -> C`` only moves A's file when the same company
-  still held B (norgate-data#61 review).
+  still held B (data-repo#61 review).
 
 A corpus that predates ``old_since`` must resolve exactly as before, and warn
 once per load.
@@ -252,7 +252,7 @@ def test_end_to_end_schedule_uses_the_dated_renames(tmp_path):
 
 
 class TestPARA:
-    """norgate-data#53: bare PARA.parquet is BNZI's 2026 rename, not Paramount Global."""
+    """data-repo#53: bare PARA.parquet is BNZI's 2026 rename, not Paramount Global."""
 
     def _m(self):
         return _map([("PARA", "2021-02-12", "2026-11-13"),    # Banzai, back-filled
@@ -273,7 +273,7 @@ class TestPARA:
 
 
 # ---------------------------------------------------------------------------
-# Loop-back chains: follow hops in date order, as norgate-data's reference does
+# Loop-back chains: follow hops in date order, as the data repo's reference does
 # ---------------------------------------------------------------------------
 
 def _no_hang(fn, seconds=5):
@@ -340,8 +340,8 @@ class TestLoopBackChains:
         assert _no_hang(lambda: (r["AAA"], r["BBB"])) == ("AAA", "BBB")
 
 
-# Verbatim copy of the reference semantics: zachisit/july-backtester-norgate-data
-# scripts/renames.py::entry_problems and ::successor_on at norgate-data@328ab110
+# Verbatim copy of the reference semantics: the private data repo
+# scripts/renames.py::entry_problems and ::successor_on at data-repo@328ab110
 # (PR #61). Do not edit; the cross-check below asserts the resolver agrees with it.
 
 def _ref_entry_problems(e: dict) -> list[str]:
@@ -432,7 +432,7 @@ def _synthetic_chains(n, seed=523):
     return out
 
 
-def test_chain_following_agrees_with_norgate_data_reference(renames):
+def test_chain_following_agrees_with_data_repo_reference(renames):
     queries = [pd.Timestamp(f"{y}-{md}") for y in range(2003, 2028) for md in ("01-15", "06-01", "09-15")]
     checked = disagreements = 0
     for chain in _synthetic_chains(400):
@@ -452,7 +452,7 @@ def test_chain_following_agrees_with_norgate_data_reference(renames):
 # A present but malformed old_since is a corrupt record: refused, not unbounded
 # (Shardul's #524 review). Missing key = pre-#60 format (unbounded, as today);
 # null = "no earlier holder" (unbounded by design); anything else that is not a
-# YYYY-MM-DD date before ``date`` is what norgate-data's entry_problems()
+# YYYY-MM-DD date before ``date`` is what the data repo's entry_problems()
 # refuses, and the resolver refuses it too.
 # ---------------------------------------------------------------------------
 
@@ -548,7 +548,7 @@ class TestMalformedOldSince:
         assert "GREE -> VIP" in msg and "20250101" in msg
         assert "BK -> BNY" not in msg
         # no pre-#60 warning: every entry has the key
-        assert not [rec for rec in caplog.records if "pre norgate-data#60" in rec.getMessage()]
+        assert not [rec for rec in caplog.records if "pre data-repo#60" in rec.getMessage()]
 
     def test_clean_file_does_not_warn(self, renames, caplog):
         caplog.set_level(logging.WARNING, logger="helpers.point_in_time")
@@ -556,7 +556,7 @@ class TestMalformedOldSince:
         assert not _malformed_warnings(caplog)
 
 
-def test_malformed_entries_agree_with_norgate_data_reference():
+def test_malformed_entries_agree_with_data_repo_reference():
     """Where the reference raises on a corrupt record, the resolver returns None."""
     import random
 

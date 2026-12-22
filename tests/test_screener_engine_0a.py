@@ -1,4 +1,4 @@
-"""Phase 0A engine fixtures (zachisit/july-backtester-private-strategies-2#2).
+"""Phase 0A engine fixtures (a private research ticket).
 
 Synthetic data, hand-computed expectations. Each class covers one item:
 

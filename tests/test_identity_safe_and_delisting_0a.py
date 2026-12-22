@@ -1,5 +1,5 @@
 """Phase 0A: identity-safe loading and the parquet delisting adapter
-(zachisit/july-backtester-private-strategies-2#2).
+(a private research ticket).
 
 Synthetic corpora in ``tmp_path``; expectations are hand-computed. Every test
 of a new mode also pins the default behaviour it must not change.
