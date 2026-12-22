@@ -149,7 +149,7 @@ Both failures are **silent**: `gh` exits 0 and prints a URL. Nothing tells you t
 "sensitivity_sweep_enabled": False  # opt-in parameter fragility sweep
 "sensitivity_sweep_pct": 0.20    # ±20% per step
 "sensitivity_sweep_steps": 2     # 2 steps each side → 5 values per param
-"sensitivity_sweep_min_val": 2   # floor for generated values (prevents SMA period = 0)
+"sensitivity_sweep_min_val": 2   # floor for generated positive-int values (prevents SMA period = 0); floats and ints <= 0 are not floored
 "rolling_sharpe_window": 126     # rolling Sharpe window in trading days; 0 or None = disable
 "entry_trigger": "edge"          # "edge" (default, #401) = enter only on the transition INTO the entry value; "level" = any bar reading it
 "htb_rate_annual": 0.0           # annual hard-to-borrow rate debited daily on short positions; 0.0 = off (e.g. 0.02 easy-to-borrow)
@@ -502,6 +502,10 @@ The Parquet reader includes every bar on the final UTC date, including daily bar
 
 Under `data_provider = "parquet"`, an index-prefixed request (`I:VIX`, `$I:VIX`, `^VIX`, `^GSPC`) with no file under its literal spelling (`I_VIX.parquet`) tries the Norgate index spelling `$<CANONICAL>` (`$VIX`, `$SPX`). It reads the bare `<CANONICAL>.parquet` as the index **only** with `parquet_bare_index_files: True` (default `False`), the user's statement that the folder stores indices under bare names (the CSV convention). This is never inferred from the folder: a subset of the Norgate corpus has no `$` files either, and its `VIX.parquet` is still the stock. In the Norgate corpus a bare file is another security: `VIX.parquet` is VIX the stock (from 2018, closes ~150), and `TNX.parquet` is an equity too. Before #521 the default `I:VIX` / `I:TNX` dependencies silently loaded those, so VIX-gated parquet runs before this fix read the wrong series. The corpus has no `$TNX`, so `I:TNX` now returns None with a warning rather than an equity: use another provider for TNX-gated strategies, and do not expect any 10-year-yield file in the corpus (Polygon's `I:TNX` starts 2023-02-14, #261). **Results-changing:** VIX-gated parquet backtests from 2018 on, and TNX-gated ones throughout, differ from pre-#521 runs; list this under results-changing in the next HISTORY entry. Bare requests (`VIX`) and literal `$VIX` are unchanged. `main.py` passes comparison/dependency symbols to the parquet reader **unchanged** (`_comparison_fetch_symbol`). Pre-normalising there stripped `I:` and handed the reader a bare `VIX`, which brought the bug back during real runs (PR #522 review). Other providers still get `normalize_ticker`'s spelling. Tests: `tests/test_parquet_service.py::TestIndexPrefixNeverLoadsBareEquity`, and `tests/test_main_parquet_index_deps.py` through `main.main()`.
 
+### Parquet: the dated-file fallback matches `TICKER-YYYYMM` only
+
+In `services/parquet_service.py`, `_dated_parquet_files(listing, safe)` is the one rule for what counts as a ticker's delisted history: `<TICKER>-` plus exactly six digits plus `.parquet`, any case (the same six-digit suffix `rule_based_universe` and `pit_universe` read). The fallback lookup, the masked-history warning and the `_multi_` ambiguity message all use it. Before, any `<TICKER>-*.parquet` counted, so a request for `ALL` loaded the preferred share `ALL-B` when no `ALL` file existed, and an unrelated `ALTR-B` next to a single `ALTR-201512` turned a loadable security into an "ambiguous" refusal. **Results-changing:** parquet runs that requested such a ticker loaded another security's prices or dropped a valid one (listed in HISTORY). Exact-file precedence, share-class aliases and the refusal to merge several dated securities are unchanged. Tests: `tests/test_parquet_security_identity.py`.
+
 ### Wiring
 
 Both providers are wired in `services/__init__.py` (`get_data_service` factory — the one actually used by `main.py`) and `services/services.py` (the caching wrapper, not currently called by main but kept consistent). New `elif provider == "yahoo"` and `elif provider == "csv"` branches import from the new modules via lazy local imports.
@@ -673,7 +677,7 @@ A short, wide banner figure (`figsize=(10, 3), dpi=150`) that shows the full dra
 
 - **`helpers/sensitivity.py`** — pure, stateless module. Public entry points: `build_param_grid`, `label_for_params`, `is_sweep_enabled`.
 - **Purpose**: detects p-hacking by varying each numeric param in a strategy's `@register_strategy(params={...})` dict by ±pct across ±steps steps and printing a fragility verdict.
-- **How it works**: `build_param_grid` takes a base params dict and returns the cartesian product of all per-param value ranges. Only `int`/`float` values are varied; strings, bools, and `None` pass through unchanged. Values are floored at `sensitivity_sweep_min_val`.
+- **How it works**: `build_param_grid` takes a base params dict and returns the cartesian product of all per-param value ranges. Only finite `int`/`float` values are varied; strings, bools, `None`, NaN and inf pass through unchanged. Positive `int` values (periods, lookbacks) are floored at `sensitivity_sweep_min_val`. Floats and ints <= 0 (thresholds such as CMF `-0.05`, band widths such as `std_dev` `2.0`, levels such as Williams %R `-80`) are not floored, because a bar-count floor would replace every variant with `min_val`; their variants keep the base's sign, and a base of `0` is not varied. **The Python type decides whether a param is a period**, so write multipliers, band widths and thresholds as floats (`2.0`, not `2`): `std_dev: 2` is swept as `{2, 3}`.
 - **Config keys**:
 
   | Key | Default | Description |
@@ -681,14 +685,14 @@ A short, wide banner figure (`figsize=(10, 3), dpi=150`) that shows the full dra
   | `sensitivity_sweep_enabled` | `False` | Opt-in — disabled by default |
   | `sensitivity_sweep_pct` | `0.20` | ±20% per step |
   | `sensitivity_sweep_steps` | `2` | 2 steps each side → 5 values per param |
-  | `sensitivity_sweep_min_val` | `2` | Floor prevents e.g. SMA period = 0 |
+  | `sensitivity_sweep_min_val` | `2` | Floor for positive-int params; prevents e.g. SMA period = 0 |
 
 - **Strategy naming convention**: when enabled, each variant is named `StrategyName [(base)]` for the base params and `StrategyName [fast=16]` for changed keys. Only changed keys appear in the label.
 - **Grouping (#435)**: `generate_sensitivity_report` computes one verdict per `(Portfolio, base_strategy, stop_label)` and prints portfolio and stop label in each group header, so variants are never pooled across portfolios or stop configs. Row labels and the base marker come from the result's structured `param_label` (`"(base)"` or `label_for_params` output), not from parsing `Strategy`; results lacking the `base_strategy`/`param_label` keys fall back to string parsing. Zero-trade/errored stubs stay in the denominator as not profitable.
 - **Fragility threshold**: `< 30%` of variants profitable → `*** FRAGILE ***` printed in the sensitivity report. ≥ 30% → `Robust`.
 - **Performance note**: 2 params × `steps=2` produces 25 grid points (5² cartesian). Keep disabled for normal runs; enable only for targeted fragility checks.
 - **No-regression guarantee**: when `sensitivity_sweep_enabled: False` (default), `param_variants = [base_params]` — identical to pre-sweep behaviour. The existing task-building loop runs exactly as before.
-- **Tests**: `tests/test_sensitivity.py` — covers `build_param_grid` (12 tests), `label_for_params`, the no-regression default path, and report grouping.
+- **Tests**: `tests/test_sensitivity.py` — covers `build_param_grid`, `label_for_params`, the no-regression default path, and report grouping.
 
 ## Rolling Sharpe (126-Day)
 

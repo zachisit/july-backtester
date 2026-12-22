@@ -4,6 +4,23 @@ Dates are GitHub release dates; v1.6.1 and v1.7.0, which have tags but no GitHub
 
 ## [Unreleased]
 
+### Fixes
+
+- **An equity short's `InitialRisk` includes the entry's market impact.** **Results-changing** for equity shorts with a stop when `volume_impact_coeff > 0`: their `InitialRisk` and `RMultiple`, and the expectancy and SQN built from them. The impact lowers the short's fill, which puts it further from the stop, but the risk was still measured from the fill before impact, so R-multiples came out too large in both directions. It is now `stop − recorded fill`, as on longs and futures shorts. Fills, sizes and P&L are unchanged, and so are default runs (`volume_impact_coeff` 0.0).
+  - **Size:** a $100 short with a 5% stop, an order of 1% of ADV and `volume_impact_coeff` 0.1: `InitialRisk` 5.05 → 6.05, and a stop-out logs −1.18R instead of −1.42R.
+  - Tests: `tests/test_volume_impact.py::TestShortInitialRiskAfterImpact`.
+
+## [1.19.0] — 2026-12-21
+
+Full release notes: [v1.19.0](docs/releases/v1.19.0.md). Covers everything merged since [v1.18.0](docs/releases/v1.18.0.md).
+
+**Results change.** Re-run affected backtests before comparing with older results.
+
+### New (opt-in; existing configs unchanged)
+
+- **Strategies can declare the extra symbols they need** (#570, #569). `register_strategy`, `register_rotation` and `register_target_weight` take an `extra_symbols` keyword, either `{key: symbol}` or a list of symbols. The engine fetches those symbols only for the strategies selected for the run, passes them only to the strategy that declared them, and records them in `config_snapshot.json`. A plugin no longer has to edit `config.py` or change `CONFIG["comparison_tickers"]` at import time. `dependencies` is unchanged.
+- **Scheduled point-in-time screener portfolios on the target-weight engine** (#574). Explicit rebalance calendars, sleeve netting, point-in-time membership gating with hold-through or forced exit, and terminal events, all behind keyword arguments that default off. Three config keys default off: `identity_safe_loading` (exact-file loading for parquet, merged and point-in-time resolution), `parquet_delisting_dates` and `parquet_terminal_dates`. With the defaults, results are unchanged; `tests/test_target_weight_default_parity_0a.py` compares 240 seeded runs against the previous engine exactly. Guide: [docs/TARGET_WEIGHT_PORTFOLIOS.md](docs/TARGET_WEIGHT_PORTFOLIOS.md).
+
 ### Changes
 
 - **Strategies kept outside this repo load from `custom_strategies/private*` folders and `STRATEGY_PATHS`, not a submodule** (#585, #588; supersedes #586). The repo now has no `.gitmodules`, so `git clone --recurse-submodules` works for everyone, and no tracked file names a private repository.
@@ -16,11 +33,28 @@ Dates are GitHub release dates; v1.6.1 and v1.7.0, which have tags but no GitHub
 
 ### Fixes
 
+- **CSV and Parquet include the whole end date, for daily and intraday bars** (#562, #565). **Results-changing** for CSV and Parquet runs whose bars on the end date are stamped after midnight UTC. Both readers cut the range at midnight at the start of `end_date`, so intraday runs lost the final day and daily files stamped at 21:00 UTC or New York midnight lost their last bar. A supplied end date now covers its whole UTC calendar date, for padded (`2026-12-02`) and unpadded (`2026-12-2`) spellings, and `end_date: None` leaves the range open (Parquet used to report no data). Yahoo's request uses the same UTC boundary.
+  - **Size:** on a four-bar fixture ending 2026-12-02, buy-and-hold went from 0.00% (last bar Dec 1) to 5.00% (last bar Dec 2).
+- **Each strategy call gets its own copy of `<key>_raw_df`** (#614, #595). The worker's shared extra-symbol frame was passed to every call, so a plugin that changed it in place changed what later calls received, including the matching `comparison_tickers` dependency frame. Not results-changing for shipped strategies, since none declares `extra_symbols`. `<key>_raw_df` is now documented.
+- **The sensitivity sweep no longer replaces thresholds, band widths and negative levels with `sensitivity_sweep_min_val`** (#580). **Results-changing with `sensitivity_sweep_enabled: True`**: the strategies below get different variants, so their trade counts and FRAGILE / Robust verdicts change. Re-run any earlier sweep verdict for them. Runs with the sweep off are unchanged.
+  - **Cause:** the floor (default 2) keeps a period off 0, but it was applied to every numeric param, so CMF's `-0.05` became `2.0` in every variant. Only positive ints are floored now.
+  - **Every non-base variant took no trades:** Chaikin Money Flow (10d) and (20d/0.05/0.05), Williams %R Oversold Bounce (14d/-80/-50). Only the base variant could be profitable (1 of 6 on daily, hourly and minute bars), so on those bars they always read FRAGILE.
+  - **Low side cut off at 2.0:** Bollinger Band Fade (20d/2.0), (20d/2.5) and w/ SPY Trend Filter (20d/2.0), Bollinger Band Squeeze (20d/40d), Bollinger Mean Reversion w/ ATR Stop (20d/2.0/2xATR), Keltner Channel Breakout (20d), ATR Trailing Stop (14/3) and w/ Trend Filter and, on minute bars, 1m BB Squeeze (10/2.0) / 20-period squeeze and 1m BB Squeeze (20/2.0) / 50-period squeeze.
+  - **Bollinger Band Breakout (20d)** registered `std_dev` as the int `2`, so it was swept as a period (`2`, `3`). It is now `2.0`, the same strategy with 25 variants instead of 10 (10 instead of 3 on monthly bars).
+  - **Periods below the floor:** a positive int base below `sensitivity_sweep_min_val` now keeps its value and is combined with the other params. Before, its variants were raised to the floor and the base came back only as one extra row. Weekly and monthly bars, and longer minute bars, turn short periods into 1 bar, so this also changes RSI Mean Reversion (7/20) on weekly bars, 1m EMA Scalp (5/15/50) on 3-minute and longer bars, 1m RSI Extreme Fade (14/20/80) on 8-minute and longer bars and, on monthly bars, every other shipped signal strategy except Hold The Week (Tue-Fri), Weekend Hold (Fri-Mon), Daily Overnight Hold (weekdays) w/ VIX Filter, OBV Trend (20d MA), SMA 200 Trend Filter (200d) and SMA Crossover (50d/200d).
+  - **Strategies outside this repo:** write multipliers and thresholds as floats (`2.0`, not `2`). A positive int is swept as a period.
+  - **Run time:** a full sweep of the 38 shipped signal strategies goes from 4,176 to 4,973 variants per portfolio and stop config on daily and hourly bars, from 2,087 to 2,688 on weekly bars and from 417 to 1,070 on monthly bars. On minute bars, with 42 strategies, it goes from 4,576 to 5,473 on 1-minute bars and from 4,347 to 5,228 on 5-minute bars.
+- **The parquet dated-file lookup matches only `TICKER-YYYYMM.parquet`** (#581). **Results-changing for `data_provider = "parquet"`** runs that request a bare ticker with no live file next to hyphenated files. The fallback treated every `TICKER-*.parquet` as that ticker's delisted history.
+  - **Loaded another security:** `ALL` with only `ALL-B.parquet` (a preferred share) loaded it. The symbol is now skipped as having no file, with the usual "Parquet file not found" warning.
+  - **Refused, now loads:** `ALTR-201512.parquet` next to `ALTR-B.parquet` was refused as ambiguous, so `ALTR` dropped out. It now loads `ALTR-201512`.
+  - **Warnings:** the "masked delisted history" warning and the ambiguity message no longer list unrelated files.
+  - **Unchanged:** an exact file still wins, `BRK-B` still finds `BRK.B`, and several genuine dated securities under one ticker are still refused.
+  - **Tests:** `tests/test_parquet_security_identity.py`.
 - **Sortino ratio calculation corrected** (#573). `calculate_sortino_ratio` averaged the squared shortfalls over only the bars below the minimum acceptable return, instead of over all bars (bars at or above it count as 0, per Sortino & Price). The downside deviation was too large by sqrt(N / N_below), so Sortino was too low by the same factor. **Results change (PDF tearsheet and text report only):** the Sortino on the PDF KPI tile and in the text report. `main.py`'s terminal output and `overall_portfolio_summary.csv` are unchanged.
   - **Size:** returns +2%, +2%, +2%, −2% at a 0% target: 7.94 → 15.87 (×2.0). With about half the bars below target the old value was about 29% too low (new/old ≈ 1.41).
   - Tests: `tests/test_sortino_downside_deviation.py`.
 - **Polygon futures includes the full final UTC date in intraday backtests** (#568). Hourly and minute runs now receive the bars after midnight on the end date, which can change backtest results, including intrabar stop fills. Daily runs using Polygon's midnight-stamped session bars produce the same results.
-- **Futures `vol_parity` / `risk_parity` no longer size at `1 / initial_margin_pct` times their risk budget.** **Results-changing** for margined futures (`margin_mode == INITIAL_MARGIN`) sized with either method, long and short. Both methods return a count sized so one ATR (vol_parity) or the method's stop distance (risk_parity) costs `target_risk_per_trade` of equity at point_value 1. The engine converted that count to contracts the way #238 converts `fixed`'s dollar allocation, `shares * price / margin_required(1)`, which multiplied it by `1 / initial_margin_pct` (10x at the default). They now convert by `point_value`, as the cash-settled `point_value != 1` branch already did. This removes the erroneous multiplier only.
+- **Futures `vol_parity` / `risk_parity` no longer size at `1 / initial_margin_pct` times their risk budget** (#576). **Results-changing** for margined futures (`margin_mode == INITIAL_MARGIN`) sized with either method, long and short. Both methods return a count sized so one ATR (vol_parity) or the method's stop distance (risk_parity) costs `target_risk_per_trade` of equity at point_value 1. The engine converted that count to contracts the way #238 converts `fixed`'s dollar allocation, `shares * price / margin_required(1)`, which multiplied it by `1 / initial_margin_pct` (10x at the default). They now convert by `point_value`, as the cash-settled `point_value != 1` branch already did. This removes the erroneous multiplier only.
   - **Size:** MES (point value $5, 10% margin), $1M equity, price 5000, ATR 50, 2% target: risk_parity with a 5% stop sized **160** contracts and now sizes **16**; vol_parity sized 400 (800 before the margin clamp) and now sizes 80. Equities, and `fixed`, `kelly`, `risk_pct_capped`, `fixed_contracts`, `fixed_risk` on futures, are unchanged.
   - **What you will see on shipped settings:** those "before" counts are with the heat cap off (`max_portfolio_heat` 1.0, as in the tests). config.py ships 0.10, and at 10x a 2% budget put 20% of equity at the stop, so the heat gate rejected these entries outright: the same example took **no trade** before and takes 16 / 80 contracts now. On default settings the fix mostly shows up as futures trades that now happen, not as smaller ones. Small accounts can now size to **zero** when one contract's risk is over the budget. With no stop (the 3x ATR proxy), $50k, MES at 4000, ATR 80 and 1-tick slippage, one contract risks $1,200 against a $1,000 budget, so it takes no trade, where it took 8 before at either heat setting. The same account with a 5% stop went from 9 to none only with the heat cap off; on shipped settings the heat gate already rejected it.
   - **Limitation, not changed here:** risk_parity sizes from the distance the engine hands it, not the actual fill-to-stop distance. On the long leg that is a signal-bar distance, so a gapped entry or a structural stop can still put more than `target_risk_per_trade` at risk (MES, $1M, 2% target, signal close 5000, 3x ATR stop, next-open fill at 5500: 24 contracts, 650 points of initial risk, $78,000 = 7.8%). Unifying it with the real stop distance is tracked in #577.
@@ -45,9 +79,15 @@ Dates are GitHub release dates; v1.6.1 and v1.7.0, which have tags but no GitHub
   - The equity reader's three HTTP-error lines and the split-history warning already masked the key (#437, #556). They now use the same helper.
   - A key that appears in a log you have shared should be treated as exposed and rotated.
   - Tests: `tests/test_api_key_redaction_578.py`.
-- **An equity short's `InitialRisk` includes the entry's market impact.** **Results-changing** for equity shorts with a stop when `volume_impact_coeff > 0`: their `InitialRisk` and `RMultiple`, and the expectancy and SQN built from them. The impact lowers the short's fill, which puts it further from the stop, but the risk was still measured from the fill before impact, so R-multiples came out too large in both directions. It is now `stop − recorded fill`, as on longs and futures shorts. Fills, sizes and P&L are unchanged, and so are default runs (`volume_impact_coeff` 0.0).
-  - **Size:** a $100 short with a 5% stop, an order of 1% of ADV and `volume_impact_coeff` 0.1: `InitialRisk` 5.05 → 6.05, and a stop-out logs −1.18R instead of −1.42R.
-  - Tests: `tests/test_volume_impact.py::TestShortInitialRiskAfterImpact`.
+
+### Internal
+
+- Discord alerts for pull request and issue activity (#571), triggered on `pull_request` rather than `pull_request_target` (#593).
+
+### Verification
+
+- **Full suite, local** (macOS, Python 3.12, CI's test command) on the release branch: **5,555 passed, 9 skipped, 16 deselected, 11 expected failures**, 0 failed.
+- `python main.py --version` prints `july-backtester 1.19.0`.
 
 ## [1.18.0] — 2026-12-06
 
