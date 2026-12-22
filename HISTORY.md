@@ -6,7 +6,7 @@ Dates are GitHub release dates; v1.6.1 and v1.7.0, which have tags but no GitHub
 
 ### Fixes
 
-- **A Parquet file with both `Close` and `Adj Close` loads instead of stopping the run.** Both columns were renamed to `Close`, and the numeric conversion failed with "arg must be a list, tuple, 1-d array, or Series". `Close` is used, because it's on the same price basis as `Open`, `High` and `Low`. A file with only `Adj Close` loads as before, and two spellings of `Close` itself are still refused (#371).
+- **A Parquet file with both `Close` and `Adj Close` loads instead of stopping the run.** Both columns were renamed to `Close`, and the numeric conversion failed with "arg must be a list, tuple, 1-d array, or Series". `Close` is used, because it's on the same price basis as `Open`, `High` and `Low`. A file with only `Adj Close` loads as before, and two spellings of `Close` itself are still refused (#371). **Results-changing** for a strategy whose `extra_symbols` (#569) names such a file: it was skipped with zero trades, and a rotation with one didn't run. Both now run. Shipped strategies declare no `extra_symbols`.
   - **Tests:** `tests/test_parquet_service.py`.
 
 ## [1.19.0] — 2026-12-21
