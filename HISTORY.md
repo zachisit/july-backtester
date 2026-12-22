@@ -4,6 +4,10 @@ Dates are GitHub release dates; v1.6.1 and v1.7.0, which have tags but no GitHub
 
 ## [Unreleased]
 
+### Fixes
+
+- **A strategy name in `CONFIG["strategies"]` that matches no plugin is warned about once** (#607), not on each of the two or three loads in a run, and without the doubled `[WARNING]`.
+
 ## [1.19.0] — 2026-12-21
 
 Full release notes: [v1.19.0](docs/releases/v1.19.0.md). Covers everything merged since [v1.18.0](docs/releases/v1.18.0.md).

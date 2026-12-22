@@ -384,3 +384,15 @@ class TestIntegration:
         # 2 SMA + 3 RSI + 6 MACD/EMA + 24 mean-reversion = 35 on daily timeframe.
         # Sub-daily strategies (scalping) are gated by _TF == "MIN" and excluded on "D".
         assert len(strategies) >= 35
+
+
+def test_unknown_strategy_name_is_warned_once(tmp_path, monkeypatch, caplog):
+    """main.py loads the strategies two or three times per run (#607)."""
+    from config import CONFIG
+    monkeypatch.setitem(CONFIG, "strategies", ["ZZ No Such Strategy"])
+    monkeypatch.setattr("helpers.registry._warned", set())
+    get_active_strategies(str(tmp_path))
+    get_active_strategies(str(tmp_path))
+    warnings = [m for m in caplog.messages if "ZZ No Such Strategy" in m]
+    assert len(warnings) == 1
+    assert "[WARNING]" not in warnings[0]

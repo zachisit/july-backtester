@@ -572,8 +572,8 @@ def get_active_strategies(directory: str = "custom_strategies") -> dict:
 
     # --- Filtered mode ---
     if not isinstance(selection, list):
-        logger.warning(
-            "[WARNING] CONFIG['strategies'] must be 'all' or a list of names. "
+        _warn_once(
+            "CONFIG['strategies'] must be 'all' or a list of names. "
             "Got %r — falling back to 'all'.",
             selection,
         )
@@ -584,8 +584,8 @@ def get_active_strategies(directory: str = "custom_strategies") -> dict:
         if name in signal_registry:
             result[name] = signal_registry[name]
         else:
-            logger.warning(
-                "[WARNING] Strategy '%s' requested in config but no matching "
+            _warn_once(
+                "Strategy '%s' requested in config but no matching "
                 "plugin was found. Check the name matches the @register_strategy "
                 "decorator exactly (case-sensitive).",
                 name,
