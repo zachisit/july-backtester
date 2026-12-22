@@ -95,6 +95,17 @@ class TestDryRun:
         assert "ci-test_" in result.stderr
 
 
+@pytest.mark.parametrize("key, value", [
+    ("identity_safe_loading", "yes"),
+    ("parquet_delisting_dates", "0"),
+])
+def test_non_boolean_flag_stops_the_run(key, value):
+    result = _run("--dry-run", "--set", f"{key}={value}",
+                  extra_env={"POLYGON_API_KEY": "placeholder"})
+    assert result.returncode == 1
+    assert f"config '{key}' must be True or False" in result.stdout + result.stderr
+
+
 # ---------------------------------------------------------------------------
 # TestMissingApiKey
 # ---------------------------------------------------------------------------
