@@ -236,6 +236,11 @@ def _build_intrabar_data(portfolio_data, config):
     tf = config.get("intrabar_timeframe", "MIN")
     mult = config.get("intrabar_multiplier", 1)
     intra_cfg = {**config, "timeframe": tf, "timeframe_multiplier": mult}
+    if (str(config.get("data_provider", "")).lower() == "databento"
+            and str(config.get("timeframe", "D")).upper() == "D"):
+        # Its daily futures bars count Sunday evening as Monday, so the sub-bars must too.
+        from services.databento_service import SUNDAY_AS_MONDAY
+        intra_cfg[SUNDAY_AS_MONDAY] = True
     fetcher = get_data_service()
     out = {}
     for symbol in portfolio_data:

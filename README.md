@@ -356,7 +356,9 @@ historical API.
   ```
 
   Futures daily bars follow the UTC day rather than the CME session. The short
-  Sunday-evening reopen is merged into Monday's bar, so a week has five bars.
+  Sunday-evening reopen is merged into Monday's bar, so a week has five bars. It
+  is left out when a continuous contract rolls that weekend, or when Monday isn't
+  finished yet.
   Evening reopens after a midweek holiday still appear as a short bar on the
   holiday's date.
 - **No delisting data**, so survivorship-bias handling is off (as with Yahoo/CSV).

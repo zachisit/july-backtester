@@ -359,6 +359,14 @@ class TestSundayBars:
         df = _get([_FRI, _SUN], end="2024-01-08", avail_end="2024-01-08")
         assert [str(d.date()) for d in df.index] == ["2024-01-05"]
 
+    def test_partly_published_monday_is_not_a_finished_bar(self):
+        # Dataset published to 00:30 on Monday, with no Monday bar yet.
+        c = _fake_client(store=_dbn_daily([_FRI, _SUN]),
+                         avail=("2010-06-06T00:00:00Z", "2024-01-08T00:30:00Z"))
+        with patch.object(svc, "_get_client", return_value=c):
+            df = svc.get_price_data("ES.c.0", "2024-01-01", "2024-01-31", _cfg())
+        assert [str(d.date()) for d in df.index] == ["2024-01-05"]
+
     def test_sunday_kept_as_monday_when_monday_has_no_trades(self):
         df = _get([_FRI, _SUN, _TUE])
         assert df.loc["2024-01-08"].tolist() == list(_SUN[2:])
@@ -381,6 +389,72 @@ class TestSundayBars:
     def test_equities_are_left_alone(self):
         df = _get([_FRI, _SUN, _MON], symbol="SPY")
         assert len(df) == 3
+
+
+def _intraday_client(rows):
+    """rows: (timestamp, instrument_id, open, high, low, close) as 1-minute bars."""
+    raw = pd.DataFrame([r[1:] for r in rows], columns=["instrument_id", "open", "high", "low", "close"],
+                       index=pd.DatetimeIndex([pd.Timestamp(r[0], tz="UTC") for r in rows]))
+    store = MagicMock(); store.to_df.return_value = raw.assign(volume=10)
+    return _fake_client(store=store)
+
+
+class TestSundayStopWithSubBars:
+    """The daily bar counts Sunday as Monday, so the sub-bars the stop check walks must too."""
+
+    _MINUTES = [("2024-01-05 15:00", 1, 100.0, 101.0, 99.0, 100.0),
+                ("2024-01-07 23:00", 1, 98.0, 98.0, 97.0, 97.0),
+                ("2024-01-07 23:30", 1, 97.0, 97.0, 94.0, 96.0),    # hits a 95 stop
+                ("2024-01-08 00:00", 1, 97.0, 111.0, 96.0, 110.0),  # then rallies
+                ("2024-01-09 00:00", 1, 110.0, 112.0, 109.0, 111.0)]
+
+    def _sub_bars(self, rows, symbol="ES.c.0", **over):
+        import main
+        cfg = _cfg(data_provider="databento", start_date="2024-01-01", end_date="2024-01-31", **over)
+        with patch.object(svc, "_get_client", return_value=_intraday_client(rows)), \
+             patch.object(main, "get_data_service", return_value=svc.get_price_data):
+            return main._build_intrabar_data({symbol: None}, cfg)[symbol]
+
+    def test_sunday_sub_bars_belong_to_monday_in_order(self):
+        from helpers.intrabar import window_bars
+        bars = self._sub_bars(self._MINUTES)
+        fri, mon, tue = (pd.Timestamp(d, tz="UTC") for d in ("2024-01-05", "2024-01-08", "2024-01-09"))
+        assert window_bars(bars, fri, mon)["Low"].tolist() == [99.0]
+        assert window_bars(bars, mon, tue)["Low"].tolist() == [97.0, 94.0, 96.0]
+
+    def test_engine_takes_the_sunday_stop(self):
+        import helpers.portfolio_simulations as ps
+        rows = [(d, 1, *p, 100_000) for d, p in [
+            ("2024-01-03", (100.0, 101.0, 99.0, 100.0)), ("2024-01-04", (100.0, 101.0, 99.0, 100.0)),
+            ("2024-01-05", (100.0, 101.0, 99.0, 100.0)), ("2024-01-07", (98.0, 98.0, 94.0, 96.0)),
+            ("2024-01-08", (97.0, 111.0, 96.0, 110.0)), ("2024-01-09", (110.0, 112.0, 109.0, 111.0)),
+            ("2024-01-10", (111.0, 112.0, 110.0, 111.0))]]
+        daily = _get(rows).assign(ATR_14=5.0)
+        stop = {"type": "trailing_atr", "stop_mult": 1.0, "trail_mult": 1.0, "t1_mult": 1.0,
+                "floor": "breakeven"}
+        with patch.dict(ps.CONFIG, {"intrabar_resolution": True, "execution_time": "open",
+                                    "slippage_pct": 0.0, "commission_per_share": 0.0,
+                                    "max_portfolio_heat": 9.0}):
+            res = ps.run_portfolio_simulation(
+                {"ES.c.0": daily}, {"ES.c.0": pd.Series(1, index=daily.index)}, 10_000_000.0, 0.05,
+                daily, None, None, stop, intrabar_data={"ES.c.0": self._sub_bars(self._MINUTES)})
+        first = res["trade_log"][0]
+        assert first["ExitDate"].startswith("2024-01-08") and first["ExitPrice"] < 95.1, first
+
+    def test_rolled_sunday_sub_bars_are_dropped(self):
+        rows = [(ts, 1 if ts < "2024-01-08" else 2, *p) for ts, _, *p in self._MINUTES]
+        assert self._sub_bars(rows)["Low"].tolist() == [99.0, 96.0, 109.0]
+
+    @pytest.mark.parametrize("over", [{"timeframe": "H"}, {"symbol": "SPY"}])
+    def test_other_runs_keep_sunday_timestamps(self, over):
+        bars = self._sub_bars(self._MINUTES, **over)
+        assert pd.Timestamp("2024-01-07 23:00", tz="UTC") in bars.index
+
+    def test_not_shared_with_a_plain_intraday_cache(self):
+        self._sub_bars(self._MINUTES)
+        with patch.object(svc, "_get_client", return_value=_intraday_client(self._MINUTES)):
+            plain = svc.get_price_data("ES.c.0", "2024-01-01", "2024-01-31", _cfg(timeframe="MIN"))
+        assert pd.Timestamp("2024-01-07 23:00", tz="UTC") in plain.index
 
 
 class TestReusedContractCode:

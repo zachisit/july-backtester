@@ -68,6 +68,10 @@ _CALENDAR_RULE = {"W": "W-FRI", "M": "ME"}
 
 _OHLCV_AGG = {"Open": "first", "High": "max", "Low": "min", "Close": "last", "Volume": "sum"}
 
+# Set by main._build_intrabar_data when the coarse bars are daily: Sunday-evening
+# futures bars then carry Monday's date, matching _fold_sunday_bars.
+SUNDAY_AS_MONDAY = "_databento_sunday_as_monday"
+
 _client_cache: dict[str, object] = {}
 # Estimated Databento spend so far in this process (one backtest run = one
 # process; all fetching happens in the main process before workers start).
@@ -274,15 +278,16 @@ def _fold_sunday_bars(df: pd.DataFrame, instrument_ids: pd.Series | None,
 
     Databento's daily bars follow the UTC day, so Globex's Sunday reopen comes
     back as its own bar, about 52 extra a year. *end* is the exclusive end of
-    the request: a Sunday whose Monday lies past it is an unfinished session and
-    is dropped. So is a Sunday bar from a different contract than Monday's (a
+    the request: a Sunday with no Monday bar is an unfinished session, and is
+    dropped, unless the request covers all of that Monday. So is a Sunday bar from a different contract than Monday's (a
     continuous symbol rolling that day), since merging would mix two price levels.
     """
     sunday = df.index.dayofweek == 6
     if not sunday.any():
         return df
     monday = df.index[sunday] + pd.Timedelta(days=1)
-    drop = pd.Series(monday >= end, index=df.index[sunday])
+    unfinished = ~monday.isin(df.index) & (monday + pd.Timedelta(days=1) > end)
+    drop = pd.Series(unfinished, index=df.index[sunday])
     if instrument_ids is not None:
         next_id = instrument_ids.reindex(monday)
         drop |= next_id.notna().to_numpy() & (
@@ -290,6 +295,28 @@ def _fold_sunday_bars(df: pd.DataFrame, instrument_ids: pd.Series | None,
     df = df.drop(index=drop.index[drop])
     session = df.index.where(df.index.dayofweek != 6, df.index + pd.Timedelta(days=1))
     return df.groupby(session).agg(_OHLCV_AGG)
+
+
+def _drop_rolled_sundays(df: pd.DataFrame, instrument_ids: pd.Series | None) -> pd.DataFrame:
+    """Intraday twin of the roll rule in _fold_sunday_bars."""
+    sunday = df.index.dayofweek == 6
+    if instrument_ids is None or not sunday.any():
+        return df
+    first_id = instrument_ids.groupby(instrument_ids.index.normalize()).first()
+    next_id = first_id.reindex(df.index[sunday].normalize() + pd.Timedelta(days=1))
+    rolled = next_id.notna().to_numpy() & (next_id.to_numpy() != instrument_ids[sunday].to_numpy())
+    return df.drop(index=df.index[sunday][rolled])
+
+
+def _date_sundays_as_monday(df: pd.DataFrame) -> pd.DataFrame:
+    """Stamp Sunday bars Monday 00:00, keeping row order.
+
+    The engine picks the sub-bars of a daily bar by date and walks them in row
+    order. Left on Sunday they fall in Friday's window, and a stop hit on Sunday
+    evening is missed or filled at Monday's price.
+    """
+    monday = df.index.normalize() + pd.Timedelta(days=1)
+    return df.set_axis(df.index.where(df.index.dayofweek != 6, monday))
 
 
 def _resample(df: pd.DataFrame, config: dict) -> pd.DataFrame:
@@ -347,6 +374,10 @@ def get_price_data(symbol: str, start_date: str, end_date: str | date | None, co
     tf = str(config.get("timeframe", "D")).upper()
     mult = max(1, int(config.get("timeframe_multiplier", 1)))
     cache_symbol, cache_tf = _cache_key(symbol, req, tf)
+    sunday_as_monday = (bool(config.get(SUNDAY_AS_MONDAY)) and req["asset"] == "future"
+                        and req["schema"] != "ohlcv-1d")
+    if sunday_as_monday:
+        cache_tf += "-sunmon"   # never served to a plain intraday run
     cached = get_cached_data(cache_symbol, start_date, end_date, cache_tf, mult)
     if cached is not None:
         cached.attrs.pop("cache_mtime", None)
@@ -428,6 +459,8 @@ def get_price_data(symbol: str, start_date: str, end_date: str | date | None, co
     ids = df.pop("instrument_id") if "instrument_id" in df.columns else None
     if req["asset"] == "future" and req["schema"] == "ohlcv-1d":
         df = _fold_sunday_bars(df, ids, end)
+    elif sunday_as_monday:
+        df = _drop_rolled_sundays(df, ids)
 
     # Trim native bars to the inclusive end BEFORE aggregating, so a W/M/N-min
     # period can never absorb bars past end_date.
@@ -436,6 +469,8 @@ def get_price_data(symbol: str, start_date: str, end_date: str | date | None, co
     df = _resample(df, config)
     if str(config.get("timeframe", "D")).upper() in ("D", "W", "M"):
         df.index = df.index.normalize()
+    if sunday_as_monday:
+        df = _date_sundays_as_monday(df)
     df.index.name = "Datetime"
 
     if end_date is not None:
