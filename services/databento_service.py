@@ -28,7 +28,10 @@ Things a user must know (all enforced or logged below):
 * **Futures** go to ``GLBX.MDP3``. Continuous symbols (``ES.c.0``, ``NQ.v.0``,
   ``CL.n.1``) use ``stype_in="continuous"``. These series are NOT
   back-adjusted, so roll gaps appear as price jumps. Contract months
-  (``ESM6``) use ``raw_symbol``.
+  (``ESM6``) use ``raw_symbol``, and a code the exchange reused (``ESH6`` is
+  both March 2016 and March 2026) is refused rather than joined into one series.
+* **Daily futures bars follow the UTC day.** Globex reopens on Sunday evening,
+  so Databento returns a one- or two-hour Sunday bar. It is folded into Monday's.
 """
 
 from __future__ import annotations
@@ -70,7 +73,7 @@ _client_cache: dict[str, object] = {}
 # process; all fetching happens in the main process before workers start).
 _run_spend_usd = 0.0
 _range_cache: dict[tuple[str, str], tuple[pd.Timestamp, pd.Timestamp]] = {}
-_clamp_warned: set[tuple[str, str]] = set()
+_warned: set[tuple[str, ...]] = set()   # one-per-run warnings already logged
 
 
 class DatabentoRefusal(RuntimeError):
@@ -86,7 +89,7 @@ class DatabentoAdjustmentError(DatabentoRefusal, ValueError):
 
 
 class DatabentoSymbolError(DatabentoRefusal, ValueError):
-    """A futures symbol the engine cannot size correctly."""
+    """A futures symbol the engine cannot size correctly, or that means two contracts."""
 
 
 def reset_run_spend() -> None:
@@ -197,8 +200,8 @@ def _clamp(client, req: dict, symbol: str, start: pd.Timestamp, end: pd.Timestam
     if start < avail_start:
         # A window that ends before the dataset starts isn't clamped, it's empty;
         # get_price_data says so instead (one clear warning, not two contradicting).
-        if end > avail_start and (req["dataset"], req["schema"]) not in _clamp_warned:
-            _clamp_warned.add((req["dataset"], req["schema"]))
+        if end > avail_start and (req["dataset"], req["schema"]) not in _warned:
+            _warned.add((req["dataset"], req["schema"]))
             logger.warning(
                 "Databento %s %s starts %s; requests before that are clamped "
                 "(first affected: '%s' from %s).", req["dataset"], req["schema"],
@@ -222,6 +225,71 @@ def _get_client(config: dict):
         client = db.Historical(key)
         _client_cache[key] = client
     return client
+
+
+def _warn_once(key: tuple[str, ...], msg: str, *args) -> None:
+    if key not in _warned:
+        _warned.add(key)
+        logger.warning(msg, *args)
+
+
+def _warn_equity_basis(req: dict) -> None:
+    """Say, once per run, what an equity run on this dataset cannot be trusted for."""
+    _warn_once(
+        ("equity-unadjusted",),
+        "Databento stock prices are as traded: splits and dividends are NOT applied. A split "
+        "looks like a real one-day price move, strategies can trade on it, and the data quality "
+        "check does not catch it. Use an adjusted provider for symbols that split in the period.")
+    if req["schema"] == "ohlcv-1d" and req["dataset"] != DEFAULT_DAILY_EQUITY_DATASET:
+        _warn_once(
+            ("daily-dataset", req["dataset"]),
+            "databento_dataset='%s' is not Databento's official consolidated daily dataset (%s). "
+            "Daily bars built from one venue's feed can have wrong closes, a fraction of the real "
+            "volume and weekend bars (measured on XNAS.ITCH: closes up to ~7%% off, 4-36%% of "
+            "volume). Unset databento_dataset for daily, weekly or monthly stock runs.",
+            req["dataset"], DEFAULT_DAILY_EQUITY_DATASET)
+
+
+def _refuse_reused_contract(raw: pd.DataFrame, symbol: str) -> None:
+    """Refuse a contract code that matched more than one instrument.
+
+    Single-digit-year codes repeat every ten years: ESH6 is March 2016 and
+    March 2026. Joined, they would trade as one series with a false price jump.
+    """
+    if "instrument_id" not in raw.columns or raw["instrument_id"].nunique() < 2:
+        return
+    spans = "; ".join(f"{g.index.min().date()} to {g.index.max().date()}"
+                      for _, g in raw.groupby("instrument_id", sort=False))
+    raise DatabentoSymbolError(
+        f"Futures contract '{symbol}' matched {raw['instrument_id'].nunique()} different "
+        f"instruments in the requested period ({spans}). Contract codes are reused every ten "
+        f"years, so these can be different contracts. Move start_date (and pit_warmup_days, "
+        f"which reaches back before it) or end_date so the period covers only the one you want."
+    )
+
+
+def _fold_sunday_bars(df: pd.DataFrame, instrument_ids: pd.Series | None,
+                      end: pd.Timestamp) -> pd.DataFrame:
+    """Merge each Sunday-evening futures bar into Monday's daily bar.
+
+    Databento's daily bars follow the UTC day, so Globex's Sunday reopen comes
+    back as its own bar, about 52 extra a year. *end* is the exclusive end of
+    the request: a Sunday whose Monday lies past it is an unfinished session and
+    is dropped. So is a Sunday bar from a different contract than Monday's (a
+    continuous symbol rolling that day), since merging would mix two price levels.
+    """
+    sunday = df.index.dayofweek == 6
+    if not sunday.any():
+        return df
+    monday = df.index[sunday] + pd.Timedelta(days=1)
+    drop = pd.Series(monday >= end, index=df.index[sunday])
+    if instrument_ids is not None:
+        next_id = instrument_ids.reindex(monday)
+        drop |= next_id.notna().to_numpy() & (
+            next_id.to_numpy() != instrument_ids[sunday].to_numpy())
+    df = df.drop(index=drop.index[drop])
+    session = df.index.where(df.index.dayofweek != 6, df.index + pd.Timedelta(days=1))
+    return df.groupby(session).agg(_OHLCV_AGG)
 
 
 def _resample(df: pd.DataFrame, config: dict) -> pd.DataFrame:
@@ -269,6 +337,8 @@ def get_price_data(symbol: str, start_date: str, end_date: str | date | None, co
             "Set price_adjustment='none' to use as-traded prices (split days will "
             "show as price jumps), or use an adjusted provider such as polygon/norgate."
         )
+    if req["asset"] == "equity":
+        _warn_equity_basis(req)   # before the cache lookup: a cached run needs it too
     if req["stype_in"] == "continuous":
         logger.info("Databento continuous '%s' is not back-adjusted: rolls appear as gaps.", symbol)
     if req["dataset"] == DEFAULT_INTRADAY_EQUITY_DATASET and req["asset"] == "equity":
@@ -295,8 +365,8 @@ def get_price_data(symbol: str, start_date: str, end_date: str | date | None, co
         logger.error("Databento range lookup failed for %s: %s", req["dataset"], exc)
         return None
     if start >= end:
-        if (req["dataset"], req["schema"], "empty") not in _clamp_warned:
-            _clamp_warned.add((req["dataset"], req["schema"], "empty"))
+        if (req["dataset"], req["schema"], "empty") not in _warned:
+            _warned.add((req["dataset"], req["schema"], "empty"))
             avail_start, avail_end = _available_range(client, req["dataset"], req["schema"])
             logger.warning(
                 "Databento %s %s has no data in the requested window (it covers %s to %s); "
@@ -341,7 +411,10 @@ def get_price_data(symbol: str, start_date: str, end_date: str | date | None, co
     if missing:
         logger.error("Databento response for '%s' is missing columns %s.", symbol, missing)
         return None
-    df = df[list(_OHLCV_AGG)].astype(float)
+    if req["asset"] == "future" and req["stype_in"] == "raw_symbol":
+        _refuse_reused_contract(raw, symbol)
+    columns = list(_OHLCV_AGG) + [c for c in ("instrument_id",) if c in df.columns]
+    df = df[columns].astype({c: float for c in _OHLCV_AGG})
 
     if not isinstance(df.index, pd.DatetimeIndex):
         df.index = pd.to_datetime(df.index, utc=True)
@@ -352,6 +425,9 @@ def get_price_data(symbol: str, start_date: str, end_date: str | date | None, co
         logger.warning("Databento returned %d duplicate timestamps for '%s' "
                        "(several instruments or publishers); keeping the last.", dupes, symbol)
     df = df[~df.index.duplicated(keep="last")].sort_index()
+    ids = df.pop("instrument_id") if "instrument_id" in df.columns else None
+    if req["asset"] == "future" and req["schema"] == "ohlcv-1d":
+        df = _fold_sunday_bars(df, ids, end)
 
     # Trim native bars to the inclusive end BEFORE aggregating, so a W/M/N-min
     # period can never absorb bars past end_date.

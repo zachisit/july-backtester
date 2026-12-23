@@ -66,7 +66,7 @@ def _isolated_cache(tmp_path, monkeypatch):
     monkeypatch.setattr(caching, "CACHE_DIR", str(tmp_path / "cache"))
     (tmp_path / "cache").mkdir()
     svc._range_cache.clear()
-    svc._clamp_warned.clear()
+    svc._warned.clear()
     svc.reset_run_spend()
     return tmp_path / "cache"
 
@@ -308,6 +308,127 @@ class TestBuildRequest:
 
     def test_dotted_equity_not_mistaken_for_continuous(self):
         assert svc.build_request("BRK.B", _cfg())["asset"] == "equity"
+
+
+# ---------------------------------------------------------------------------
+# PR #610 review 1 (elajeff): runs that finished, looked fine and weren't
+# ---------------------------------------------------------------------------
+
+def _dbn_daily(rows, dataset="GLBX.MDP3"):
+    """Genuine DBN daily bars. rows: (date, instrument_id, open, high, low, close, volume)."""
+    import databento_dbn as dbn
+
+    ts = [int(pd.Timestamp(r[0], tz="UTC").value) for r in rows]
+    meta = dbn.Metadata(dataset=dataset, start=min(ts), stype_in=dbn.SType.RAW_SYMBOL,
+                        stype_out=dbn.SType.INSTRUMENT_ID, schema=dbn.Schema.OHLCV_1D,
+                        symbols=["X"], end=max(ts) + 86_400_000_000_000)
+    buf = bytearray(meta.encode())
+    for t, (_, iid, *ohlc, vol) in zip(ts, rows):
+        buf += bytes(dbn.OHLCVMsg(dbn.RType.OHLCV_1D, 1, iid, t,
+                                  *[int(round(p * 1e9)) for p in ohlc], vol))
+    return db.DBNStore.from_bytes(bytes(buf))
+
+
+def _get(rows, symbol="ES.c.0", start="2024-01-01", end="2024-01-31", avail_end="2030-01-01", **cfg):
+    c = _fake_client(store=_dbn_daily(rows), avail=("2010-06-06T00:00:00Z", f"{avail_end}T00:00:00Z"))
+    with patch.object(svc, "_get_client", return_value=c):
+        return svc.get_price_data(symbol, start, end, _cfg(**cfg))
+
+
+# Fri 5, Sun 7, Mon 8, Tue 9 January 2024.
+_FRI = ("2024-01-05", 1, 100.0, 105.0, 99.0, 104.0, 1000)
+_SUN = ("2024-01-07", 1, 103.0, 110.0, 102.0, 109.0, 20)
+_MON = ("2024-01-08", 1, 109.0, 109.5, 101.0, 107.0, 900)
+_TUE = ("2024-01-09", 1, 107.0, 108.0, 106.0, 106.5, 800)
+
+
+class TestSundayBars:
+    def test_sunday_is_merged_into_monday(self):
+        df = _get([_FRI, _SUN, _MON, _TUE])
+        assert [str(d.date()) for d in df.index] == ["2024-01-05", "2024-01-08", "2024-01-09"]
+        # Sunday's open and high, Monday's low and close, both volumes.
+        assert df.loc["2024-01-08"].tolist() == [103.0, 110.0, 101.0, 107.0, 920.0]
+        assert df.loc["2024-01-05"].tolist() == [100.0, 105.0, 99.0, 104.0, 1000.0]
+        assert df.index.name == "Datetime" and str(df.index.tz) == "UTC"
+
+    def test_sunday_end_date_drops_the_unfinished_session(self):
+        df = _get([_FRI, _SUN], end="2024-01-07")
+        assert [str(d.date()) for d in df.index] == ["2024-01-05"]
+
+    def test_sunday_dropped_when_monday_is_not_published_yet(self):
+        df = _get([_FRI, _SUN], end="2024-01-08", avail_end="2024-01-08")
+        assert [str(d.date()) for d in df.index] == ["2024-01-05"]
+
+    def test_sunday_kept_as_monday_when_monday_has_no_trades(self):
+        df = _get([_FRI, _SUN, _TUE])
+        assert df.loc["2024-01-08"].tolist() == list(_SUN[2:])
+
+    def test_roll_between_sunday_and_monday_is_not_mixed(self):
+        # The new contract trades 50 points higher; merging would invent a 60-point range.
+        rolled = [(d, 2, *[p + 50 for p in ohlc], v) for d, _, *ohlc, v in (_MON, _TUE)]
+        df = _get([_FRI, _SUN, *rolled])
+        assert df.loc["2024-01-08"].tolist() == [159.0, 159.5, 151.0, 157.0, 900.0]
+        assert len(df) == 3
+
+    def test_month_end_sunday_counts_in_the_new_month(self):
+        # Sunday 31 March 2024 is the start of Monday 1 April's session.
+        rows = [("2024-03-28", 1, 100.0, 101.0, 99.0, 100.0, 1000),
+                ("2024-03-31", 1, 200.0, 201.0, 199.0, 200.0, 10),
+                ("2024-04-01", 1, 200.0, 202.0, 198.0, 201.0, 1000)]
+        df = _get(rows, start="2024-03-01", end="2024-04-30", timeframe="M")
+        assert df["Close"].tolist() == [100.0, 201.0] and df["High"].tolist() == [101.0, 202.0]
+
+    def test_equities_are_left_alone(self):
+        df = _get([_FRI, _SUN, _MON], symbol="SPY")
+        assert len(df) == 3
+
+
+class TestReusedContractCode:
+    _ROWS = [("2016-03-01", 10, 2000.0, 2010.0, 1990.0, 2005.0, 1000),
+             ("2016-03-02", 10, 2005.0, 2010.0, 1990.0, 2000.0, 1000),
+             ("2025-06-02", 77, 6900.0, 6910.0, 6890.0, 6905.0, 1000)]
+
+    def test_two_contracts_under_one_code_refused(self, _isolated_cache):
+        with pytest.raises(svc.DatabentoSymbolError, match="reused every ten years") as exc:
+            _get(self._ROWS, symbol="ESH6", start="2004-01-01", end="2026-01-31")
+        assert "2016-03-01 to 2016-03-02; 2025-06-02 to 2025-06-02" in str(exc.value)
+        assert list(_isolated_cache.iterdir()) == []
+
+    def test_one_contract_passes(self):
+        assert len(_get(self._ROWS[:2], symbol="ESH6", start="2016-01-01", end="2016-12-31")) == 2
+
+    def test_continuous_symbols_may_span_contracts(self):
+        assert len(_get(self._ROWS, start="2016-01-01", end="2026-01-31")) == 3
+
+    def test_equities_are_not_checked(self):
+        assert len(_get(self._ROWS, symbol="SPY", start="2016-01-01", end="2026-01-31")) == 3
+
+
+class TestEquityWarnings:
+    def test_single_venue_daily_dataset_warns_once(self, client, caplog):
+        cfg = _cfg(databento_dataset="XNAS.ITCH")
+        for sym in ("SPY", "AAPL"):
+            svc.get_price_data(sym, "2024-01-01", "2024-01-31", cfg)
+        assert caplog.text.count("not Databento's official consolidated daily dataset") == 1
+        assert "closes up to ~7% off" in caplog.text
+
+    @pytest.mark.parametrize("cfg", [{}, {"timeframe": "MIN"}])
+    def test_default_datasets_do_not_warn(self, client, caplog, cfg):
+        svc.get_price_data("SPY", "2024-01-01", "2024-01-31", _cfg(**cfg))
+        assert "official consolidated" not in caplog.text
+
+    def test_unadjusted_prices_warned_once_even_from_cache(self, client, caplog):
+        svc.get_price_data("SPY", "2024-01-01", "2024-01-31", _cfg())
+        svc.get_price_data("AAPL", "2024-01-01", "2024-01-31", _cfg())
+        assert caplog.text.count("splits and dividends are NOT applied") == 1
+        svc._warned.clear(); caplog.clear()   # a new run, served from the cache
+        svc.get_price_data("SPY", "2024-01-01", "2024-01-31", _cfg())
+        assert client.timeseries.get_range.call_count == 2
+        assert "splits and dividends are NOT applied" in caplog.text
+
+    def test_futures_do_not_warn(self, client, caplog):
+        svc.get_price_data("ES.c.0", "2024-01-01", "2024-01-31", _cfg())
+        assert "NOT applied" not in caplog.text
 
 
 # ---------------------------------------------------------------------------

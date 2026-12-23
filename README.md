@@ -322,7 +322,7 @@ historical API.
 | `price_adjustment` | `"total_return"` | **Must be `"none"`.** Databento bars are as traded; the run stops at startup otherwise |
 | `databento_max_cost_usd` | `5.0` | Cap on the run's **total** Databento spend. Each request is priced first (a free call), and the run stops before any download that would exceed it |
 | `databento_api_secret_name` | `"DATABENTO_API_KEY"` | Name of the `.env` / environment variable holding the key |
-| `databento_dataset` | `None` | Equity dataset override. `None` = `EQUS.SUMMARY` for daily/weekly/monthly, `XNAS.ITCH` for hourly/minute |
+| `databento_dataset` | `None` | Equity dataset override. `None` = `EQUS.SUMMARY` for daily/weekly/monthly, `XNAS.ITCH` for hourly/minute. **Leave it unset for daily, weekly or monthly runs:** single-venue feeds such as `XNAS.ITCH` gave us closes up to ~7% off, 4 to 36% of the real volume, and Saturday bars. Setting it there logs a warning |
 | `databento_futures_dataset` | `"GLBX.MDP3"` | Futures dataset (CME Globex) |
 
 ### Symbols
@@ -331,14 +331,15 @@ historical API.
 |---|---|---|
 | US stocks / ETFs | `AAPL`, `SPY` | Plain tickers |
 | Continuous futures | `ES.c.0`, `NQ.v.0`, `CL.n.1` | Databento continuous symbology (calendar / volume / open-interest roll). Case-sensitive. Sized with the root's point value (ES = $50/pt). **Not back-adjusted:** rolls show as price gaps |
-| Futures contract months | `ESH7`, `MNQZ6` | A single contract |
+| Futures contract months | `ESH7`, `MNQZ6` | A single contract. Codes repeat every ten years (`ESH6` is March 2016 and March 2026); if your dates cover both, the run stops and asks you to narrow them |
 | Index tickers | `I:VIX`, `I:TNX`, `$SPX` | **Not available.** Return no data with a warning; strategies that depend on them are skipped. Leave them out of `comparison_tickers` |
 
 ### Limits to know before you rely on it
 
 - **Unadjusted prices.** Splits and dividends aren't applied, so a split shows
-  up as a one-day price jump that strategies may trade on. Use Polygon, Norgate
-  or Yahoo when you need adjusted history.
+  up as a one-day price jump that strategies may trade on, and the data quality
+  check doesn't catch it. Stock runs log a warning. Use Polygon, Norgate or Yahoo
+  when you need adjusted history.
 - **Daily stock history starts 2024-07-02**, when Databento's official
   consolidated daily bars begin. Earlier start dates are moved forward with a
   warning. A window that ends before that date has no data, and the run says so.
@@ -354,7 +355,10 @@ historical API.
                   "tick_sizes": {"NG": 0.001}},
   ```
 
-  Futures daily bars follow the UTC day rather than the CME session.
+  Futures daily bars follow the UTC day rather than the CME session. The short
+  Sunday-evening reopen is merged into Monday's bar, so a week has five bars.
+  Evening reopens after a midweek holiday still appear as a short bar on the
+  holiday's date.
 - **No delisting data**, so survivorship-bias handling is off (as with Yahoo/CSV).
 
 ### Cost

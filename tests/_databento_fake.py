@@ -42,7 +42,7 @@ def _log(kind: str, **kw) -> None:
         fh.write(json.dumps(rec) + "\n")
 
 
-def _bars(symbol: str, start, end, schema: str) -> pd.DataFrame:
+def _bars(symbol: str, start, end, schema: str, dataset: str = "") -> pd.DataFrame:
     if schema != "ohlcv-1d":
         raise ValueError(f"fake serves ohlcv-1d only, got {schema}")
     idx = pd.bdate_range(pd.Timestamp(start), pd.Timestamp(end) - pd.Timedelta("1ns"), tz="UTC")
@@ -53,14 +53,22 @@ def _bars(symbol: str, start, end, schema: str) -> pd.DataFrame:
     high = np.maximum(open_, close) * (1 + np.abs(rng.normal(0, 0.004, len(idx))))
     low = np.minimum(open_, close) * (1 - np.abs(rng.normal(0, 0.004, len(idx))))
     vol = rng.integers(2_000_000, 8_000_000, len(idx))
-    return pd.DataFrame({"open": open_, "high": high, "low": low, "close": close, "volume": vol}, index=idx)
+    df = pd.DataFrame({"open": open_, "high": high, "low": low, "close": close, "volume": vol}, index=idx)
+    if dataset == "GLBX.MDP3":
+        # Globex reopens Sunday evening UTC: a small extra bar the day before each Monday.
+        sun = df[df.index.dayofweek == 0].copy()
+        sun.index = sun.index - pd.Timedelta(days=1)
+        sun["high"], sun["low"], sun["close"] = sun["open"] * 1.001, sun["open"] * 0.999, sun["open"]
+        sun["volume"] //= 50
+        df = pd.concat([df, sun[sun.index >= pd.Timestamp(start)]]).sort_index()
+    return df
 
 
 def _dbn_store(symbol: str, start, end, schema: str, dataset: str):
     import databento as db
     import databento_dbn as dbn
 
-    df = _bars(symbol, start, end, schema)
+    df = _bars(symbol, start, end, schema, dataset)
     t0 = int(pd.Timestamp(start).value)
     meta = dbn.Metadata(dataset=dataset, start=t0, stype_in=dbn.SType.RAW_SYMBOL,
                         stype_out=dbn.SType.INSTRUMENT_ID, schema=dbn.Schema.OHLCV_1D,

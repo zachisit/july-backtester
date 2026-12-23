@@ -256,3 +256,27 @@ def test_wizard_generated_config_runs_end_to_end(tmp_path):
     finally:
         for r in runs:
             shutil.rmtree(r, ignore_errors=True)
+
+
+def test_futures_run_has_no_weekend_trades_or_bars(tmp_path):
+    # PR #610 review 1: the Sunday Globex bar produced entries and exits dated Sunday.
+    cfg = _example_config()
+    cfg.update(end_date="2026-11-30", portfolios={"Futures": ["ES.c.0"]},
+               strategies=["SMA Crossover (20d/50d)"], initial_capital=5_000_000.0,
+               allocation_per_trade=0.5)
+    proc, runs, calls, cache = _run(tmp_path, cfg, replace_config=True)
+    try:
+        out = proc.stdout + proc.stderr
+        assert proc.returncode == 0, out[-3000:]
+        (bars_file,) = cache.glob("DATABENTO-GLBX.MDP3-ES.c.0_*")
+        bars = pd.read_parquet(bars_file)
+        assert len(bars) > 500 and bars.index.dayofweek.max() == 4
+        csvs = glob.glob(os.path.join(runs[0], "raw_trades", "**", "*.csv"), recursive=True)
+        trades = pd.concat([pd.read_csv(f) for f in csvs])
+        assert len(trades) > 0
+        dates = pd.concat([pd.to_datetime(trades[c], utc=True) for c in ("EntryDate", "ExitDate")])
+        assert dates.dt.dayofweek.max() <= 4
+        assert "NOT applied" in out   # the stock benchmarks are as traded
+    finally:
+        for r in runs:
+            shutil.rmtree(r, ignore_errors=True)
