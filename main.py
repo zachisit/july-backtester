@@ -236,16 +236,24 @@ def _build_intrabar_data(portfolio_data, config):
     tf = config.get("intrabar_timeframe", "MIN")
     mult = config.get("intrabar_multiplier", 1)
     intra_cfg = {**config, "timeframe": tf, "timeframe_multiplier": mult}
+    sub_starts = {}   # symbols whose sub-bars start on another day than start_date
     if (str(config.get("data_provider", "")).lower() == "databento"
             and str(config.get("timeframe", "D")).upper() == "D"):
         # Its daily futures bars count Sunday evening as Monday, so the sub-bars must too.
-        from services.databento_service import SUNDAY_AS_MONDAY
+        from services.databento_service import SUNDAY_AS_MONDAY, is_futures_symbol
         intra_cfg[SUNDAY_AS_MONDAY] = True
+        # Daily bars reach back over the warm-up, so a Monday start_date's daily bar
+        # holds Sunday evening. Fetch that evening's sub-bars as well.
+        if (int(config.get("pit_warmup_days", 0) or 0) > 0
+                and pd.Timestamp(config["start_date"]).dayofweek == 0):
+            sunday = (pd.Timestamp(config["start_date"]) - pd.Timedelta(days=1)).strftime("%Y-%m-%d")
+            sub_starts = {s: sunday for s in portfolio_data if is_futures_symbol(s, config)}
     fetcher = get_data_service()
     out = {}
     for symbol in portfolio_data:
         try:
-            idf = fetcher(symbol, config["start_date"], config["end_date"], intra_cfg)
+            idf = fetcher(symbol, sub_starts.get(symbol, config["start_date"]),
+                          config["end_date"], intra_cfg)
         except Exception as e:
             if _is_provider_refusal(e):
                 logger.error(f"FATAL: data provider refused intrabar data for '{symbol}': {e}")

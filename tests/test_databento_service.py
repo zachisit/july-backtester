@@ -441,6 +441,21 @@ class TestSundayStopWithSubBars:
         first = res["trade_log"][0]
         assert first["ExitDate"].startswith("2024-01-08") and first["ExitPrice"] < 95.1, first
 
+    @pytest.mark.parametrize("symbol,start,warmup,expected", [
+        ("ES.c.0", "2024-01-08", 400, "2024-01-07"),   # Monday: its daily bar holds Sunday
+        ("ES.c.0", "2024-01-08", 0, "2024-01-08"),     # no warm-up: the daily bar has no Sunday
+        ("ES.c.0", "2024-01-09", 400, "2024-01-09"),
+        ("SPY", "2024-01-08", 400, "2024-01-08"),
+    ])
+    def test_monday_start_also_fetches_sunday_evening(self, symbol, start, warmup, expected):
+        import main
+        seen = []
+        cfg = _cfg(data_provider="databento", start_date=start, end_date="2024-01-31",
+                   pit_warmup_days=warmup)
+        with patch.object(main, "get_data_service", return_value=lambda s, a, b, c: seen.append(a)):
+            main._build_intrabar_data({symbol: None}, cfg)
+        assert seen == [expected]
+
     def test_rolled_sunday_sub_bars_are_dropped(self):
         rows = [(ts, 1 if ts < "2024-01-08" else 2, *p) for ts, _, *p in self._MINUTES]
         assert self._sub_bars(rows)["Low"].tolist() == [99.0, 96.0, 109.0]
