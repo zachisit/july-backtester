@@ -165,7 +165,7 @@
       "initial_capital": 100000.0,
       "max_drawdown": 0.0,
       "pnl_percent": 0.0,
-      "profit_factor": null,
+      "profit_factor": 0,
       "sharpe_ratio": 0,
       "win_rate": 0.0
     },
@@ -1614,7 +1614,7 @@
       "initial_capital": 100000.0,
       "max_drawdown": 0.0,
       "pnl_percent": 0.0,
-      "profit_factor": null,
+      "profit_factor": 0,
       "sharpe_ratio": 0,
       "win_rate": 0.0
     },

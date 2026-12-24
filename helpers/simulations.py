@@ -12,7 +12,12 @@ def calculate_advanced_metrics(pnl_list, portfolio_timeline, duration_list):
     losses = [p for p in pnl_list if p < 0]
     
     metrics["win_rate"] = len(wins) / len(pnl_list) if pnl_list else 0
-    metrics["profit_factor"] = sum(wins) / abs(sum(losses)) if losses else np.inf
+    if losses:
+        metrics["profit_factor"] = sum(wins) / abs(sum(losses))
+    elif wins:
+        metrics["profit_factor"] = np.inf
+    else:
+        metrics["profit_factor"] = 0
     
     if duration_list:
         metrics["avg_trade_duration"] = np.mean(duration_list)
