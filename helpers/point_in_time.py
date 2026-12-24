@@ -641,6 +641,20 @@ def build_membership_schedule(
             current |= {norm(t) for t in (entry.get("union") or [])}
             schedule.append((change_date, frozenset(current)))
 
+    # Rosters are change logs. The last event is the last evidence we
+    # have, not an expiry date. Keep its membership through the requested
+    # end, but make that assumption visible even for a same-year gap.
+    if year_files:
+        year, path = year_files[-1]
+        changes = _load_year_yaml(path).get("changes") or {}
+        last_record = max(changes, default=f"{year}-01-01")
+        if end_date > last_record and not path.with_name(f"{path.stem[:-4]}{year + 1}.yaml").is_file():
+            logger.warning(
+                "pit:%s last roster record %s, requested end %s. "
+                "Carrying forward the last known membership. Check for newer roster data.",
+                idx, last_record, end_date,
+            )
+
     # Parquet only: bare tickers are not identifiers in the delisted-inclusive
     # corpus. Resolve each snapshot against its own date. Raises once, with
     # every unresolvable member.

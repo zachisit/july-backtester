@@ -163,6 +163,20 @@ class TestShortLivedUniverses:
         res = _simulate(patched)[0]
         assert "DEAD" in {t["Symbol"] for t in res["trade_log"]}
 
+    @pytest.mark.parametrize("empty", [True, False])
+    def test_pit_resolution_cannot_succeed_with_no_tasks(self, run_main, monkeypatch, empty):
+        import helpers.point_in_time as pit
+
+        def resolve(*args):
+            if empty:
+                return []
+            raise ValueError("missing snapshot")
+
+        monkeypatch.setattr(pit, "tickers_union_for_period", resolve)
+        monkeypatch.setattr(pit, "build_membership_schedule", lambda *args: [])
+        with pytest.raises(RuntimeError, match=r"pit:sp500.*2021-12-31"):
+            run_main({"P": "pit:sp500"})
+
     def test_pit_style_schedule_keeps_short_symbol(self, run_main, monkeypatch):
         import helpers.point_in_time as pit
         sched = [("2021-01-01", frozenset({"LONG", "DEAD"}))]

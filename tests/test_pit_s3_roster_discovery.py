@@ -409,3 +409,27 @@ def test_mixed_quoted_and_unquoted_dates_agree_across_readers(tmp_path, monkeypa
         (pd.Timestamp("2004-01-02"), pd.Timestamp("2005-06-01")),
         (pd.Timestamp("2005-09-01"), pd.Timestamp("2005-12-30")),
     ]
+
+
+@pytest.mark.parametrize("index", ["sp500", "nq100"])
+def test_end_beyond_latest_roster_event_warns_and_retains_membership(
+    tmp_path, monkeypatch, _no_env, caplog, index,
+):
+    root = tmp_path / index
+    _write_year(root, index, 2004, ["XOM"])
+    _year_path(root, index, 2004).write_text(
+        "tickers_on_Jan_1: ['XOM']\nchanges:\n"
+        "  2004-06-02:\n    union: ['AAPL']\n    difference: ['XOM']\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(point_in_time, "_candidate_roots", lambda *_: [root])
+    cfg = {"data_provider": "polygon"}
+    start = "2004-01-02"
+    schedule = point_in_time.build_membership_schedule(index, start, "2004-06-02", cfg)
+    assert not caplog.records
+    later = point_in_time.build_membership_schedule(index, start, "2004-12-15", cfg)
+    assert later == schedule
+    assert point_in_time.pit_members_on(later, "2004-12-15") == {"AAPL"}
+    assert point_in_time.tickers_union_for_period(index, start, "2004-12-15", cfg) == ["AAPL", "XOM"]
+    assert f"pit:{index}" in caplog.text
+    assert "2004-06-02" in caplog.text and "2004-12-15" in caplog.text
