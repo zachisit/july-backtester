@@ -839,6 +839,24 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
     # the calendar day; for an intraday (e.g. 45-min) bar it is that bar's own span.
     next_trading_dates = { symbol: df.index.to_series().shift(-1) for symbol, df in portfolio_data.items() }
 
+    # Symbols whose entry signal can fill on each date, resolved once. The entry
+    # loops run bars x symbols, and most of those bars carry no entry signal.
+    _entry_symbols = {1: {}, -2: {}}
+    for _sym, _df in portfolio_data.items():
+        _dup = _df.index[_df.index.duplicated()]
+        _dup = _dup[_dup >= all_dates[0]]
+        if len(_dup):
+            raise ValueError(f"{_sym}: more than one bar at {_dup[0]}")
+        if _sym not in signals:
+            continue
+        for _val, _by_date in _entry_symbols.items():
+            _mask = signals[_sym] == _val if _edge_masks is None else _edge_masks[_sym][_val]
+            _on = _df.index.isin(_mask.index[_mask])
+            if execution_time == "open":
+                _on = np.r_[False, _on[:-1]]  # fills on the bar after the signal
+            for _d in _df.index[_on]:
+                _by_date.setdefault(_d, set()).add(_sym)
+
     def _close_long_now(symbol, pos, exit_date, raw_exit_price, exit_reason):
         """Close a long position immediately, logging it exactly like the main
         exit path (helpers.instruments slippage/commission, R-multiple, MAE/MFE).
@@ -2077,10 +2095,11 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
 
         # --- SHORT ENTRY (signal = -2, not already in any position) ---
         _priority = _priority_cfg
+        _enter_today = _entry_symbols[-2].get(date, ())
         if _priority == "signal_date":
             def _short_sig_key(item):
                 sym, _df = item
-                if date not in _df.index:
+                if sym not in _enter_today:
                     return (1, "", sym)
                 sd = prev_trading_dates[sym].get(date) if execution_time == "open" else date
                 if _is_entry_bar(signals, _edge_masks, sym, sd, -2):
@@ -2103,7 +2122,7 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
         else:
             _short_items = sorted(portfolio_data.items(), key=lambda x: x[0])
         for symbol, df in _short_items:
-            if date not in df.index:
+            if symbol not in _enter_today:
                 continue
             if symbol in positions or symbol in short_positions:
                 if _cand_log_on:
@@ -2824,10 +2843,11 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                     del short_positions[symbol]
 
         # --- POSITION ENTRY LOGIC ---
+        _enter_today = _entry_symbols[1].get(date, ())
         if _priority == "signal_date":
             def _long_sig_key(item):
                 sym, _df = item
-                if date not in _df.index:
+                if sym not in _enter_today:
                     return (1, "", sym)
                 sd = prev_trading_dates[sym].get(date) if execution_time == "open" else date
                 if _is_entry_bar(signals, _edge_masks, sym, sd, 1):
@@ -2847,9 +2867,8 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
         else:
             _entry_items = sorted(portfolio_data.items(), key=lambda x: x[0])
         for symbol, df in _entry_items:
-            # <-- NEW CHECK: If the current date doesn't exist for this stock,
-            # we cannot possibly enter a position.
-            if date not in df.index:
+            # No bar on this date, or no entry signal that fills on it.
+            if symbol not in _enter_today:
                 continue
 
             # Mirror the short-entry guard: never open a long while a short is

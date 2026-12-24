@@ -579,3 +579,24 @@ class TestOpenExecSameBarGuard:
         shorts = log[log["Trade"].astype(str).str.startswith("Short")]
         assert len(shorts) == 1
         assert pd.Timestamp(shorts.iloc[0]["EntryDate"]) == idx[5]
+
+
+# --------------------------------------------------------------------------
+# The entry loops visit only bars whose signal can fill
+# --------------------------------------------------------------------------
+class TestEntryLoopSkipsBarsWithoutASignal:
+    @pytest.mark.parametrize("mode", ["edge", "level"])
+    @pytest.mark.parametrize("execution_time", ["open", "close"])
+    def test_only_entry_bars_are_looked_up(self, mode, execution_time):
+        signals = {"X": _sig([0, 1, 1, -1, 0, 0, 0]), "Y": _sig([0, -2, -2, -1, 0, 0, 0])}
+        with patch.dict(CONFIG, {"execution_time": execution_time}), \
+                patch("helpers.portfolio_simulations._is_entry_bar", wraps=_is_entry_bar) as spy:
+            trades = _run({"X": _frame(), "Y": _frame()}, signals, mode, allocation_pct=0.2)
+        assert set(trades["Symbol"]) == {"X", "Y"}
+        assert spy.call_count == 2  # one per entry, not one per symbol and bar
+
+    def test_two_bars_on_one_date_are_refused(self):
+        df, sig = _frame(), _sig([0, 1, 1, -1, 0, 0, 0])
+        rows = [0, 1, 2, 3, 4, 5, 5, 6]
+        with pytest.raises(ValueError, match="X: more than one bar at 2024-01-09"):
+            _run({"X": df.iloc[rows]}, {"X": sig.iloc[rows]}, "edge")
