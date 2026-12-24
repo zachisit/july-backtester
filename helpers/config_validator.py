@@ -43,6 +43,11 @@ KNOWN_KEYS: set[str] = {
     "portfolio_benchmark_cost_bps",
     "portfolio_allow_price_only",
     "portfolio_allow_benchmark_substitution",
+    "portfolio_allow_short",
+    "portfolio_short_borrow_fee",
+    "portfolio_short_rebate_rate",
+    "portfolio_short_rebate_spread",
+    "portfolio_max_gross_leverage",
     # SECTION 1: Data Provider
     "data_provider",
     "polygon_max_retries",

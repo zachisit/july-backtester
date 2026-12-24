@@ -709,4 +709,15 @@ CONFIG = {
     # portfolio_symbol_map, or a signal role with the benchmark's name) is
     # refused unless this is True; the run then warns and the report flags it.
     "portfolio_allow_benchmark_substitution": False,
+    # Signed target weights (opt-in). False = long-only cash account (unchanged).
+    # True = margin account: a negative weight is a short (proceeds credited to
+    # cash), financed at borrow fee minus rebate on short notional, daily
+    # (1+annual)**(1/252)-1. Longs must still sum to <= 1 (no margin loan).
+    # See docs/TARGET_WEIGHT_PORTFOLIOS.md "Signed target weights".
+    "portfolio_allow_short": False,
+    "portfolio_short_borrow_fee": 0.0025,   # annual borrow fee on short notional (GC, liquid ETFs)
+    "portfolio_short_rebate_rate": 0.0,     # annual rebate on short notional, or "cash_sleeve"
+                                            #   (sleeve's daily return minus the spread below)
+    "portfolio_short_rebate_spread": 0.0,   # annual, subtracted only in "cash_sleeve" mode
+    "portfolio_max_gross_leverage": None,   # cap on TARGET sum(|w|); rows above it are scaled down
 }
