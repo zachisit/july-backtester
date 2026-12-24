@@ -170,6 +170,18 @@ class TestNormaliseColumns:
         result = _normalise_columns(df)
         assert "Close" in result.columns
 
+    @pytest.mark.parametrize("alias", ["Adj Close", "adjusted close"])
+    @pytest.mark.parametrize("alias_first", [True, False])
+    def test_close_wins_over_adj_close(self, alias, alias_first):
+        df = _make_ohlcv_df()
+        df.insert(0 if alias_first else len(df.columns), alias, df["Close"] / 2)
+        pd.testing.assert_frame_equal(_normalise_columns(df), _make_ohlcv_df())
+
+    def test_lower_case_close_wins_over_adj_close(self):
+        df = _make_ohlcv_df().rename(columns={"Close": "close"})
+        df["Adj Close"] = df["close"] / 2
+        pd.testing.assert_frame_equal(_normalise_columns(df), _make_ohlcv_df())
+
     def test_extra_columns_dropped(self):
         df = self._df({"Open": 0, "High": 0, "Low": 0, "Close": 0, "Volume": 0, "Extra": 0})
         result = _normalise_columns(df)

@@ -497,6 +497,10 @@ printed extreme. The level is **static — it does not trail**.
 - **Date filter**: Includes the start date and every bar on the final UTC date, including daily bars stamped at the session close. With `end_date=None`, the range has no upper bound. The reader returns `None` if the filtered result is empty.
 - **Tests**: `tests/test_csv_service.py` — 32 tests, all using `tmp_path` real-file fixtures (no mocking of I/O).
 
+### Parquet: column normalisation
+
+A Parquet file with both `Close` and `Adj Close` loads `Close`; `Adj Close` is used only when it is the only close column. Two spellings of `Close` itself still raise (#371).
+
 ### Parquet: index prefixes never load a bare equity (#521)
 
 The Parquet reader includes every bar on the final UTC date, including daily bars stamped at exchange-local midnight. With `end_date=None`, it reads all available bars from the start date.
