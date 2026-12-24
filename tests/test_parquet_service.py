@@ -307,6 +307,17 @@ class TestGetPriceData:
         assert result["Close"].notna().all()
         assert result["Open"].notna().all()
 
+    def test_no_usable_prices_in_range_returns_none(self, tmp_path, caplog):
+        """Rows in range that all lack a price are a warning and None (#680)."""
+        df = _make_ohlcv_df(5)
+        df[["Open", "High", "Low", "Close"]] = float("nan")
+        _write_parquet(tmp_path, "NOPRICE", df)
+        with caplog.at_level(logging.WARNING):
+            result = get_price_data("NOPRICE", "2023-01-01", "2023-12-31", _config_for(tmp_path))
+        assert result is None
+        assert "No usable prices for 'NOPRICE'" in caplog.text
+        assert "NOPRICE.parquet" in caplog.text
+
 
 # ---------------------------------------------------------------------------
 # TestMultiTickerCollision  (regression — issue #395)

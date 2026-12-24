@@ -522,6 +522,13 @@ def get_price_data(symbol: str, start_date: str, end_date: str | date | None, co
     # Drop any rows with NaN in OHLC
     df = df.dropna(subset=["Open", "High", "Low", "Close"])
 
+    if df.empty:
+        logger.warning(
+            f"No usable prices for '{symbol}' between {start_date} and {end_date} "
+            f"in {filepath}: every row is missing Open, High, Low or Close."
+        )
+        return None
+
     logger.debug(
         f"  {symbol}: {len(df)} bars, "
         f"{df.index[0].strftime('%Y-%m-%d')} → {df.index[-1].strftime('%Y-%m-%d')}"
