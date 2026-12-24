@@ -387,7 +387,7 @@ class TestIntegration:
 
 
 def test_unknown_strategy_name_is_warned_once(tmp_path, monkeypatch, caplog):
-    """main.py loads the strategies two or three times per run (#607)."""
+    """main.py loads the strategies twice, then once more per portfolio (#607)."""
     from config import CONFIG
     monkeypatch.setitem(CONFIG, "strategies", ["ZZ No Such Strategy"])
     monkeypatch.setattr("helpers.registry._warned", set())
