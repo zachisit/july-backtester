@@ -12,7 +12,7 @@ Tests trading strategies against full historical US equity data, runs 1,000-path
 
 **Intraday support**: Backtest on hourly (1H, 4H), 5-minute, 15-minute, or 30-minute bars with automatic metrics annualization (Sharpe, Sortino, HTB fees).
 
-Supports Polygon, Norgate, Yahoo Finance, local CSV, and local Parquet. Free to run against Yahoo Finance with no API key.
+Supports Polygon, Norgate, Yahoo Finance, Databento, local CSV, and local Parquet. Free to run against Yahoo Finance with no API key.
 
 Full reference: [docs/README_full.md](docs/README_full.md)
 
@@ -28,10 +28,11 @@ source venv/bin/activate   # Windows: venv\Scripts\activate.bat
 pip install -r requirements.txt
 ```
 
-For Polygon data, add your API key to `.env` (copy `.env.example` to get started):
+For Polygon or Databento data, add your API key to `.env` (copy `.env.example` to get started):
 
 ```env
 POLYGON_API_KEY=your_key_here
+DATABENTO_API_KEY=your_key_here   # only if you use data_provider = "databento" (see Databento below)
 ```
 
 ### Keeping your own strategies out of this repo
@@ -62,6 +63,8 @@ graph TD
     B --> C[pip install -r requirements.txt]
     C --> D{Choose Data Provider}
     D -->|Polygon.io| E[Add POLYGON_API_KEY to .env file]
+    D -->|Databento| E2[Add DATABENTO_API_KEY to .env file]
+    E2 --> G
     D -->|Yahoo / Norgate / CSV / Parquet| F[No API Key Needed]
     E --> G[Run Setup Wizard: python main.py --init]
     F --> G
@@ -77,7 +80,7 @@ python main.py --init
 ```mermaid
 graph TD
     A[Run Setup Wizard: python main.py --init] --> B{Select Data Provider}
-    B -->|Polygon.io| C[Enter API Key]
+    B -->|Polygon.io / Databento| C[Enter API Key]
     B -->|Yahoo / Norgate / CSV / Parquet| D[No API Key Needed]
     C --> E[Configure Account]
     D --> E
@@ -251,6 +254,123 @@ its `adjusted=true` prices are split-only. Polygon's `I:VIX` history also
 starts in 2023.
 
 See [docs/TARGET_WEIGHT_PORTFOLIOS.md](docs/TARGET_WEIGHT_PORTFOLIOS.md).
+
+## Databento
+
+[Databento](https://databento.com) is a pay-per-use market data API. The
+`databento` provider fetches US equities and CME futures bars from its
+historical API.
+
+### Hooking it up
+
+1. **Create a Databento account** and copy an API key from the portal's
+   *API keys* page. Keys start with `db-`. New accounts come with free credit.
+2. **Install the client.** It's pinned in `requirements.txt`:
+
+   ```bash
+   pip install -r requirements.txt     # or: pip install databento==0.93.0
+   ```
+
+3. **Add the key to `.env`** in the project root (never commit it):
+
+   ```env
+   DATABENTO_API_KEY=db-xxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+   ```
+
+4. **Point the backtester at Databento.** Any one of these works:
+
+   - **Setup wizard:** `python main.py --init`, then choose `databento`. It
+     writes the key to `.env`, sets `price_adjustment: "none"`, turns off the
+     indicator warm-up, removes the index tickers Databento doesn't serve, and
+     defaults the start date to 2024-07-02. Re-running it with another provider
+     puts those settings back.
+   - **Example config:** `cp examples/configs/config_databento.py config.py`
+     gives a ready-to-run 5-stock basket.
+   - **Edit `config.py`:**
+
+     ```python
+     "data_provider": "databento",
+     "price_adjustment": "none",          # required, see below
+     "start_date": "2024-07-02",
+     ```
+
+   - **Command line only**, with no config edits:
+
+     ```bash
+     python main.py --provider databento --set price_adjustment=none --start 2024-07-02
+     ```
+
+   With the last two routes, the default `config.py` still lists the `I:VIX` /
+   `I:TNX` index tickers and a 400-day indicator warm-up. Databento skips the
+   index tickers with a warning (strategies that need VIX are skipped) and moves
+   the warm-up start forward. Both are harmless; remove the `I:` entries from
+   `comparison_tickers` and set `pit_warmup_days: 0` to silence them. The wizard
+   and the example config already do this.
+
+5. **Check the setup without fetching anything**, then run:
+
+   ```bash
+   python main.py --dry-run
+   python main.py
+   ```
+
+### Configuration
+
+| Key | Default | What it does |
+|---|---|---|
+| `data_provider` | — | `"databento"` |
+| `price_adjustment` | `"total_return"` | **Must be `"none"`.** Databento bars are as traded; the run stops at startup otherwise |
+| `databento_max_cost_usd` | `5.0` | Cap on the run's **total** Databento spend. Each request is priced first (a free call), and the run stops before any download that would exceed it |
+| `databento_api_secret_name` | `"DATABENTO_API_KEY"` | Name of the `.env` / environment variable holding the key |
+| `databento_dataset` | `None` | Equity dataset override. `None` = `EQUS.SUMMARY` for daily/weekly/monthly, `XNAS.ITCH` for hourly/minute. **Leave it unset for daily, weekly or monthly runs:** single-venue feeds such as `XNAS.ITCH` gave us closes up to ~7% off, 4 to 36% of the real volume, and Saturday bars. Setting it there logs a warning |
+| `databento_futures_dataset` | `"GLBX.MDP3"` | Futures dataset (CME Globex) |
+
+### Symbols
+
+| Kind | Example | Notes |
+|---|---|---|
+| US stocks / ETFs | `AAPL`, `SPY` | Plain tickers |
+| Continuous futures | `ES.c.0`, `NQ.v.0`, `CL.n.1` | Databento continuous symbology (calendar / volume / open-interest roll). Case-sensitive. Sized with the root's point value (ES = $50/pt). **Not back-adjusted:** rolls show as price gaps |
+| Futures contract months | `ESH7`, `MNQZ6` | A single contract. Codes repeat every ten years (`ESH6` is March 2016 and March 2026); if your dates cover both, the run stops and asks you to narrow them |
+| Index tickers | `I:VIX`, `I:TNX`, `$SPX` | **Not available.** Return no data with a warning; strategies that depend on them are skipped. Leave them out of `comparison_tickers` |
+
+### Limits to know before you rely on it
+
+- **Unadjusted prices.** Splits and dividends aren't applied, so a split shows
+  up as a one-day price jump that strategies may trade on, and the data quality
+  check doesn't catch it. Stock runs log a warning. Use Polygon, Norgate or Yahoo
+  when you need adjusted history.
+- **Daily stock history starts 2024-07-02**, when Databento's official
+  consolidated daily bars begin. Earlier start dates are moved forward with a
+  warning. A window that ends before that date has no data, and the run says so.
+- **Intraday stock bars** (`timeframe: "H"` / `"MIN"`) come from Nasdaq's own
+  feed: they include extended hours, and the volume is Nasdaq-only.
+- **Futures**: ES, NQ, CL, GC and the other roots the engine knows work as-is.
+  Any other root needs its contract spec in `config.py` (dollars per point and
+  the minimum price increment), or the run stops and tells you what to add:
+
+  ```python
+  "instruments": {"overrides": {"NG.c.0": {"asset_class": "future"}},
+                  "point_values": {"NG": 10000},
+                  "tick_sizes": {"NG": 0.001}},
+  ```
+
+  Futures daily bars follow the UTC day rather than the CME session. The short
+  Sunday-evening reopen is merged into Monday's bar, so a week has five bars. It
+  is left out when a continuous contract rolls that weekend, or when Monday isn't
+  finished yet.
+  Evening reopens after a midweek holiday still appear as a short bar on the
+  holiday's date.
+- **No delisting data**, so survivorship-bias handling is off (as with Yahoo/CSV).
+
+### Cost
+
+Databento bills by data volume, and daily bars cost very little. Before
+downloading anything, the backtester prices each request with a free call.
+`databento_max_cost_usd` caps the **total** for the run: if the next request
+would push the run over it, the run stops with an error and nothing more is
+downloaded. Results are cached in `data_cache/` for 24 hours, and a cached run
+makes no paid calls.
 
 ## Norgate Data
 
@@ -550,6 +670,9 @@ python main.py --noise 0.01 --mc-sampling block --mc-sims 2000
 
 # Override keys not covered by a named flag
 python main.py --set rolling_sharpe_window=252 --set htb_rate_annual=0.15
+
+# Databento (needs DATABENTO_API_KEY in .env; bars are unadjusted)
+python main.py --provider databento --set price_adjustment=none --start 2024-07-02 --symbols AAPL MSFT
 ```
 
 ---
