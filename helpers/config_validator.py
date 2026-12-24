@@ -48,6 +48,11 @@ KNOWN_KEYS: set[str] = {
     "polygon_max_retries",
     "polygon_api_secret_name",  # PR #187: added — was triggering "unknown key" warning
     "csv_data_dir",
+    # Databento (#609)
+    "databento_api_secret_name",
+    "databento_dataset",
+    "databento_futures_dataset",
+    "databento_max_cost_usd",
     # --- Rule-based point-in-time universe (a private strategies repo, #70) ---
     "universe_min_price",
     "universe_price_basis",   # "adjusted" (default) | "split_unadjusted" (#508)
