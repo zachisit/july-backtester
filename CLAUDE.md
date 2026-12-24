@@ -817,6 +817,13 @@ The curve-smoothness verdict (`compute_smoothness` in `helpers/llm_verdict.py`) 
 
 **Tests**: `tests/test_smoothness_profiles.py` — profile thresholds, dict-override merge, `resolve_profile_name` (explicit/auto/mixed/empty), byte-identical equity default, looser-profile-never-adds-failures invariant, and the MC caveat gating.
 
+## Risk Metrics Baseline (#612)
+
+- `calculate_advanced_metrics(..., initial_capital=None)` in `helpers/simulations.py`: when `initial_capital` is given, the first bar's return is `timeline[0] / initial_capital - 1`, the running peak is floored at `initial_capital`, and Calmar's annual return is `timeline[-1] / initial_capital` over the unchanged `(index[-1] - index[0]).days / 365.25` span. The baseline is never added to the curve, so bar counts and the exported curve are unchanged. `None` keeps the curve-only behaviour.
+- **Who passes it**: the signal engine (`run_portfolio_simulation`) does, because its curve is end-of-bar equity from the first in-window bar. Rotation does not: its curve is seeded with the starting cash and fills happen at the next Open, so point 0 is already `initial_capital` (pinned in `tests/test_rotation_idle_cash.py::TestFirstPointIsStartingBalance612`).
+- **Unchanged end-of-bar consumers**: rolling Sharpe, smoothness, WFA (already uses `initial_capital` for a window that starts before the curve), `<stem>_equity.csv` and the PDF/text tearsheet. The tearsheet computes its own drawdown and Sharpe from the curve, so it can differ from the terminal by the first bar.
+- **Tests**: `tests/test_first_bar_risk_metrics.py` (first bar loses, is flat, gains; recovery seeded at `initial_capital`; `None` parity).
+
 ## Recovery Time
 
 `max_recovery_days` and `avg_recovery_days` are computed inside `calculate_advanced_metrics` in `helpers/simulations.py` and surface in all four summary functions.
@@ -824,7 +831,7 @@ The curve-smoothness verdict (`compute_smoothness` in `helpers/llm_verdict.py`) 
 - **`max_recovery_days`**: longest calendar-day gap from any drawdown trough back to the prior equity peak.
 - **`avg_recovery_days`**: mean calendar days across all completed recoveries (rounded to 1 decimal).
 - Both are `None` when the equity curve ends in an open drawdown (never fully recovered to its prior peak). `fillna('N/A')` in the summary display pipeline shows them as `N/A` in that case.
-- **Algorithm**: linear scan with two pointers — outer loop finds the start of each drawdown period; inner loop scans forward to the first bar that reaches or exceeds the peak value at drawdown start. Only completed recoveries (where `j < n`) contribute to the list. A recovery of 0 calendar days (same-bar artefact) is excluded.
+- **Algorithm**: linear scan with two pointers — outer loop finds the start of each drawdown period; inner loop scans forward to the first bar that reaches or exceeds the peak value at drawdown start. Only completed recoveries (where `j < n`) contribute to the list. A recovery of 0 calendar days (same-bar artefact) is excluded. When `initial_capital` is passed (#612), the peak is floored at it, so a drawdown can start on the first bar.
 - **No config keys**: always computed when the equity curve has ≥ 2 bars.
 - **Tests**: `tests/test_recovery_time.py` — 6 tests: flat/uptrend → None, single dip-and-recover, open drawdown at end → None, max ≥ avg, known calendar-day value, and summary column presence.
 
