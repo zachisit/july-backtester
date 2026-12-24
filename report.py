@@ -52,7 +52,16 @@ from trade_analyzer.portfolio_report import generate_portfolio_report, is_portfo
 
 
 def _load_equity_file(path: Path) -> "pd.Series | None":
-    """Load a companion _equity.csv as a date-indexed Series, or return None."""
+    """Load a companion _equity.csv as a date-indexed Series, or return None.
+
+    Rows are put in time order and a curve with the same instant on more than
+    one row is not used (None, with a WARNING): its value at that instant, and
+    so the headline, would depend on the file's row order (#545). Both are
+    decided on the instant each stamp names. When the UTC offset changes
+    partway through (a DST transition), the stamps are only reduced to wall
+    time afterwards, so the hour a fall-back repeats is neither a duplicate
+    nor reordered.
+    """
     if not path.is_file():
         return None
     try:
@@ -60,25 +69,45 @@ def _load_equity_file(path: Path) -> "pd.Series | None":
         if df.empty:
             return None
         series = df.iloc[:, 0].rename("Equity")
-        if not isinstance(series.index, pd.DatetimeIndex):
+        in_utc = False                       # instants converted to UTC (offsets changed)
+        if isinstance(series.index, pd.DatetimeIndex):
+            # Naive stamps, or one offset for the whole file: comparing the
+            # index compares instants.
+            instants = series.index
+        else:
             # Offsets that change mid-file (e.g. a DST transition, -05:00 then
             # -04:00) leave a text index. Parse each stamp and keep its wall
             # time -- what helpers.wfa does to the in-memory curve main.py
             # used (tz_localize(None)) -- so the WFA boundaries line up (#477).
-            parsed = pd.DatetimeIndex([
-                (lambda ts: ts.tz_localize(None) if ts.tzinfo is not None else ts)(
-                    pd.Timestamp(v)) if pd.notna(v) else pd.NaT
-                for v in series.index
-            ])
-            series.index = parsed
-            series = series[series.index.notna()]
+            # main.py's curve is in time order, and its wall times repeat over
+            # a fall-back, so order and duplicates go by the UTC instant. A
+            # file mixing naive and offset stamps has no common instant, so it
+            # falls back to wall time for both.
+            stamps = [pd.Timestamp(v) if pd.notna(v) else pd.NaT for v in series.index]
+            keep = [ts is not pd.NaT for ts in stamps]
+            series = series[keep]
+            stamps = [ts for ts in stamps if ts is not pd.NaT]
             if series.empty:
                 return None
-        if not series.index.is_monotonic_increasing:
-            # Date order before anything reads its ends: the capital inference
+            wall = pd.DatetimeIndex([ts.tz_localize(None) if ts.tzinfo is not None else ts
+                                     for ts in stamps])
+            in_utc = all(ts.tzinfo is not None for ts in stamps)
+            instants = (pd.DatetimeIndex([ts.tz_convert("UTC").tz_localize(None) for ts in stamps])
+                        if in_utc else wall)
+            series.index = wall
+        stamped = instants[instants.notna()]
+        if stamped.has_duplicates:
+            repeated = stamped[stamped.duplicated()].unique().sort_values()
+            first = repeated[0].isoformat() + (" UTC" if in_utc else "")
+            print(f"WARNING: not using {path.name}: {len(repeated)} time stamp(s) appear more "
+                  f"than once (first {first}), so the curve's value there depends on the row "
+                  f"order. The report's dollar figures are computed from the trade log instead.")
+            return None
+        if not instants.is_monotonic_increasing:
+            # Time order before anything reads its ends: the capital inference
             # and the scale checks below take values.iloc[0] as the opening
             # balance (#520 review, a reversed file was rejected as off-scale).
-            series = series.sort_index(kind="mergesort")
+            series = series.iloc[instants.argsort(kind="mergesort")]
         return series
     except Exception:
         return None
