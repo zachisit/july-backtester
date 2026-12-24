@@ -8,6 +8,12 @@ Dates are GitHub release dates; v1.6.1 and v1.7.0, which have tags but no GitHub
 
 - **Databento data provider** (`data_provider: "databento"`, #609). Covers US equities (`EQUS.SUMMARY` daily, `XNAS.ITCH` intraday) and CME futures (`GLBX.MDP3`, continuous `ES.c.0` or contract months). Bars are **unadjusted**, so a run with the default `price_adjustment: "total_return"` stops at startup until you set `"none"`. Official daily stock bars start **2024-07-02**; earlier start dates are moved forward with a warning. Index tickers (VIX, TNX) aren't available and return no data. Every request is priced first, and `databento_max_cost_usd` (default $5) caps the run's total spend; a run that would exceed it stops with exit code 1. Futures roots the engine has no contract spec (point value and tick size) for stop the run with instructions instead of being sized and filled wrongly. Daily futures bars merge the short Sunday-evening session into Monday, and a contract code that covers two contracts ten years apart stops the run. Results are cached for 24h. Needs `DATABENTO_API_KEY` and `pip install databento`. Set it up with `python main.py --init` (now offers Databento), `examples/configs/config_databento.py`, or `--provider databento --set price_adjustment=none`; see the README's Databento section. No existing provider's behaviour changes.
 
+### Fixes
+
+- **Partial scale-outs now pay volume market impact.** **Results-changing** for runs with `volume_impact_coeff > 0` whose strategy scales out (exit signals between −1 and 0), equities and futures. A partial sale filled at the slippage-only price and logged `VolumeImpact_bps` 0.0, while a full exit of the same size paid the impact. It now pays the same square-root impact on the shares sold, and `VolumeImpact_bps` is the round trip (entry + exit), as on full exits. The default `volume_impact_coeff` is 0.0, so default runs are unchanged.
+  - **Size:** 50 shares of a $100 stock with an ADV of 10,000 at `volume_impact_coeff` 0.1: the scale-out filled at $99.95 and now fills at $99.24, the same as the full exit of the other 50 shares.
+  - Tests: `tests/test_scaled_exits.py::TestPartialMarketImpact`.
+
 ## [1.19.0] — 2026-12-21
 
 Full release notes: [v1.19.0](docs/releases/v1.19.0.md). Covers everything merged since [v1.18.0](docs/releases/v1.18.0.md).
