@@ -73,6 +73,10 @@ _MONTH_CODES = "FGHJKMNQUVXZ"
 # The root group allows a digit after the first letter so products like M2K (Micro
 # Russell 2000) parse correctly; the regex still backtracks so "ESM6" -> root "ES".
 _CONTRACT_RE = re.compile(rf"^([A-Z][A-Z0-9]{{0,2}})([{_MONTH_CODES}])(\d{{1,2}})$")
+# Databento continuous-contract symbology (#609): ROOT.{c,v,n}.N, e.g. ES.c.0
+# (calendar), NQ.v.0 (volume), CL.n.1 (open interest). Case-sensitive, as
+# Databento's symbology is.
+CONTINUOUS_RE = re.compile(r"^([A-Z0-9]{1,4})\.[cvn]\.\d+$")
 
 # $/point multipliers, seeded from SignalDeck's FUTURES_MULTIPLIERS map.
 # All values are overridable via config["instruments"]["point_values"].
@@ -129,9 +133,13 @@ class Instrument:
 def parse_root(symbol: str) -> str:
     """Return the product root for a futures ticker.
 
-    ``"ESM6" -> "ES"``, ``"MNQZ26" -> "MNQ"``. A plain root (``"ES"``) or a
-    non-futures symbol is returned unchanged / uppercased.
+    ``"ESM6" -> "ES"``, ``"MNQZ26" -> "MNQ"``, ``"ES.c.0" -> "ES"`` (Databento
+    continuous). A plain root (``"ES"``) or a non-futures symbol is returned
+    unchanged / uppercased.
     """
+    c = CONTINUOUS_RE.match(symbol)
+    if c:
+        return c.group(1)
     m = _CONTRACT_RE.match(symbol.upper())
     return m.group(1) if m else symbol.upper()
 
@@ -139,7 +147,11 @@ def parse_root(symbol: str) -> str:
 def _looks_like_futures_contract(symbol: str) -> bool:
     """True when *symbol* is an unambiguous contract-month code (e.g. ``ESM6``)
     whose root is a known futures product. Bare roots like ``"SI"`` (also a real
-    equity ticker) are NOT auto-classified — they must be opted in via config."""
+    equity ticker) are NOT auto-classified — they must be opted in via config.
+    A Databento continuous symbol (``ES.c.0``) of a known root also qualifies."""
+    c = CONTINUOUS_RE.match(symbol)
+    if c:
+        return c.group(1) in FUTURES_POINT_VALUES
     m = _CONTRACT_RE.match(symbol.upper())
     return bool(m and m.group(1) in FUTURES_POINT_VALUES)
 

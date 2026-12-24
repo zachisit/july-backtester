@@ -4,6 +4,10 @@ Dates are GitHub release dates; v1.6.1 and v1.7.0, which have tags but no GitHub
 
 ## [Unreleased]
 
+### Features
+
+- **Databento data provider** (`data_provider: "databento"`, #609). Covers US equities (`EQUS.SUMMARY` daily, `XNAS.ITCH` intraday) and CME futures (`GLBX.MDP3`, continuous `ES.c.0` or contract months). Bars are **unadjusted**, so a run with the default `price_adjustment: "total_return"` stops at startup until you set `"none"`. Official daily stock bars start **2024-07-02**; earlier start dates are moved forward with a warning. Index tickers (VIX, TNX) aren't available and return no data. Every request is priced first, and `databento_max_cost_usd` (default $5) caps the run's total spend; a run that would exceed it stops with exit code 1. Futures roots the engine has no contract spec (point value and tick size) for stop the run with instructions instead of being sized and filled wrongly. Daily futures bars merge the short Sunday-evening session into Monday, and a contract code that covers two contracts ten years apart stops the run. Results are cached for 24h. Needs `DATABENTO_API_KEY` and `pip install databento`. Set it up with `python main.py --init` (now offers Databento), `examples/configs/config_databento.py`, or `--provider databento --set price_adjustment=none`; see the README's Databento section. No existing provider's behaviour changes.
+
 ### Fixes
 
 - **An equity short's `InitialRisk` includes the entry's market impact.** **Results-changing** for equity shorts with a stop when `volume_impact_coeff > 0`: their `InitialRisk` and `RMultiple`, and the expectancy and SQN built from them. The impact lowers the short's fill, which puts it further from the stop, but the risk was still measured from the fill before impact, so R-multiples came out too large in both directions. It is now `stop − recorded fill`, as on longs and futures shorts. Fills, sizes and P&L are unchanged, and so are default runs (`volume_impact_coeff` 0.0).

@@ -268,6 +268,10 @@ def normalize_ticker(symbol: str, provider: str) -> str:
         if symbol.upper().startswith("I:"):
             return symbol[2:]
         return symbol
+    # Databento serves no index data; keep the spelling so the service can
+    # recognise the index and decline it with one clear warning (#609).
+    if provider == "databento":
+        return symbol
     canonical_name, original_format = _extract_canonical_name(symbol)
 
     # Not an index — equity ticker, pass through unchanged
