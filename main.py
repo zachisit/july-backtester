@@ -57,6 +57,17 @@ def _dependency_warning_for_failed_fetch(symbol: str, dependencies: dict) -> str
     )
 
 
+def _is_provider_refusal(exc: BaseException) -> bool:
+    """True for a provider refusal the user must fix (Databento cost cap, price basis, symbol).
+
+    Imported lazily so non-Databento runs never load the Databento service.
+    """
+    if not str(CONFIG.get("data_provider", "")).lower() == "databento":
+        return False
+    from services.databento_service import DatabentoRefusal
+    return isinstance(exc, DatabentoRefusal)
+
+
 def _comparison_fetch_symbol(symbol: str, provider: str) -> str:
     """The spelling main.py passes to the fetcher for a comparison/dependency symbol.
 
@@ -225,12 +236,28 @@ def _build_intrabar_data(portfolio_data, config):
     tf = config.get("intrabar_timeframe", "MIN")
     mult = config.get("intrabar_multiplier", 1)
     intra_cfg = {**config, "timeframe": tf, "timeframe_multiplier": mult}
+    sub_starts = {}   # symbols whose sub-bars start on another day than start_date
+    if (str(config.get("data_provider", "")).lower() == "databento"
+            and str(config.get("timeframe", "D")).upper() == "D"):
+        # Its daily futures bars count Sunday evening as Monday, so the sub-bars must too.
+        from services.databento_service import SUNDAY_AS_MONDAY, is_futures_symbol
+        intra_cfg[SUNDAY_AS_MONDAY] = True
+        # Daily bars reach back over the warm-up, so a Monday start_date's daily bar
+        # holds Sunday evening. Fetch that evening's sub-bars as well.
+        if (int(config.get("pit_warmup_days", 0) or 0) > 0
+                and pd.Timestamp(config["start_date"]).dayofweek == 0):
+            sunday = (pd.Timestamp(config["start_date"]) - pd.Timedelta(days=1)).strftime("%Y-%m-%d")
+            sub_starts = {s: sunday for s in portfolio_data if is_futures_symbol(s, config)}
     fetcher = get_data_service()
     out = {}
     for symbol in portfolio_data:
         try:
-            idf = fetcher(symbol, config["start_date"], config["end_date"], intra_cfg)
+            idf = fetcher(symbol, sub_starts.get(symbol, config["start_date"]),
+                          config["end_date"], intra_cfg)
         except Exception as e:
+            if _is_provider_refusal(e):
+                logger.error(f"FATAL: data provider refused intrabar data for '{symbol}': {e}")
+                sys.exit(1)
             logger.warning(f"  -> intrabar fetch failed for '{symbol}': {e}")
             idf = None
         if idf is not None and not idf.empty:
@@ -843,6 +870,16 @@ def main():
                 "  Or set it as a system environment variable.\n"
             )
             sys.exit(1)
+
+    if CONFIG.get("data_provider", "polygon").lower() == "databento":
+        _db_key_name = CONFIG.get("databento_api_secret_name", "DATABENTO_API_KEY")
+        if not os.environ.get(_db_key_name):
+            print(
+                f"\n[ERROR] {_db_key_name} is not set.\n"
+                f"  Add your key to .env in the project root: {_db_key_name}=your_key_here\n"
+                "  Or set it as a system environment variable.\n"
+            )
+            sys.exit(1)
     # --- END S1 ---
 
     # --- S2: CONFIG VALIDATION ---
@@ -882,6 +919,15 @@ def main():
     # identity_safe_loading / parquet_delisting_dates must be real booleans:
     # "false" is truthy and would switch the mode on (PR #574 audit #10).
     errors.extend(f"  - {e}" for e in validate_boolean_flags(CONFIG))
+    # Databento serves only as-traded equity bars (#609). Without this the
+    # service refused at fetch time, the run logged FATAL and still exited 0.
+    if (str(CONFIG.get("data_provider", "polygon")).lower() == "databento"
+            and CONFIG.get("price_adjustment", "total_return") != "none"):
+        errors.append(
+            f"  - data_provider 'databento' serves unadjusted prices, but price_adjustment is "
+            f"'{CONFIG.get('price_adjustment', 'total_return')}'. Set price_adjustment = \"none\" "
+            f"(no effect on futures; split days show as price jumps on equities), "
+            f"or add --set price_adjustment=none on the command line.")
 
 
     if errors:
@@ -967,6 +1013,12 @@ def main():
             # Expected, user-actionable refusals (bad portfolio_* value, data that
             # cannot fund the ledger). Engine invariant failures still raise.
             logger.error(f"Target-weight run refused: {_tw_err}")
+            print(f"\n[ERROR] {_tw_err}\n")
+            sys.exit(1)
+        except Exception as _tw_err:
+            if not _is_provider_refusal(_tw_err):
+                raise
+            logger.error(f"FATAL: data provider refused the target-weight run: {_tw_err}")
             print(f"\n[ERROR] {_tw_err}\n")
             sys.exit(1)
         logger.info(f"Run complete in {time.monotonic() - start_time:.1f}s: {run_base_dir}")
@@ -1115,6 +1167,8 @@ def main():
                 logger.warning(f"Benchmark '{label}' (symbol: {symbol}) not available — skipping")
     except Exception as e:
         logger.error(f"FATAL: Could not fetch dependency data: {e}")
+        if _is_provider_refusal(e):
+            sys.exit(1)   # a refusal the user must fix is a failed run, not exit 0 (#609)
         return
 
     # --- STRATEGY EXTRA SYMBOLS (#569) ---
@@ -1125,8 +1179,14 @@ def main():
     extra_symbol_dfs = {}
     if _extra_requests:
         _dep_fetched = {s: comparison_dfs[s] for s in _dependency_symbols if s in comparison_dfs}
-        extra_symbol_dfs, _extra_failed = fetch_extra_symbols(
-            _extra_requests, CONFIG, data_fetcher, already_fetched=_dep_fetched)
+        try:
+            extra_symbol_dfs, _extra_failed = fetch_extra_symbols(
+                _extra_requests, CONFIG, data_fetcher, already_fetched=_dep_fetched)
+        except Exception as _extra_err:
+            if not _is_provider_refusal(_extra_err):
+                raise
+            logger.error(f"FATAL: data provider refused an extra symbol: {_extra_err}")
+            sys.exit(1)
         for _sname, _extras in _extra_requests.items():
             logger.info(f"Extra symbols for '{_sname}': "
                         + ", ".join(f"{k}_df <- {v}" for k, v in _extras.items()))
@@ -1315,7 +1375,13 @@ def main():
         _kept_short_lived = []
         portfolio_data = {}
         for symbol in tqdm(symbols, desc="  -> Fetching & Preparing Data", unit=" symbols"):
-            df = data_fetcher(symbol, _fetch_start, CONFIG["end_date"], CONFIG)
+            try:
+                df = data_fetcher(symbol, _fetch_start, CONFIG["end_date"], CONFIG)
+            except Exception as _fetch_err:
+                if not _is_provider_refusal(_fetch_err):
+                    raise
+                logger.error(f"FATAL: data provider refused '{symbol}': {_fetch_err}")
+                sys.exit(1)
             if df is None:
                 _fetch_failures.append({"portfolio": portfolio_name, "symbol": symbol,
                                         "reason": "fetch_returned_none"})

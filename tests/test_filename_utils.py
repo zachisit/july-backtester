@@ -880,7 +880,8 @@ class TestProviderEntryPointsReturnLegacyNamedData:
             os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
             "services", "__init__.py"), encoding="utf-8").read()
         branches = set(re.findall(r'provider == "(\w+)"', src))
-        network = {"polygon", "norgate", "yahoo"}
+        # databento: remote HTTP API; its cache files go through helpers/caching (#609).
+        network = {"polygon", "norgate", "yahoo", "databento"}
         local = branches - network
         assert local == set(self.LOCAL_FILE_PROVIDERS), (
             f"get_data_service's local-file branches changed: {sorted(local)}.\n"
