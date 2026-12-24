@@ -932,7 +932,7 @@ Every strategy x stop x portfolio task yields a result; none silently vanish (#4
 - **`regime_gate(data, rebalance_date) -> bool`**: `False` liquidates the book to cash for that rebalance.
 - **`entry_gate(data, rebalance_date) -> bool` (#515/#517)**: same contract, called with the signal date. `False` = sells run as normal, held names keep the target weights they would have had un-gated (withheld slots stay in cash, not re-spread), no new names are bought, drift top-ups are blocked, over-weight trims still run. `regime_gate=False` takes precedence. Only a real bool (`bool` / `numpy.bool_`) is a verdict: anything else, or an exception, logs a warning, fails open and is counted in `entry_gate_errors`. Only with a gate supplied does the result carry `entry_gate_closed_rebalances`, `entry_gate_blocked_entries` and `entry_gate_errors`; `entry_gate=None` is byte-for-byte unchanged, result keys included.
 - Missing quotes: a `pd.NA` / `None` Open or Close behaves like a float NaN (#532).
-- Full contract: the `run_rotation` docstring. Tests: `tests/test_rotation*.py`.
+- Full contract: the `run_rotation` docstring. Tests: `tests/test_rotation*.py`. Custom decision dates belong in `rotation.rebalance_schedule=[dates]`; replacing `rotation.build_rebalance_dates` with a two-argument callable still runs but is deprecated (#622).
 
 ## Target-Weight Portfolio Strategies (#487)
 
