@@ -154,7 +154,7 @@ def build_parser() -> argparse.ArgumentParser:
     # ---- DATA ----
     parser.add_argument(
         "--provider", dest="data_provider", metavar="PROVIDER",
-        help="Data source: norgate | yahoo | polygon | csv | parquet",
+        help="Data source: norgate | yahoo | polygon | csv | parquet | databento",
     )
     parser.add_argument(
         "--csv-dir", dest="csv_data_dir", metavar="PATH",
@@ -431,7 +431,7 @@ _SECTIONS: list[tuple[str, str, list[dict]]] = [
             "flag": "--provider <str>",
             "config_key": "data_provider",
             "desc": "Which data source to use.",
-            "options": "norgate | yahoo | polygon | csv | parquet",
+            "options": "norgate | yahoo | polygon | csv | parquet | databento",
             "example": "python main.py --provider yahoo",
         },
         {

@@ -40,8 +40,14 @@ def get_data_service():
             original_fetcher = get_price_data
         except ImportError:
             raise ImportError("Configuration Error: data_provider is 'csv', but csv_service.py could not be imported.")
+    elif provider == "databento":
+        # The Databento service caches itself under provider-prefixed keys and
+        # cost-checks every miss; wrapping it here would add a second cache under
+        # generic keys that can collide with another provider's. Return it as is.
+        from .databento_service import get_price_data
+        return get_price_data
     else:
-        raise ValueError(f"Unsupported data_provider in config: '{provider}'. Valid options: 'polygon', 'norgate', 'yahoo', 'csv', 'parquet'.")
+        raise ValueError(f"Unsupported data_provider in config: '{provider}'. Valid options: 'polygon', 'norgate', 'yahoo', 'csv', 'parquet', 'databento'.")
 
     # --- Step 2: Define a new function that wraps the original fetcher with caching logic ---
     def cached_fetcher(symbol, start_date, end_date, config):
