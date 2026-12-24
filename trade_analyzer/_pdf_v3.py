@@ -404,10 +404,11 @@ def build_v3_page2(meta: dict, M: dict, series: dict) -> plt.Figure:
     _plot_equity(ax, daily_equity, initial_equity, oos_date=None)
     _finish(ax, "Equity Curve (Net)")
 
-    # Row 0 col 1: In-sample vs Live (OOS shaded)
+    # Row 0 col 1: In-sample vs out-of-sample (OOS shaded). Both parts are backtest; the
+    # report has no live trading to show.
     ax = fig.add_subplot(gs[0, 1])
     _plot_equity(ax, daily_equity, initial_equity, oos_date=oos_date)
-    _finish(ax, "Equity — In-Sample vs Live")
+    _finish(ax, "Equity — In-Sample vs Out-of-Sample")
 
     # Row 1 col 0: Drawdown ($)
     ax = fig.add_subplot(gs[1, 0])
@@ -478,7 +479,7 @@ def _plot_equity(ax, daily_equity, initial_equity, oos_date=None):
             if eq.index.min() < split < eq.index.max():
                 ax.axvspan(split, eq.index.max(), color=T["neutral"], alpha=0.10)
                 ax.axvline(split, color=T["neutral"], linestyle="--", linewidth=0.8)
-                ax.text(split, ax.get_ylim()[1], " Live", ha="left", va="top",
+                ax.text(split, ax.get_ylim()[1], " OOS (backtest)", ha="left", va="top",
                         fontsize=6.5, color=T["text_muted"])
         except Exception:
             pass
