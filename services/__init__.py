@@ -18,6 +18,7 @@ def get_data_service():
         "yahoo"   — Yahoo Finance via yfinance
         "csv"     — Local CSV files (see config["csv_data_dir"])
         "parquet" — Local Parquet files (see config["parquet_data_dir"])
+        "databento" — Databento historical API (unadjusted bars; see #609)
     """
     provider = CONFIG.get("data_provider", "polygon").lower()
 
@@ -58,6 +59,11 @@ def get_data_service():
         from .parquet_service import get_price_data as _fetcher
         return _fetcher
 
+    if provider == "databento":
+        logger.info("Using Databento data service.")
+        from .databento_service import get_price_data as _fetcher
+        return _fetcher
+
     if provider == "merged":
         logger.info("Using unified merged market-data service.")
         from src.data.unified_market_data_provider import get_price_data as _fetcher
@@ -65,7 +71,7 @@ def get_data_service():
 
     raise ValueError(
         f"Unsupported data_provider '{provider}'. "
-        f"Valid options: 'polygon', 'norgate', 'yahoo', 'csv', 'parquet', 'merged'."
+        f"Valid options: 'polygon', 'norgate', 'yahoo', 'csv', 'parquet', 'databento', 'merged'."
     )
 
 def get_previous_close_service():

@@ -125,6 +125,14 @@ def collect_extra_symbol_requests(strategies: dict) -> dict[str, dict[str, str]]
     return out
 
 
+def _is_provider_refusal(exc: BaseException, provider: str) -> bool:
+    """A Databento refusal the user must fix, which must not be swallowed as a failed symbol."""
+    if str(provider).lower() != "databento":
+        return False
+    from services.databento_service import DatabentoRefusal
+    return isinstance(exc, DatabentoRefusal)
+
+
 def fetch_spelling(symbol: str, provider: str) -> str:
     """The spelling passed to the fetcher for a comparison / dependency / extra symbol.
 
@@ -179,7 +187,9 @@ def fetch_extra_symbols(requests: dict, config: dict, fetcher: Callable,
             continue
         try:
             df = fetcher(fetch_spelling(sym, provider), start, config.get("end_date"), config)
-        except Exception:  # a broken symbol must not abort the run; reported as failed
+        except Exception as exc:  # a broken symbol must not abort the run; reported as failed
+            if _is_provider_refusal(exc, provider):
+                raise  # cost cap / price basis / symbol spec: the user must fix it (#609)
             df = None
         if df is not None and not df.empty:
             dfs[sym] = df
