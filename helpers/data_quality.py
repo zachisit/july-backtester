@@ -342,9 +342,10 @@ def validate_ohlcv(df: pd.DataFrame, symbol: str, timeframe: str = "D",
     if "Close" in named.columns:
         # Sorted, because a return is a property of the DATA and not of row
         # order. On a newest-first frame (the loaders sort, but callers can
-        # pass any frame) pct_change reads every move backwards: a +10,000% jump prints as -99%, which still
-        # trips the 20% threshold but reads as 0 decades and escapes the
-        # magnitude escalation entirely. Same defect CHECK 8 was fixed for.
+        # pass any frame) pct_change reads every move backwards: a +10,000%
+        # jump prints as -99%, which still trips the 20% threshold but reads
+        # as 0 decades and escapes the magnitude escalation entirely. Same
+        # defect CHECK 8 was fixed for.
         close = named["Close"]
         if isinstance(close.index, pd.DatetimeIndex):
             close = close.sort_index()

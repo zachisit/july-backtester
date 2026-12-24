@@ -278,6 +278,7 @@ class TestGetPriceData:
         cfg = {"parquet_data_dir": str(tmp_path)}
         oldest_first = get_price_data("OLD", "2023-01-01", "2023-12-31", cfg)
         newest_first = get_price_data("NEW", "2023-01-01", "2023-12-31", cfg)
+        assert newest_first.index.is_monotonic_increasing
         pd.testing.assert_frame_equal(newest_first, oldest_first)
 
     def test_out_of_range_returns_none(self, tmp_path):
