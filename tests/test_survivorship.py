@@ -768,13 +768,16 @@ class TestDelistingInLoop431:
         assert res["portfolio_timeline"].iloc[-1] == pytest.approx(
             100000.0 + sum(x["Profit"] for x in res["trade_log"]))
 
-    def _excursion_scenario(self, assumption, signal):
-        """Entry at 100 on day 0; Low 80 on day 2, High 120 on day 3; delists day 5."""
+    def _excursion_scenario(self, assumption, signal, low=80.0, high=120.0):
+        """Entry at 100 on day 0; `low` on day 2, `high` on day 3; delists day 5.
+        Day 7 trades far outside that range and must not count."""
         dates = pd.bdate_range("2024-01-01", periods=15)
         a = pd.DataFrame({"Open": 100.0, "High": 101.0, "Low": 99.0,
                           "Close": 100.0, "Volume": 1e6}, index=dates[:8])
-        a.iloc[2, a.columns.get_loc("Low")] = 80.0
-        a.iloc[3, a.columns.get_loc("High")] = 120.0
+        a.iloc[2, a.columns.get_loc("Low")] = low
+        a.iloc[3, a.columns.get_loc("High")] = high
+        a.iloc[7, a.columns.get_loc("Low")] = 10.0
+        a.iloc[7, a.columns.get_loc("High")] = 500.0
         sa = pd.Series(0, index=a.index); sa.iloc[0] = signal
         cfg = self._helper._patched_cfg(delisting_price_assumption=assumption)
         res = self._run(cfg, {"A": a}, {"A": sa}, {"A": str(dates[5].date())})
@@ -792,6 +795,10 @@ class TestDelistingInLoop431:
         assert t["MFE_pct"] == pytest.approx(0.20)
 
     def test_delisting_exit_records_mae_mfe_short(self):
-        t = self._excursion_scenario("last_close", -2)
-        assert t["MFE_pct"] == pytest.approx(0.20)
-        assert t["MAE_pct"] == pytest.approx(0.20)
+        # Uneven bars, so swapping the short MAE and MFE formulas shows up.
+        t = self._excursion_scenario("last_close", -2, low=90.0, high=130.0)
+        assert t["MAE_pct"] == pytest.approx(0.30)
+        assert t["MFE_pct"] == pytest.approx(0.10)
+        t = self._excursion_scenario("zero", -2, low=90.0, high=130.0)
+        assert t["MAE_pct"] == pytest.approx(0.30)
+        assert t["MFE_pct"] == pytest.approx(1.0)
