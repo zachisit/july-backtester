@@ -8,6 +8,12 @@ Dates are GitHub release dates; v1.6.1 and v1.7.0, which have tags but no GitHub
 
 - **Databento data provider** (`data_provider: "databento"`, #609). Covers US equities (`EQUS.SUMMARY` daily, `XNAS.ITCH` intraday) and CME futures (`GLBX.MDP3`, continuous `ES.c.0` or contract months). Bars are **unadjusted**, so a run with the default `price_adjustment: "total_return"` stops at startup until you set `"none"`. Official daily stock bars start **2024-07-02**; earlier start dates are moved forward with a warning. Index tickers (VIX, TNX) aren't available and return no data. Every request is priced first, and `databento_max_cost_usd` (default $5) caps the run's total spend; a run that would exceed it stops with exit code 1. Futures roots the engine has no contract spec (point value and tick size) for stop the run with instructions instead of being sized and filled wrongly. Daily futures bars merge the short Sunday-evening session into Monday, and a contract code that covers two contracts ten years apart stops the run. Results are cached for 24h. Needs `DATABENTO_API_KEY` and `pip install databento`. Set it up with `python main.py --init` (now offers Databento), `examples/configs/config_databento.py`, or `--provider databento --set price_adjustment=none`; see the README's Databento section. No existing provider's behaviour changes.
 
+### Fixes
+
+- **Newest-first CSV and Parquet files are no longer backtested backwards.** **Results-changing for `data_provider = "csv"` or `"parquet"`** with files that aren't in date order, which includes Nasdaq.com exports. The loaders kept the file's row order and the engine reads rows in that order, so signals and P&L were computed on reversed prices. Both loaders now sort by date; files already in date order load the same as before.
+  - **Size:** the same synthetic AAPL prices, SMA Crossover (20d/50d), 2015 to 2024: +8.05% oldest-first and -0.59% newest-first before, +8.05% for both now.
+  - **Tests:** `tests/test_csv_service.py`, `tests/test_parquet_service.py`.
+
 ## [1.19.0] — 2026-12-21
 
 Full release notes: [v1.19.0](docs/releases/v1.19.0.md). Covers everything merged since [v1.18.0](docs/releases/v1.18.0.md).

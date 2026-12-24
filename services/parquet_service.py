@@ -504,6 +504,9 @@ def get_price_data(symbol: str, start_date: str, end_date: str | date | None, co
     if df is None:
         return None
 
+    # The engine reads rows in file order.
+    df = df.sort_index(kind="stable")
+
     # Ensure numeric types
     for col in _CANONICAL_COLS:
         df[col] = pd.to_numeric(df[col], errors="coerce")
