@@ -328,15 +328,20 @@ def _frame_digest(df: pd.DataFrame) -> str:
     return hashlib.sha256(payload).hexdigest()
 
 
+def _fetch_start(config: dict) -> str:
+    """Return the first calendar day requested for target-weight warm-up history."""
+    start = pd.Timestamp(config["start_date"])
+    warmup = int(config.get("pit_warmup_days", 400) or 0)
+    return (start - pd.Timedelta(days=max(warmup, 60))).strftime("%Y-%m-%d")
+
+
 def fetch_inputs(entry: dict, config: dict, fetcher) -> tuple[dict, dict]:
     """Fetch every product, signal input and the benchmark, with warm-up history.
 
     Returns ``(data, provenance)``. ``data`` is keyed by product ticker for
     products and the benchmark, and by role for signal inputs.
     """
-    start = pd.Timestamp(config["start_date"])
-    warmup = int(config.get("pit_warmup_days", 400) or 0)
-    fetch_start = (start - pd.Timedelta(days=max(warmup, 60))).strftime("%Y-%m-%d")
+    fetch_start = _fetch_start(config)
     end = config.get("end_date") or datetime.now().strftime("%Y-%m-%d")
     requests = _requests(entry, config)
     data, provenance, fetched = {}, {}, {}
@@ -356,12 +361,14 @@ def fetch_inputs(entry: dict, config: dict, fetcher) -> tuple[dict, dict]:
 
 
 def build_sessions(data: dict, products: list, cash_symbol: str, benchmark: str | None,
-                   start: str, end: str | None, signal_roles=()) -> pd.DatetimeIndex:
+                   start: str, end: str | None, signal_roles=(), *,
+                   fetch_start: str | None = None) -> pd.DatetimeIndex:
     """Evaluation sessions: every bar of any product or the benchmark in [start, end].
 
     Every product (including the cash sleeve) and the benchmark must trade on
     every session with positive Open/Close, and every signal input must have a
-    bar on every session and history before the first one. A product that
+    finite Close on every session and continuous warm-up history from its
+    first available bar within the requested range. A product that
     starts after the first session, or ends before the last, refuses the run:
     no pre-inception history is synthesised and the window is never silently
     shortened.
@@ -403,12 +410,20 @@ def build_sessions(data: dict, products: list, cash_symbol: str, benchmark: str 
             problems.append(f"signal input {role!r} starts {df.index.min().date()}, with no history "
                             f"before the first session {sessions[0].date()} (provider history cap?)")
             continue
-        missing = sessions.difference(df.index)
+        first = df.index.min()
+        if fetch_start is not None:
+            first = max(first, pd.Timestamp(fetch_start))
+        warmup = twp.xnys_sessions(first, sessions[0] - pd.Timedelta(days=1))
+        required = warmup.append(sessions)
+        missing = required.difference(df.index)
         if len(missing):
             problems.append(f"signal input {role!r} is missing {len(missing)} session(s), e.g. "
                             f"{[str(d.date()) for d in missing[:5]]}")
-        elif not np.isfinite(df.loc[sessions, "Close"].to_numpy(dtype=float)).all():
-            problems.append(f"signal input {role!r} has a missing Close on a session")
+            continue
+        invalid = required[~np.isfinite(df.loc[required, "Close"].to_numpy(dtype=float))]
+        if len(invalid):
+            problems.append(f"signal input {role!r} has a missing Close on a session, e.g. "
+                            f"{[str(d.date()) for d in invalid[:5]]}")
     if problems:
         raise PortfolioDataError("Target-weight run refused; the data cannot support a funded "
                                  "multi-asset ledger:\n  - " + "\n  - ".join(problems))
@@ -478,7 +493,7 @@ def run_target_weight_backtest(config: dict, run_dir: str, run_id: str, fetcher)
     data, provenance = fetch_inputs(entry, config, fetcher)
     sessions = build_sessions(data, products, cash_symbol, bench,
                               config["start_date"], config.get("end_date"),
-                              signal_roles=list(entry["signal_symbols"]))
+                              signal_roles=list(entry["signal_symbols"]), fetch_start=_fetch_start(config))
     signals = compute_targets(entry, data, sessions)
     opens = pd.DataFrame({s: data[s]["Open"].reindex(sessions) for s in products})
     closes = pd.DataFrame({s: data[s]["Close"].reindex(sessions) for s in products})

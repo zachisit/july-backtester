@@ -573,6 +573,27 @@ class TestReviewRegressions:
         uni["I:VIX3M"] = uni["I:VIX3M"].drop(uni["I:VIX3M"].index[250])
         self._refused(uni, "signal input 'vix3m' is missing 1 session")
 
+    @pytest.mark.parametrize("gap", ["bar", "close"])
+    def test_signal_input_warmup_gap_refused(self, tmp_path, gap):
+        from helpers import target_weight_runner as runner
+
+        _ensure_plugin_registered()
+        uni = synthetic_universe()
+        if gap == "bar":
+            uni["I:VIX3M"] = uni["I:VIX3M"].drop(pd.Timestamp("2020-06-10"))
+        else:
+            uni["I:VIX3M"].loc["2020-06-10", "Close"] = np.nan
+        with pytest.raises(runner.PortfolioDataError, match="signal input 'vix3m'.*2020-06-10"):
+            runner.run_target_weight_backtest(_config(), str(tmp_path), "gap", _fetcher(uni))
+
+    def test_signal_input_can_start_during_warmup(self, tmp_path):
+        from helpers.target_weight_runner import run_target_weight_backtest
+
+        _ensure_plugin_registered()
+        uni = synthetic_universe()
+        uni["I:VIX3M"] = uni["I:VIX3M"].loc["2020-03-02":]
+        run_target_weight_backtest(_config(), str(tmp_path), "late", _fetcher(uni))
+
     def test_intraday_timeframe_refused(self):
         self._refused(synthetic_universe(), "daily bars only", timeframe="H")
 
