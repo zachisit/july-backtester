@@ -178,6 +178,38 @@ class TestHelpers:
         out = rotation._normalise_ranking({"A": 0.1, "B": 0.9, "C": 0.5})
         assert out == ["B", "C", "A"]
 
+    @pytest.mark.parametrize("missing", [float("nan"), pd.NA, None])
+    @pytest.mark.parametrize("as_series", [False, True])
+    def test_normalise_ranking_drops_missing_scores(self, missing, as_series):
+        raw = {"A": 0.10, "GAP": missing, "B": 0.50, "C": 0.30}
+        if as_series:
+            raw = pd.Series(raw, dtype=object)
+        assert rotation._normalise_ranking(raw) == ["B", "C", "A"]
+
+    @pytest.mark.parametrize("dtype", ["float64", "Float64"])
+    def test_missing_close_does_not_scramble_picks(self, dtype, caplog):
+        from custom_strategies.momentum_rotation_example import momentum_rotation_example
+
+        data = _linear_universe(n_days=100)
+        data["GAP"] = _make_df(100 + np.arange(100) * 0.1)
+        for df in data.values():
+            df["Close"] = df["Close"].astype(dtype)
+        signal_date = data["GAP"].index[42]
+        data["GAP"].loc[signal_date, "Close"] = np.nan if dtype == "float64" else pd.NA
+        # GAP sits between the leaders in the universe, where a NaN broke the sort.
+        data = {k: data[k] for k in ("MID", "GAP", "STRONG", "WEAK", "FLAT")}
+
+        res = rotation.run_rotation(
+            data, momentum_rotation_example, _base_config(), params={"lookback": 20}
+        )
+
+        assert {t["Symbol"] for t in res["trade_log"]} == {"STRONG", "MID"}
+
+    def test_missing_score_is_logged(self, caplog):
+        with caplog.at_level("WARNING"):
+            rotation._normalise_ranking({"A": 0.1, "GAP": float("nan")})
+        assert "GAP" in caplog.text
+
     def test_normalise_ranking_list_passthrough(self):
         assert rotation._normalise_ranking(["X", "Y"]) == ["X", "Y"]
 

@@ -16,6 +16,8 @@ helpers.rotation.run_rotation / the rotation config. Existing runs are unaffecte
 
 from __future__ import annotations
 
+import pandas as pd
+
 from helpers.registry import register_rotation
 from helpers.timeframe_utils import get_bars_for_period
 from config import CONFIG
@@ -44,7 +46,8 @@ def momentum_rotation_example(data, rebalance_date, lookback=90, **kwargs):
     -------
     dict[str, float]
         ``{symbol: momentum_score}`` — higher is stronger. Symbols without enough
-        history at ``rebalance_date`` are omitted (never selected).
+        history at ``rebalance_date``, or with a missing close at either end of
+        the window, are omitted (never selected).
     """
     scores: dict[str, float] = {}
     for sym, df in data.items():
@@ -56,6 +59,6 @@ def momentum_rotation_example(data, rebalance_date, lookback=90, **kwargs):
         closes = window["Close"]
         past = closes.iloc[-lookback - 1]
         now = closes.iloc[-1]
-        if past and past > 0:
+        if pd.notna(past) and pd.notna(now) and past > 0:
             scores[sym] = float(now / past - 1.0)
     return scores
