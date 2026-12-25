@@ -328,23 +328,30 @@ def default_cache_path(data_dir: str) -> str:
 _FINGERPRINT_KEY = b"corpus_fingerprint"
 
 
-def corpus_fingerprint(data_dir: str) -> str:
-    """``"<files>:<total bytes>:<newest mtime ns>"`` over the corpus's parquet files.
+def span_cache_path(config: dict | None, data_dir: str) -> str | None:
+    """``universe_span_cache``: a path, ``False`` for no cache, unset or ``True`` for the default."""
+    cache = (config or {}).get("universe_span_cache")
+    if cache is False:
+        return None
+    return default_cache_path(data_dir) if cache in (None, True, "") else cache
 
-    Cheap (one ``scandir``, ~0.1s for 37k files) and changes whenever the corpus
-    does: a sync rewrites changed files with the source's modification time, a new
-    listing or a retired rename changes the count, and any rewrite changes size or
-    mtime.
+
+def corpus_fingerprint(data_dir: str) -> str:
+    """Hash of every parquet file's name, size and modification time.
+
+    One ``scandir``, no file is opened. The names matter: renaming ``BBB`` to
+    ``BBB-200812`` on delisting leaves the count, the sizes and the times as they
+    were, and a stale index would drop the security from the universe.
     """
-    n = size = newest = 0
+    import hashlib
+
+    digest = hashlib.sha1()
     with os.scandir(data_dir) as entries:
-        for e in entries:
+        for e in sorted(entries, key=lambda e: e.name):
             if e.name.endswith(".parquet"):
                 st = e.stat()
-                n += 1
-                size += st.st_size
-                newest = max(newest, st.st_mtime_ns)
-    return f"{n}:{size}:{newest}"
+                digest.update(os.fsencode(e.name) + f":{st.st_size}:{st.st_mtime_ns}\n".encode())
+    return digest.hexdigest()
 
 
 def _cached_fingerprint(cache_path: str) -> str | None:
@@ -414,11 +421,15 @@ def build_span_index(data_dir: str, cache_path: str | None = None,
         import pyarrow as pa
         import pyarrow.parquet as pq
 
-        os.makedirs(os.path.dirname(os.path.abspath(cache_path)), exist_ok=True)
         table = pa.Table.from_pandas(idx)
         meta = dict(table.schema.metadata or {})
         meta[_FINGERPRINT_KEY] = (fingerprint or "").encode()
-        pq.write_table(table.replace_schema_metadata(meta), cache_path)
+        # The default sits next to the corpus, which may be a read-only mount.
+        try:
+            os.makedirs(os.path.dirname(os.path.abspath(cache_path)), exist_ok=True)
+            pq.write_table(table.replace_schema_metadata(meta), cache_path)
+        except OSError as exc:
+            logger.warning("Could not write span index cache %s: %s", cache_path, exc)
     return idx
 
 
@@ -770,7 +781,7 @@ def resolve_universe(as_of, config: dict | None = None,
     unknown_split_history: list[str] = []
 
     if span_index is None:
-        span_index = build_span_index(data_dir, cache_path=default_cache_path(data_dir))
+        span_index = build_span_index(data_dir, cache_path=span_cache_path(config, data_dir))
 
     # --- Stage 0: drop non-investable series ($ indices, # breadth) ---------
     exclude_prefixes = config.get(
@@ -985,10 +996,8 @@ def build_rule_schedule(spec: str, start_date, end_date, config: dict | None = N
 
     # Build the span index once and reuse it: it is the expensive part, and
     # re-deriving it per re-base date would multiply the cost by len(dates).
-    span_index = build_span_index(
-        resolve_parquet_dir(merged),
-        merged.get("universe_span_cache"),
-    )
+    data_dir = resolve_parquet_dir(merged)
+    span_index = build_span_index(data_dir, span_cache_path(merged, data_dir))
 
     union: set[str] = set()
     schedule: list[tuple[str, frozenset]] = []
