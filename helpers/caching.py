@@ -18,7 +18,8 @@ CACHE_TTL_HOURS = 24
 
 os.makedirs(CACHE_DIR, exist_ok=True)
 
-def get_cached_data(symbol: str, start: str, end: str, timeframe: str, multiplier: int) -> pd.DataFrame | None:
+def get_cached_data(symbol: str, start: str, end: str, timeframe: str, multiplier: int,
+                    basis: str = "") -> pd.DataFrame | None:
     """Checks for and loads a DataFrame from a local Parquet cache."""
     # Sanitize the symbol for use in a filename
     end_date_str = datetime.now().strftime('%Y-%m-%d') if end == datetime.now().strftime('%Y-%m-%d') else end
@@ -29,10 +30,11 @@ def get_cached_data(symbol: str, start: str, end: str, timeframe: str, multiplie
     # exists, and re-fetches a delisted symbol on every run. Silent, and exactly
     # the survivorship-critical names.
     safe_symbol = _sanitize_filename(symbol)
-    filename = f"{safe_symbol}_{start}_{end_date_str}_{timeframe}_{multiplier}.parquet"
+    suffix = f"_{basis}" if basis else ""
+    filename = f"{safe_symbol}_{start}_{end_date_str}_{timeframe}_{multiplier}{suffix}.parquet"
     filepath = _resolve_existing(
         CACHE_DIR, symbol,
-        template=f"{{name}}_{start}_{end_date_str}_{timeframe}_{multiplier}.parquet",
+        template=f"{{name}}_{start}_{end_date_str}_{timeframe}_{multiplier}{suffix}.parquet",
     ) or os.path.join(CACHE_DIR, filename)
 
     if os.path.exists(filepath):
@@ -92,7 +94,8 @@ def get_cached_data(symbol: str, start: str, end: str, timeframe: str, multiplie
     logger.debug(f"  -> Cache MISS for '{symbol}'.")
     return None
 
-def set_cached_data(df: pd.DataFrame, symbol: str, start: str, end: str, timeframe: str, multiplier: int):
+def set_cached_data(df: pd.DataFrame, symbol: str, start: str, end: str, timeframe: str, multiplier: int,
+                    basis: str = ""):
     """Saves a DataFrame to the local Parquet cache."""
     # Sanitize the symbol for use in a filename
     safe_symbol = _sanitize_filename(symbol)
@@ -100,7 +103,8 @@ def set_cached_data(df: pd.DataFrame, symbol: str, start: str, end: str, timefra
     end_date_str = datetime.now().strftime('%Y-%m-%d') if end == datetime.now().strftime('%Y-%m-%d') else end
     
     # Use the sanitized symbol to create the filename
-    filename = f"{safe_symbol}_{start}_{end_date_str}_{timeframe}_{multiplier}.parquet"
+    suffix = f"_{basis}" if basis else ""
+    filename = f"{safe_symbol}_{start}_{end_date_str}_{timeframe}_{multiplier}{suffix}.parquet"
     filepath = os.path.join(CACHE_DIR, filename)
     try:
         df.to_parquet(filepath)

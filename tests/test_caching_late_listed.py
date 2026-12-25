@@ -141,3 +141,33 @@ class TestCachedFetcherWriteInvariants:
         out = fetcher("SPY", "2004-01-01", "2024-01-01", {"timeframe": "D", "timeframe_multiplier": 1})
         assert out is fetched
         assert writes["n"] == 1 and writes["df"] is fetched
+
+
+def test_adjusted_and_raw_runs_do_not_share_a_file(tmp_cache, monkeypatch):
+    """#558: a total_return run was served the bars of an unadjusted run."""
+    import orjson
+    import services.polygon_service as ps
+
+    asked = []
+
+    class _Page:
+        def __init__(self, close):
+            self.content = orjson.dumps({"status": "OK", "results": [
+                {"t": 1704171600000, "o": close, "h": close, "l": close, "c": close, "v": 1}]})
+
+        def raise_for_status(self):
+            pass
+
+    def fake_get(url, params=None):
+        asked.append(params["adjusted"])
+        return _Page(10 if params["adjusted"] == "true" else 100)
+
+    monkeypatch.setenv("POLYGON_API_KEY", "k")
+    monkeypatch.setattr(ps.SESSION, "get", fake_get)
+    args = ("AAA", "2024-01-01", "2024-01-10")
+    raw = ps.get_price_data(*args, {"price_adjustment": "none"})
+    adjusted = ps.get_price_data(*args, {"price_adjustment": "total_return"})
+    again = ps.get_price_data(*args, {"price_adjustment": "none"})
+
+    assert asked == ["false", "true"]  # the third call is a cache hit
+    assert [f["Close"].iloc[0] for f in (raw, adjusted, again)] == [100, 10, 100]
