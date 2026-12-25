@@ -547,10 +547,10 @@ def test_get_price_data_records_the_basis_of_a_cache_hit(cache_dir, monkeypatch,
     from helpers import caching
     df = pd.DataFrame({"Open": [1.0], "High": [1.0], "Low": [1.0], "Close": [1.0], "Volume": [1.0]},
                       index=pd.DatetimeIndex(["2024-01-02"], tz="UTC", name="Datetime"))
-    caching.set_cached_data(df, "AAA", "2024-01-01", "2024-01-10", "day", 1)
-    path = os.path.join(str(cache_dir), "AAA_2024-01-01_2024-01-10_day_1.parquet")
     old = time.time() - 20 * 3600
-    os.utime(path, (old, old))
+    for key in ("tr", "raw"):
+        caching.set_cached_data(df, "AAA", "2024-01-01", "2024-01-10", "day", 1, key)
+        os.utime(os.path.join(str(cache_dir), f"AAA_2024-01-01_2024-01-10_day_1_{key}.parquet"), (old, old))
     monkeypatch.setattr(poly.SESSION, "get", lambda *a, **k: pytest.fail("cache hit expected"))
     poly.get_price_data("AAA", "2024-01-01", "2024-01-10", _price_cfg())
     assert poly.price_basis_day("AAA") == poly._ny_day(old)
@@ -662,8 +662,8 @@ def test_an_index_cache_hit_records_no_basis_and_attrs_are_not_kept(cache_dir, m
     from helpers import caching
     df = pd.DataFrame({"Open": [1.0], "High": [1.0], "Low": [1.0], "Close": [1.0], "Volume": [1.0]},
                       index=pd.DatetimeIndex(["2024-01-02"], tz="UTC", name="Datetime"))
-    for sym in ("I:VIX", "AAA"):
-        caching.set_cached_data(df, sym, "2024-01-01", "2024-01-10", "day", 1)
+    for sym, key in (("I:VIX", "raw"), ("AAA", "tr")):  # indices are never adjusted
+        caching.set_cached_data(df, sym, "2024-01-01", "2024-01-10", "day", 1, key)
     monkeypatch.setattr(poly.SESSION, "get", lambda *a, **k: pytest.fail("cache hit expected"))
     poly.get_price_data("I:VIX", "2024-01-01", "2024-01-10", _price_cfg())
     assert poly.price_basis_day("I:VIX") is None

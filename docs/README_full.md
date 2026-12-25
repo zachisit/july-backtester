@@ -1304,7 +1304,7 @@ Downloaded price data is cached locally in `data_cache/` as Parquet files with a
 - To force a fresh fetch, delete the `data_cache/` folder or individual `.parquet` files inside it.
 - `data_cache/` is excluded from git via `.gitignore` and should never be committed.
 
-Cache files are named using the pattern `{symbol}_{start}_{end}_{timeframe}_{multiplier}.parquet`. Symbols with special characters (e.g., `I:VIX`) are sanitized for safe filenames.
+Cache files are named using the pattern `{symbol}_{start}_{end}_{timeframe}_{multiplier}.parquet`, with `_tr` (adjusted) or `_raw` before `.parquet` for Polygon. Symbols with special characters (e.g., `I:VIX`) are sanitized for safe filenames.
 
 > **Stale cache warning:** At the start of each run, the backtester scans `data_cache/` for Parquet files older than 7 days and logs a warning if any are found. This is a prompt to delete the folder if your strategies need fresh data — the 24-hour TTL governs in-memory freshness, but on-disk files are not automatically removed after that window.
 

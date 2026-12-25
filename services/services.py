@@ -60,7 +60,8 @@ def get_data_service():
         multiplier = config.get("timeframe_multiplier", 1)
 
         # Try to load from cache
-        df = get_cached_data(symbol, start_date, end_date, timeframe, multiplier)
+        basis = str(config.get("price_adjustment", ""))
+        df = get_cached_data(symbol, start_date, end_date, timeframe, multiplier, basis)
 
         if df is not None:
             # If we found it in the cache, we're done!
@@ -72,7 +73,7 @@ def get_data_service():
 
         # If the fetch was successful, save the result to the cache for next time
         if df is not None and not df.empty:
-            set_cached_data(df, symbol, start_date, end_date, timeframe, multiplier)
+            set_cached_data(df, symbol, start_date, end_date, timeframe, multiplier, basis)
             
         return df
 
