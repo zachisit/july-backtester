@@ -1720,7 +1720,10 @@ def main():
         corr_matrix = None
         try:
             corr_matrix, high_pairs = run_correlation_analysis(p_results, corr_csv_path)
-            logger.info(f"  Correlation matrix saved: {corr_csv_path}")
+            if corr_matrix.empty:
+                logger.info("  Correlation matrix skipped: fewer than 2 strategies with trades")
+            else:
+                logger.info(f"  Correlation matrix saved: {corr_csv_path}")
             if high_pairs:
                 border = "!" * 70
                 logger.warning(border)
