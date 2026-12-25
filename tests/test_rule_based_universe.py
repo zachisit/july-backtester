@@ -148,6 +148,14 @@ class TestSpanIndex:
         after = build_span_index(str(corpus), cache_path=str(cache)).loc["AAA", "last_bar"]
         assert after > before and after.year == 2025
 
+    def test_cache_rebuilds_when_a_file_is_renamed(self, corpus, tmp_path):
+        """A delisting renames the file: same count, sizes and times."""
+        cache = tmp_path / "cache" / "span.parquet"
+        build_span_index(str(corpus), cache_path=str(cache))
+        os.rename(corpus / "AAA.parquet", corpus / "AAA-202606.parquet")
+        idx = build_span_index(str(corpus), cache_path=str(cache))
+        assert "AAA-202606" in idx.index and "AAA" not in idx.index
+
     def test_legacy_cache_without_fingerprint_is_rebuilt(self, corpus, tmp_path):
         cache = tmp_path / "cache" / "span.parquet"
         cache.parent.mkdir()
@@ -697,3 +705,35 @@ class TestAdjustedPriceScreen474:
     def test_dollar_volume_screen_unaffected(self, corpus):
         """The liquidity screen that replaces the price screen still removes THIN."""
         assert "THIN" not in resolve_universe("2015-06-30", _cfg(corpus))
+
+
+class TestScheduleSpanCache:
+    """#546: a rule: run must reuse the span index instead of rescanning."""
+
+    @staticmethod
+    def _schedule(corpus, **extra):
+        from helpers.rule_based_universe import build_rule_schedule
+        cfg = {"parquet_data_dir": str(corpus), **extra}
+        return build_rule_schedule("rule:top10", "2004-01-02", "2008-01-02", cfg)
+
+    def test_second_run_reads_the_cache(self, corpus, monkeypatch):
+        import helpers.rule_based_universe as rbu
+        first = self._schedule(corpus)
+        assert os.path.exists(rbu.default_cache_path(str(corpus)))
+
+        def no_scan(path):
+            raise AssertionError(f"rescanned {path}")
+        monkeypatch.setattr(rbu, "_read_span", no_scan)
+        assert self._schedule(corpus) == first
+
+    def test_false_turns_the_cache_off(self, corpus):
+        import helpers.rule_based_universe as rbu
+        self._schedule(corpus, universe_span_cache=False)
+        assert not os.path.exists(rbu.default_cache_path(str(corpus)))
+
+    def test_unwritable_cache_only_warns(self, corpus, tmp_path, caplog):
+        blocker = tmp_path / "a_file"
+        blocker.write_text("")
+        union, _ = self._schedule(corpus, universe_span_cache=str(blocker / "span.parquet"))
+        assert union
+        assert "Could not write span index cache" in caplog.text

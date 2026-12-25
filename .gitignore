@@ -76,6 +76,8 @@ fx_minute_cache/
 # Binary data files — keep market data out of this repo; supply it externally
 data/nq100_membership.parquet
 data/*.parquet
+# Span index cache, written next to the corpus folder
+.span_index_*.parquet
 
 # Live paper-trading runtime state (never commit live cash/positions/signals)
 paper_state/state/*
