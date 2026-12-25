@@ -129,38 +129,53 @@ def _cli_date(value):
         return value
 
 
+def _parse_bound(value):
+    """Return a nanosecond epoch as text, any other date as a Timestamp."""
+    # 18+ digits, unsigned: a microsecond epoch has 16.
+    if isinstance(value, (str, Integral)) and re.fullmatch(r"0*[1-9][0-9]{17,}", str(value)):
+        return str(value)
+    if isinstance(value, Number) or (
+        isinstance(value, str) and pd.notna(pd.to_numeric(value, errors="coerce"))
+    ):
+        raise ValueError("a nanosecond bound must be an unsigned integer with at least 18 digits")
+    stamp = pd.Timestamp(value)
+    if pd.isna(stamp):
+        raise ValueError("missing date")
+    return stamp
+
+
 def get_price_data(symbol, start_date, end_date, config):
     """Fetch OHLCV bars for a single futures contract month from Polygon.
 
     ``symbol`` is a contract-month ticker (e.g. ``"ESM6"``). Returns a DataFrame
     with Open/High/Low/Close/Volume and a tz-aware DatetimeIndex, or ``None``.
     """
+    start = _cli_date(start_date)
+    try:
+        _parse_bound(start)
+    except (TypeError, ValueError, OverflowError) as exc:
+        logger.warning("Invalid futures start date for '%s': %s", symbol, exc)
+        return None
+
     url = f"{_BASE}/aggs/{symbol}"
     params = {
         "apiKey": _api_key(),
         "resolution": _resolution(config),
-        "window_start.gte": str(_cli_date(start_date)),
+        "window_start.gte": str(start),
         "order": "asc",
         "limit": _LIMIT,
     }
     end = _cli_date(end_date)
-    # Count epoch digits without a sign or leading zeros.
-    if isinstance(end, (str, Integral)) and re.fullmatch(r"[+-]?0*[1-9][0-9]{15,}", str(end)):
-        params["window_start.lte"] = str(end)  # An exact Unix nanosecond bound.
-    elif end is not None:
+    if end is not None:
         try:
-            if isinstance(end, Number) or (
-                isinstance(end, str) and pd.notna(pd.to_numeric(end, errors="coerce"))
-            ):
-                raise ValueError("a nanosecond end must be an integer with at least 16 digits")
-            stamp = pd.Timestamp(end)
-            if pd.isna(stamp):
-                raise ValueError("missing end date")
-            cutoff = exclusive_utc_end(stamp)
+            bound = _parse_bound(end)
+            cutoff = None if isinstance(bound, str) else exclusive_utc_end(bound)
         except (TypeError, ValueError, OverflowError) as exc:
             logger.warning("Invalid futures end date for '%s': %s", symbol, exc)
             return None
-        if cutoff is not None and cutoff <= pd.Timestamp.max.tz_localize("UTC"):
+        if cutoff is None:
+            params["window_start.lte"] = bound  # An exact Unix nanosecond bound.
+        elif cutoff <= pd.Timestamp.max.tz_localize("UTC"):
             params["window_start.lt"] = cutoff.date().isoformat()
 
     try:

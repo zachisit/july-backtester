@@ -69,8 +69,7 @@ class TestApiKey:
     (None, {}),
     ("9999-12-31", {}),
     (1796691600000000000, {"window_start.lte": "1796691600000000000"}),
-    (1000000000000000, {"window_start.lte": "1000000000000000"}),
-    ("-1000000000000000", {"window_start.lte": "-1000000000000000"}),
+    (100000000000000000, {"window_start.lte": "100000000000000000"}),
     (1796691600000000001, {"window_start.lte": "1796691600000000001"}),
     ("1796691600000000001", {"window_start.lte": "1796691600000000001"}),
 ])
@@ -87,6 +86,8 @@ def test_polygon_futures_window_bounds(monkeypatch, start, end, upper):
     "20261202", "2026", 2026, 1796691600000000000.0, 0.0, 1.5,
     "-999999999999999", "0000000000002026", "2026.12", True,
     "abc", "2026-02-30", pd.NaT,
+    "-1000000000000000", "-1796691600000000000", "+1796691600000000000",
+    1796691600000000, "1796691600000000", "99999999999999999",
 ])
 def test_invalid_futures_end_skips_request(monkeypatch, caplog, end):
     monkeypatch.setenv("POLYGON_API_KEY", "k")
@@ -98,6 +99,27 @@ def test_invalid_futures_end_skips_request(monkeypatch, caplog, end):
         record.levelname == "WARNING" and "Invalid futures end date" in record.getMessage()
         for record in caplog.records
     )
+
+
+@pytest.mark.parametrize("start", [
+    None, float("nan"), pd.NaT, "", "None", "abc", "2026-02-30",
+    "20261201", 1796083200000000, "-1796083200000000000", 1796083200000000000.0,
+])
+def test_invalid_futures_start_skips_request(monkeypatch, caplog, start):
+    monkeypatch.setenv("POLYGON_API_KEY", "k")
+    with patch.object(fs.requests, "get", return_value=_resp([])) as get:
+        result = fs.get_price_data("ESZ6", start, "2026-12-02", _CFG)
+    assert result is None
+    get.assert_not_called()
+    assert "Invalid futures start date" in caplog.text
+
+
+@pytest.mark.parametrize("start", [1796083200000000000, "1796083200000000000"])
+def test_nanosecond_futures_start_is_sent(monkeypatch, start):
+    monkeypatch.setenv("POLYGON_API_KEY", "k")
+    with patch.object(fs.requests, "get", return_value=_resp([])) as get:
+        fs.get_price_data("ESZ6", start, None, {"timeframe": "H"})
+    assert get.call_args.kwargs["params"]["window_start.gte"] == "1796083200000000000"
 
 
 @pytest.mark.parametrize("timeframe, resolution, last_bar, expected_index", [
