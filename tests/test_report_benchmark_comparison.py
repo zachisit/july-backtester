@@ -38,6 +38,15 @@ And from the PR #563 reviews:
 * A csv, parquet or merged run is as supplied whatever ``price_adjustment``
   says, since those providers never read it.
 
+And from #629:
+
+* A benchmark frame with a tz-aware index (a patched or replaced download) is
+  read at its wall-time dates, like the equity curve, instead of stopping the
+  report with ``Cannot compare tz-naive and tz-aware datetime-like objects``.
+* ``BENCHMARK_CURVE`` in the report config hands the analyzer a benchmark price
+  Series to use instead of the download. One it cannot use, or one that shares
+  no dates with the equity curve, is named in a WARNING.
+
 Synthetic data only, no network. The yfinance stand-in builds its frames with
 yfinance's own ``utils.auto_adjust`` / ``utils.back_adjust``, the functions
 ``yf.download`` applies, so it cannot drift from the real column behaviour.
@@ -69,6 +78,7 @@ PAD = 15             # extra benchmark bars on each side, like a real download
 
 BH = "SPY Buy & Hold Return (period, total return):"
 BH_PRICE_ONLY = "SPY Buy & Hold Return (period, price only, no dividends):"
+BH_SUPPLIED = "SPY Buy & Hold Return (period, as supplied):"
 BETA_LINE = "Beta vs SPY:"
 ALPHA_LINE = "Alpha vs SPY (Ann., Rf=5.0%):"
 
@@ -134,12 +144,14 @@ def _capture_summary(monkeypatch) -> dict:
 
 
 def _run(tmp_path, monkeypatch, curve, bench, trades=None, pass_curve=True, price_basis=None,
-         trading_days=TD, provider=None):
+         trading_days=TD, provider=None, bench_tz=None, bench_curve=None):
     """Run the analyzer end to end with a stubbed download that, like the
     real one, returns the benchmark from (start - 7d) to (end + 2d).
     ``pass_curve=False`` runs the trade-log-only path (no PORTFOLIO_TIMELINE).
     ``provider`` is the run's data_provider, as report.py reads it from the
-    snapshot (``RUN_DATA_PROVIDER``)."""
+    snapshot (``RUN_DATA_PROVIDER``). ``bench_tz`` stamps the stubbed
+    download's index in that zone, as a replaced download can (#629).
+    ``bench_curve`` is passed as ``BENCHMARK_CURVE``."""
     trades = _trades(curve) if trades is None else trades
     calls = []
 
@@ -148,7 +160,10 @@ def _run(tmp_path, monkeypatch, curve, bench, trades=None, pass_curve=True, pric
         lo, hi = pd.Timestamp(start) - pd.Timedelta(days=7), pd.Timestamp(end) + pd.Timedelta(days=2)
         if lo.tzinfo is not None:
             lo, hi = lo.tz_localize(None), hi.tz_localize(None)
-        return bench.loc[lo:hi].to_frame()
+        frame = bench.loc[lo:hi].to_frame()
+        if bench_tz is not None:
+            frame.index = frame.index.tz_localize(bench_tz)
+        return frame
 
     seen = _capture_summary(monkeypatch)
     monkeypatch.setattr(data_handler, "download_benchmark_data", _fake_download)
@@ -157,6 +172,8 @@ def _run(tmp_path, monkeypatch, curve, bench, trades=None, pass_curve=True, pric
            "BENCHMARK_PRICE_BASIS": price_basis, "RUN_DATA_PROVIDER": provider}
     if pass_curve:
         cfg["PORTFOLIO_TIMELINE"] = curve
+    if bench_curve is not None:
+        cfg["BENCHMARK_CURVE"] = bench_curve
     analyzer.generate_trade_report(trades, str(tmp_path / "reports"), "Strat", cfg)
     seen["calls"] = calls
     return seen["text"], calls
@@ -1364,3 +1381,215 @@ def test_no_snapshot_says_basis_is_unknown(tmp_path, monkeypatch):
     assert _line(text, BH) != "N/A"
     (tmp_path / "config_snapshot.json").write_text("{not json")
     assert report_cli._load_price_basis(tmp_path) is None
+
+
+# ---------------------------------------------------------------------------
+# #629: tz-aware benchmark frames, and a supplied benchmark curve
+# ---------------------------------------------------------------------------
+
+def _figures(text: str, bh_label: str = BH):
+    """The three benchmark lines as printed."""
+    return _line(text, bh_label), _line(text, BETA_LINE), _line(text, ALPHA_LINE)
+
+
+def _warnings(text: str) -> list:
+    return [ln for ln in text.splitlines() if ln.startswith("WARNING:")]
+
+
+@pytest.mark.parametrize("curve_tz", ["UTC", None], ids=["engine_curve_utc", "tz_naive_curve"])
+@pytest.mark.parametrize("bench_tz", ["UTC", _NY])
+def test_tz_aware_benchmark_frame_gives_the_tz_naive_figures(tmp_path, monkeypatch, curve_tz,
+                                                              bench_tz):
+    """A download replaced with one that returns tz-aware dates (run_rotation's
+    UTC-stamped SPY timeline, #629) gives the figures the tz-naive frame gives.
+    On main the report stopped with ``TypeError: Cannot compare tz-naive and
+    tz-aware datetime-like objects`` and wrote no PDF."""
+    bench = _bench_full()
+    curve = _curve(bench, curve_tz)
+
+    naive_text, _ = _run(tmp_path / "naive", monkeypatch, curve, bench)
+    aware_text, calls = _run(tmp_path / "aware", monkeypatch, curve, bench, bench_tz=bench_tz)
+
+    assert len(calls) == 1
+    assert _figures(aware_text) == _figures(naive_text)
+    bh, alpha, _ = _expected(curve, bench)
+    assert _pct(_line(aware_text, BH)) == pytest.approx(bh, abs=5e-5)
+    assert float(_line(aware_text, BETA_LINE)) == pytest.approx(BETA, abs=0.005)
+    assert _pct(_line(aware_text, ALPHA_LINE)) == pytest.approx(alpha, abs=5e-5)
+    assert _warnings(aware_text) == _warnings(naive_text)
+    assert (tmp_path / "aware" / "reports" / "Strat" / "Strat.pdf").exists()
+
+
+def test_tz_aware_benchmark_frame_is_returned_on_wall_time_dates(monkeypatch):
+    """Everything after ``_benchmark_inputs`` (the summary, the charts, the PDF's
+    report data) gets tz-naive benchmark dates, and the frame the download
+    returned is not changed in place."""
+    bench = _bench_full()
+    curve = _curve(bench, None)
+    downloaded = bench.to_frame()
+    downloaded.index = downloaded.index.tz_localize("UTC")
+    monkeypatch.setattr(data_handler, "download_benchmark_data", lambda *a, **k: downloaded)
+
+    frame, b_ret, s_ret, prices, *_ = analyzer._benchmark_inputs(
+        "SPY", curve, curve.pct_change().dropna(), curve, curve.index[0], curve.index[-1],
+        ("total_return", "test"))
+
+    assert frame.index.tz is None and prices.index.tz is None and b_ret.index.tz is None
+    assert frame.index.equals(bench.index)
+    assert downloaded.index.tz is not None
+    assert len(b_ret) == len(s_ret) == len(curve) - 1
+
+
+@pytest.mark.parametrize("curve_tz", ["UTC", None], ids=["engine_curve_utc", "tz_naive_curve"])
+def test_supplied_benchmark_curve_is_used_instead_of_the_download(tmp_path, monkeypatch,
+                                                                  curve_tz):
+    """``BENCHMARK_CURVE`` replaces the download: nothing is downloaded, the
+    figures are those of the same prices downloaded, and the report says where
+    the benchmark came from (its price basis is the caller's, so the line reads
+    "as supplied")."""
+    bench = _bench_full()
+    curve = _curve(bench, curve_tz)
+
+    down_text, down_calls = _run(tmp_path / "download", monkeypatch, curve, bench)
+    text, calls = _run(tmp_path / "supplied", monkeypatch, curve, bench, bench_curve=bench,
+                       price_basis=("price_only", "polygon adjusted=true"))
+
+    assert len(down_calls) == 1 and calls == []
+    assert _figures(text, BH_SUPPLIED) == _figures(down_text)
+    bh, alpha, _ = _expected(curve, bench)
+    assert _pct(_line(text, BH_SUPPLIED)) == pytest.approx(bh, abs=5e-5)
+    assert _pct(_line(text, ALPHA_LINE)) == pytest.approx(alpha, abs=5e-5)
+    assert "BENCHMARK_CURVE" in text and "BENCHMARK_CURVE" not in down_text
+    assert _warnings(text) == []
+    assert (tmp_path / "supplied" / "reports" / "Strat" / "Strat.pdf").exists()
+
+
+@pytest.mark.parametrize("stamps", ["utc_midnight", "new_york_midnight",
+                                    "new_york_midnight_in_utc", "name_and_order"])
+def test_supplied_benchmark_curve_is_read_at_its_wall_time_dates(tmp_path, monkeypatch, stamps):
+    """A tz-aware ``BENCHMARK_CURVE`` (run_rotation's SPY ``portfolio_timeline``
+    is UTC-stamped) is read at its dates, whatever the zone, the time of day,
+    the Series' name or its order."""
+    bench = _bench_full()
+    curve = _curve(bench, "UTC")
+    if stamps == "utc_midnight":
+        supplied = bench.set_axis(bench.index.tz_localize("UTC"))
+    elif stamps == "new_york_midnight":
+        supplied = bench.set_axis(bench.index.tz_localize(_NY))
+    elif stamps == "new_york_midnight_in_utc":        # 04:00 / 05:00 UTC
+        supplied = bench.set_axis(bench.index.tz_localize(_NY).tz_convert("UTC"))
+    else:
+        supplied = bench.set_axis(bench.index.tz_localize("UTC")).rename("Equity").iloc[::-1]
+
+    text, calls = _run(tmp_path, monkeypatch, curve, bench.iloc[:0], bench_curve=supplied)
+
+    assert calls == []
+    bh, alpha, _ = _expected(curve, bench)
+    assert _pct(_line(text, BH_SUPPLIED)) == pytest.approx(bh, abs=5e-5)
+    assert float(_line(text, BETA_LINE)) == pytest.approx(BETA, abs=0.005)
+    assert _pct(_line(text, ALPHA_LINE)) == pytest.approx(alpha, abs=5e-5)
+    assert _warnings(text) == []
+
+
+def test_supplied_benchmark_curve_stamped_at_the_session_close(tmp_path, monkeypatch):
+    """Daily closes stamped at 21:00 UTC (a csv or parquet file's session
+    close) are that session's close."""
+    bench = _bench_full()
+    curve = _curve(bench, "UTC")
+    supplied = bench.set_axis(bench.index.tz_localize("UTC") + pd.Timedelta(hours=21))
+
+    text, _ = _run(tmp_path, monkeypatch, curve, bench.iloc[:0], bench_curve=supplied)
+
+    bh, alpha, _ = _expected(curve, bench)
+    assert _pct(_line(text, BH_SUPPLIED)) == pytest.approx(bh, abs=5e-5)
+    assert _pct(_line(text, ALPHA_LINE)) == pytest.approx(alpha, abs=5e-5)
+
+
+@pytest.mark.parametrize("where", ["before_the_curve", "after_the_curve"])
+@pytest.mark.parametrize("bench_tz", ["UTC", None])
+def test_supplied_benchmark_curve_with_no_overlap_warns(tmp_path, monkeypatch, where, bench_tz):
+    """A supplied curve that shares no dates with the equity curve leaves the
+    lines N/A, and a WARNING names both spans instead of a silent N/A."""
+    bench = _bench_full()
+    curve = _curve(bench, "UTC")
+    naive = curve.index.tz_localize(None)
+    shift = pd.DateOffset(years=3)
+    supplied = bench.set_axis(bench.index - shift if where == "before_the_curve"
+                              else bench.index + shift)
+    if bench_tz is not None:
+        supplied = supplied.set_axis(supplied.index.tz_localize(bench_tz))
+
+    text, calls = _run(tmp_path, monkeypatch, curve, bench, bench_curve=supplied)
+
+    assert calls == []
+    assert _figures(text, BH_SUPPLIED) == ("N/A", "N/A", "N/A")
+    reasons = [ln for ln in _warnings(text) if "comparison is N/A" in ln]
+    assert len(reasons) == 1, text
+    assert "fewer than two SPY closes line up with the equity curve" in reasons[0]
+    assert f"{naive[0]:%Y-%m-%d} to {naive[-1]:%Y-%m-%d}" in reasons[0]
+    first, last = supplied.index[0], supplied.index[-1]
+    assert f"{first:%Y-%m-%d} to {last:%Y-%m-%d}" in reasons[0]
+
+
+@pytest.mark.parametrize("case, reason", [
+    ("empty", "has no prices"),
+    ("all_nan", "has no prices"),
+    ("frame", "must be a pandas Series"),
+    ("list", "must be a pandas Series"),
+    ("integer_index", "is not indexed by date"),
+    ("text_index", "is not indexed by date"),
+    ("repeated_dates", "has more than one price for"),
+])
+def test_unusable_supplied_benchmark_curve_warns(tmp_path, monkeypatch, case, reason):
+    """A ``BENCHMARK_CURVE`` the report cannot read leaves the lines N/A with a
+    WARNING that says what is wrong. Nothing is downloaded in its place: the
+    caller asked for their own benchmark."""
+    bench = _bench_full()
+    curve = _curve(bench, "UTC")
+    supplied = {
+        "empty": bench.iloc[:0],
+        "all_nan": bench * np.nan,
+        "frame": bench.to_frame(),
+        "list": list(bench.values),
+        "integer_index": bench.reset_index(drop=True),
+        "text_index": bench.set_axis([f"bar {i}" for i in range(len(bench))]),
+        "repeated_dates": pd.concat([bench, bench.iloc[5:6] * 1.01]),
+    }[case]
+
+    text, calls = _run(tmp_path, monkeypatch, curve, bench, bench_curve=supplied)
+
+    assert calls == []
+    assert _figures(text, BH_SUPPLIED) == ("N/A", "N/A", "N/A")
+    reasons = [ln for ln in _warnings(text) if "comparison is N/A" in ln]
+    assert len(reasons) == 1 and "BENCHMARK_CURVE" in reasons[0] and reason in reasons[0], text
+    assert (tmp_path / "reports" / "Strat" / "Strat.pdf").exists()
+
+
+def test_unusable_supplied_benchmark_curve_warns_without_a_dated_equity_curve(monkeypatch):
+    """The WARNING does not depend on the equity curve: with a single equity
+    point there is nothing to compare, and the unusable curve is still named."""
+    monkeypatch.setattr(data_handler, "download_benchmark_data",
+                        lambda *a, **k: pytest.fail("the download was called"))
+    day = pd.Timestamp("2021-01-04")
+    equity = pd.Series([INIT], index=pd.DatetimeIndex([day]))
+
+    frame, b_ret, _, prices, label, notes, _ = analyzer._benchmark_inputs(
+        "SPY", equity, equity.pct_change().dropna(), None, day, day,
+        ("total_return", "test"), benchmark_curve=[300.0, 301.0])
+
+    assert frame is None and prices is None and b_ret.empty and label == "as supplied"
+    reasons = [n for n in notes if n.startswith("WARNING:")]
+    assert len(reasons) == 1 and "must be a pandas Series" in reasons[0], notes
+
+
+def test_supplied_benchmark_curve_is_not_changed(tmp_path, monkeypatch):
+    """The caller's Series keeps its tz-aware index and its values."""
+    bench = _bench_full()
+    curve = _curve(bench, "UTC")
+    supplied = bench.set_axis(bench.index.tz_localize("UTC"))
+    before = supplied.copy()
+
+    _run(tmp_path, monkeypatch, curve, bench, bench_curve=supplied)
+
+    pd.testing.assert_series_equal(supplied, before)
+    assert supplied.index.tz is not None
