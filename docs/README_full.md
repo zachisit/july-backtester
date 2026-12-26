@@ -671,6 +671,8 @@ Every strategy with 50+ trades is stress-tested with 1,000 simulations that rand
 | i.i.d. (default) | `"iid"` | Each trade is resampled independently. Fast and statistically standard. Assumes no autocorrelation between trades. |
 | Block-bootstrap | `"block"` | Consecutive *blocks* of trades are sampled as a unit, preserving win/loss streaks and regime clustering. Recommended when the Regime Heatmap shows the strategy only loses in one VIX bucket. Auto block size = `floor(sqrt(N))` (Politis-Romano rule of thumb). |
 
+Trades are resampled for the edge test (`No Significant Edge`). The drawdown flags below resample the account's **daily returns** instead, so compounding and positions held at the same time are counted correctly: single days under `"iid"`, 21-day blocks under `"block"`.
+
 | Score | Verdict | What It Means |
 | --- | --- | --- |
 | 5 | Robust | Consistent across simulations. Results are likely genuine. |

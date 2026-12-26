@@ -18,7 +18,7 @@ from helpers.llm_verdict import generate_llm_verdict
 from helpers.sensitivity import build_param_grid, is_sweep_enabled, label_for_params
 from helpers.correlation import run_correlation_analysis, DEFAULT_THRESHOLD
 from helpers.monte_carlo import run_monte_carlo_simulation, analyze_mc_results
-from helpers.mc_scoring import analyze_mc_results_v2
+from helpers.mc_scoring import analyze_mc_results_v2, simulate_daily_drawdowns
 from helpers.result_status import make_stub_result, split_results, STATUS_NO_TRADES, STATUS_ERROR
 from tqdm import tqdm
 from multiprocessing import Pool, cpu_count
@@ -610,12 +610,13 @@ def run_single_simulation(args):
                     # prior state afterwards (no fixed state leaks into other code paths).
                     # None = legacy unseeded behaviour, untouched.
                     _rseed = CONFIG.get("random_seed")
-                    _boot_rng = None
+                    _boot_rng = _tail_rng = None
                     _np_state = None
                     if _rseed is not None:
                         _np_state = np.random.get_state()
                         np.random.seed(derive_seed(_rseed, portfolio_name, strat_name, "mc"))
                         _boot_rng = np.random.default_rng(derive_seed(_rseed, portfolio_name, strat_name, "boot"))
+                        _tail_rng = np.random.default_rng(derive_seed(_rseed, portfolio_name, strat_name, "tail"))
                     try:
                         CONFIG["mc_sampling"] = _eff_sampling
                         mc_sim_results = run_monte_carlo_simulation(
@@ -627,9 +628,13 @@ def run_single_simulation(args):
                         if _np_state is not None:
                             np.random.set_state(_np_state)
                     legacy = analyze_mc_results(result, mc_sim_results)
+                    _daily_dd = simulate_daily_drawdowns(
+                        result['portfolio_timeline'], result['initial_capital'],
+                        CONFIG["num_mc_simulations"], rng=_tail_rng, sampling=_eff_sampling)
                     result.update(analyze_mc_results_v2(
                         result, mc_sim_results, _mc_pnl, rng=_boot_rng,
-                        sampling=_eff_sampling, block_size=CONFIG.get("mc_block_size")))
+                        sampling=_eff_sampling, block_size=CONFIG.get("mc_block_size"),
+                        daily_drawdowns=_daily_dd))
                     result["mc_score_legacy"] = legacy["mc_score"]
                     result["mc_verdict_legacy"] = legacy["mc_verdict"]
                 else:

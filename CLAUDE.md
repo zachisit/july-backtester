@@ -30,7 +30,7 @@ helpers/extra_symbols.py           # Per-strategy extra_symbols (#569): validate
 helpers/simulations.py             # Single-asset trade simulation engine
 helpers/portfolio_simulations.py   # Multi-asset portfolio simulation engine
 helpers/monte_carlo.py             # Monte Carlo resampling (Do-Not-Touch); legacy scoring kept for mc_score_legacy
-helpers/mc_scoring.py              # MC scoring v2 (analyze_mc_results_v2): bootstrap edge test + closed-trade DD realism
+helpers/mc_scoring.py              # MC scoring v2 (analyze_mc_results_v2): bootstrap edge test, DD realism and tail risk on daily account returns (simulate_daily_drawdowns)
 helpers/summary.py                 # Report generation, S3 upload; dynamic benchmark columns via _build_benchmark_columns(); _get_t1_cols()/_get_t2_cols()/_T3_COLS/_VERBOSE_SHORT_NAMES control tiered table layout; _print_table() handles all bordered terminal output
 helpers/wfa.py                     # Walk-Forward Analysis (get_split_date, split_trades, evaluate_wfa)
 helpers/wfa_rolling.py             # Rolling multi-fold WFA (get_fold_dates, evaluate_rolling_wfa)
@@ -1027,14 +1027,15 @@ In `helpers/summary.py::generate_per_portfolio_summary()`, Step 4b's `save_only_
 | Test | Pass | Fail | Flag |
 | --- | --- | --- | --- |
 | Edge: one-sided bootstrap p-value of mean trade P&L (resampling demeaned P&L) | p < 0.05: +2 | -1 | `No Significant Edge` |
-| DD realism: closed-trade historical DD >= MC median DD (both closed-trade, chronological ExitDate order) | +1 | -1 | `DD Understated` |
-| Tail risk (unchanged): MC 95th pct DD | <50%: +2 | <80%: -1; else -2 | `Moderate/High Tail Risk` |
+| DD realism: historical DD >= MC median DD (both from daily account equity) | +1 | -1 | `DD Understated` |
+| Tail risk: MC 95th pct DD (daily account equity) | <50%: +2 | <80%: -1; else -2 | `Moderate/High Tail Risk` |
 
+- **Drawdowns come from daily account returns (#768)**: `simulate_daily_drawdowns(timeline, initial_capital, n, rng, sampling)` resamples the daily returns of `portfolio_timeline` (last bar per calendar day, starting from `initial_capital`) and compounds them. Shuffling trade P&L in dollars put late, large trades on the starting balance (drawdowns over 100%) and treated positions held together as separate (too low). The effective `mc_sampling` picks single days (`"iid"`) or circular 21-day blocks (`"block"`); `mc_block_size` counts trades and applies only to the edge test and the legacy score. An account that reaches zero ends on a -100% day. Seeded with `derive_seed(seed, portfolio, strat_name, "tail")`. `run_monte_carlo_simulation` still runs for the legacy fields; without `daily_drawdowns` the scorer falls back to closed-trade drawdowns.
 - The legacy "historical >= 5th percentile" test was near-tautological (passed ~100% of zero-edge strategies); the legacy DD test compared daily-MTM drawdown to a closed-trade distribution.
 - `main.py` sorts trades by `ExitDate` before MC and scoring (end-of-backtest/delisting closes are appended after the loop). Extra result keys: `mc_edge_pvalue`, `mc_closed_trade_dd`.
 - Functions accept an optional numpy `rng` (Generator) for deterministic seeding.
 - The edge bootstrap receives the effective MC sampling method and `mc_block_size`; block mode resamples circular blocks for the edge test too. IID sampling of serially dependent trades can otherwise report a false significant edge even when the risk simulation uses blocks. Block sums use bounded-memory prefix sums.
-- Tests: `tests/test_mc_scoring.py`.
+- Tests: `tests/test_mc_scoring.py`, `tests/test_mc_daily_drawdown.py`.
 
 ## Short-Lived Names & Warm-Up (#433)
 
