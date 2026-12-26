@@ -164,6 +164,19 @@ class TestParsing:
 
 
 class TestPagination:
+    @pytest.mark.parametrize("failed_page", [1, 2, 3])
+    def test_api_error_discards_the_entire_download(self, monkeypatch, failed_page):
+        monkeypatch.setenv("POLYGON_API_KEY", "test_placeholder")
+        pages = [
+            _resp([{"window_start": _ns(f"2023-01-0{day}"), "close": day}],
+                  next_url=f"https://example.invalid/page/{day + 1}")
+            for day in range(1, failed_page)
+        ]
+        pages.append(_resp([], status="ERROR"))
+        with patch.object(fs.requests, "get", side_effect=pages):
+            result = fs.get_price_data("ESM6", "2023-01-01", "2023-02-01", _CFG)
+        assert result is None
+
     @pytest.mark.parametrize("end, bound", [
         ("2023-02-01", "window_start.lt"), (_ns("2023-02-01"), "window_start.lte"),
     ])
