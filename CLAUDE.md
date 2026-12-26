@@ -479,6 +479,10 @@ printed extreme. The level is **static — it does not trail**.
 
 ## Data Providers
 
+### Polygon futures pagination (#755)
+
+`services/futures_service.py` discards all pages if any response has `status: ERROR`. `get_price_data` returns `None` just as it does for a first-page failure.
+
 ### Yahoo Finance (`data_provider = "yahoo"`)
 
 - **New file**: `services/yahoo_service.py` — uses `yfinance` (lazy import inside `get_price_data` so the library is optional for non-Yahoo users)
