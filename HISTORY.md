@@ -10,6 +10,7 @@ Dates are GitHub release dates; v1.6.1 and v1.7.0, which have tags but no GitHub
 
 ### Fixes
 
+- **A strategy name in `CONFIG["strategies"]` that matches no plugin, or a `strategies` value that isn't a list, is warned about once** (#607), not on every load (two in a dry run, plus one per portfolio in a full run), and without the doubled `[WARNING]`.
 - **Tear sheets accept a benchmark curve, and a tz-aware benchmark no longer stops the report** (#629). `generate_trade_report` takes an optional `BENCHMARK_CURVE` in its config: a Series of benchmark prices indexed by date, used instead of the yfinance download (offline runs, or SPY from the same engine as the strategy). The buy-and-hold line then reads `(period, as supplied)`, and a curve that cannot be used or shares no dates with the equity curve is named in a WARNING. Without the key, reports are unchanged.
   - **Cause of the crash:** a replaced download that returned tz-aware dates (run_rotation's UTC-stamped SPY timeline) was compared with the tz-naive equity curve, so the report stopped with `Cannot compare tz-naive and tz-aware datetime-like objects` and wrote no PDF. Benchmark dates are now read as wall-time dates, like the curve's.
 
