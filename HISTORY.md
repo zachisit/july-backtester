@@ -10,6 +10,7 @@ Dates are GitHub release dates; v1.6.1 and v1.7.0, which have tags but no GitHub
 
 ### Fixes
 
+- **A strategy name in `CONFIG["strategies"]` that matches no plugin, or a `strategies` value that isn't a list, is warned about once** (#607), not on every load (two in a dry run, plus one per portfolio in a full run), and without the doubled `[WARNING]`.
 - **`rule:` universes reuse the span index between runs** (#546). With `universe_span_cache` unset, every run re-read the footer of every corpus file. It now caches next to the corpus and rebuilds when the corpus changes; `False` turns it off. Renaming a corpus file (`BBB` to `BBB-200812`) now rebuilds the index too; `pit:` runs, which already cached, could keep the old name.
 
 ## [1.19.0] — 2026-12-21
