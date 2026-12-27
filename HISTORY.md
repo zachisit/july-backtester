@@ -12,6 +12,7 @@ Dates are GitHub release dates; v1.6.1 and v1.7.0, which have tags but no GitHub
 
 - **A strategy name in `CONFIG["strategies"]` that matches no plugin, or a `strategies` value that isn't a list, is warned about once** (#607), not on every load (two in a dry run, plus one per portfolio in a full run), and without the doubled `[WARNING]`.
 - **Polygon futures refuses start and end dates it can't use** (#589, #590). A direct reader call with a negative or microsecond end returned no bars with no warning, and `start_date=None` was sent to Polygon as the text `None`. A missing or unreadable start, and any numeric date that isn't an unsigned integer of at least 18 digits, now logs a warning and returns `None` with no request sent. `main.py` runs are unchanged.
+- **A one-strategy run no longer logs a correlation file it didn't write** (#608). With fewer than two strategies that have trades it now logs `Correlation matrix skipped`.
 
 ## [1.19.0] — 2026-12-21
 
