@@ -10,8 +10,9 @@ Dates are GitHub release dates; v1.6.1 and v1.7.0, which have tags but no GitHub
 
 ### Fixes
 
-- **A strategy name in `CONFIG["strategies"]` that matches no plugin, or a `strategies` value that isn't a list, is warned about once** (#607), not on every load (two in a dry run, plus one per portfolio in a full run), and without the doubled `[WARNING]`.
 - **Two-argument `build_rebalance_dates` overrides run again** (#622). Since v1.18.0 the hook was always called with a third `schedule` argument, so external drivers that replace `rotation.build_rebalance_dates` with `lambda data, n: dates` failed with `TypeError`. `run_rotation` now falls back to the two-argument call for such overrides and emits a `DeprecationWarning` pointing to `rotation.rebalance_schedule=[dates]` as the supported way to supply custom decision dates.
+- **A strategy name in `CONFIG["strategies"]` that matches no plugin, or a `strategies` value that isn't a list, is warned about once** (#607), not on every load (two in a dry run, plus one per portfolio in a full run), and without the doubled `[WARNING]`.
+- **A one-strategy run no longer logs a correlation file it didn't write** (#608). With fewer than two strategies that have trades it now logs `Correlation matrix skipped`.
 
 ## [1.19.0] — 2026-12-21
 
