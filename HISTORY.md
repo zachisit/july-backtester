@@ -10,6 +10,7 @@ Dates are GitHub release dates; v1.6.1 and v1.7.0, which have tags but no GitHub
 
 ### Fixes
 
+- **A strategy name in `CONFIG["strategies"]` that matches no plugin, or a `strategies` value that isn't a list, is warned about once** (#607), not on every load (two in a dry run, plus one per portfolio in a full run), and without the doubled `[WARNING]`.
 - **The simulation's entry loops skip bars that have no entry signal.** They looked up the signal for every symbol on every bar, and most of those bars have none. Results don't change for runs that finish. 100 symbols over about 10 years of daily bars, one strategy: from 7 to 9s down to 1.3 to 2.4s.
   - **Two bars on one date** in a symbol's data now stop the simulation wherever they fall in the backtest window, with the symbol and date in the error instead of "The truth value of a Series is ambiguous".
   - **Tests:** `tests/test_entry_trigger.py`.
