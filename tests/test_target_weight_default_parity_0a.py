@@ -120,6 +120,15 @@ def test_default_refusals_are_unchanged():
     for mod in (current, frozen):
         with pytest.raises(ValueError, match="borrowing"):
             mod.simulate_target_weights(opens, closes, over, risk, "CASH", **kw)
+    # Issue #594 (M26): a sum of 1 + 5e-13 passes the validator's 1e-12 tolerance,
+    # but the default path's basket check still refuses it, as main's engine did.
+    # Only the Phase 0A options accept it.
+    near = targets.copy()
+    row = near.iloc[3].to_numpy(dtype=float)
+    near.iloc[3] = row / row.sum() * (1 + 5e-13)
+    for mod in (current, frozen):
+        with pytest.raises(mod.FundingViolation, match="Basket would require leverage"):
+            mod.simulate_target_weights(opens, closes, near, risk, "CASH", settle_map=SETTLE, **kw)
     gappy = opens.copy()
     gappy.iloc[4, 0] = np.nan
     for mod in (current, frozen):
