@@ -10,6 +10,7 @@ Dates are GitHub release dates; v1.6.1 and v1.7.0, which have tags but no GitHub
 
 ### Fixes
 
+- **A strategy name in `CONFIG["strategies"]` that matches no plugin, or a `strategies` value that isn't a list, is warned about once** (#607), not on every load (two in a dry run, plus one per portfolio in a full run), and without the doubled `[WARNING]`.
 - **A Parquet file with no usable prices in the date range no longer stops the run** (#680). When every row in range was missing `Open`, `High`, `Low` or `Close`, `main.py` ended with an `IndexError`. The symbol is now skipped with a warning that names the file.
 
 ## [1.19.0] — 2026-12-21
