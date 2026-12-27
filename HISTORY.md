@@ -13,6 +13,7 @@ Dates are GitHub release dates; v1.6.1 and v1.7.0, which have tags but no GitHub
 - **A strategy name in `CONFIG["strategies"]` that matches no plugin, or a `strategies` value that isn't a list, is warned about once** (#607), not on every load (two in a dry run, plus one per portfolio in a full run), and without the doubled `[WARNING]`.
 - **Building the membership masks for `pit:` and `rule:` portfolios no longer walks the whole schedule for every symbol and bar** (#651). `pit_members_on` rebuilt the list of change dates on each call. The masks are the same. With 783 change dates and 5,478 bars, a symbol's lookups go from about 50 ms to 1 ms.
   - **Tests:** `tests/test_point_in_time.py`.
+- **A one-strategy run no longer logs a correlation file it didn't write** (#608). With fewer than two strategies that have trades it now logs `Correlation matrix skipped`.
 
 ## [1.19.0] — 2026-12-21
 

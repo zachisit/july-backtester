@@ -257,6 +257,19 @@ class TestAuditRenamesIdentitySafe:
         assert pit.resolve_security_id("BBBY", "2010-06-30", m, corpus_renames=dated,
                                        identity_safe=True)[0] == "ZZZ"
 
+    def test_plain_dict_rename_of_the_override_target_is_refused(self):
+        # Issue #594 (M09): the same rename as a plain dict, which has no dates.
+        # 2010-06-30 is inside BBBY's override window (2004-01-01 to 2023-09-29),
+        # so step 0 runs. The plain-dict test above uses 2000-01-03, before it.
+        m = _map([("BBBYQ-202309", "1992-06-04", "2023-09-29"), ("ZZZ", "1992-06-04", "2023-09-29")])
+        plain = {"BBBYQ-202309": "ZZZ"}
+        assert pit.resolve_security_id("BBBY", "2010-06-30", m, corpus_renames=plain)[0] == "ZZZ"
+        assert pit.resolve_security_id("BBBY", "2010-06-30", m, corpus_renames=plain,
+                                       identity_safe=True)[0] is None
+        # A plain dict that does not rename the override target leaves it alone.
+        assert pit.resolve_security_id("BBBY", "2010-06-30", m, corpus_renames={"OTHER": "ZZZ"},
+                                       identity_safe=True)[0] == "BBBYQ-202309"
+
 
 class TestAuditDelistingAdapter:
     """Audit #4 (truncated dated files) and #9 (stamp / corpus_end inputs)."""
@@ -283,6 +296,21 @@ class TestAuditDelistingAdapter:
         on = get_delisting_dates(syms, "parquet", _cfg(corpus, parquet_delisting_dates=True,
                                                        parquet_terminal_dates=meta))
         assert on == {"OK-200805": "2008-05-30"}
+
+    def test_metadata_two_sessions_after_a_truncated_file_is_a_conflict(self, corpus):
+        # Issue #594 (M11): BSC's last bar, 2008-04-30, is 2 sessions before the
+        # confirmed 2008-05-02, so the lag check (at most 5) passes. Only the
+        # stamp check refuses the date: the last bar is not in May, the stamp month.
+        from helpers.survivorship import PARQUET_TERMINAL_CONFLICT, parquet_delisting_report
+        meta = {"BSC-200805": "2008-05-02"}
+        rep = parquet_delisting_report(["BSC-200805"], _cfg(corpus), corpus_end=self.END,
+                                       terminal_dates=meta)
+        assert rep["dates"] == {}
+        bsc = rep["inconsistent"]["BSC-200805"]
+        assert bsc["status"] == PARQUET_TERMINAL_CONFLICT and bsc["terminal_date"] is None
+        on = get_delisting_dates(["BSC-200805"], "parquet", _cfg(corpus, parquet_delisting_dates=True,
+                                                                 parquet_terminal_dates=meta))
+        assert on == {}
 
     def test_truncated_dated_file_is_reported_as_inconsistent(self, corpus):
         from helpers.survivorship import PARQUET_STAMP_INCONSISTENT, parquet_delisting_report
