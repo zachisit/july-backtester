@@ -10,6 +10,7 @@ Dates are GitHub release dates; v1.6.1 and v1.7.0, which have tags but no GitHub
 
 ### Fixes
 
+- **A strategy name in `CONFIG["strategies"]` that matches no plugin, or a `strategies` value that isn't a list, is warned about once** (#607), not on every load (two in a dry run, plus one per portfolio in a full run), and without the doubled `[WARNING]`.
 - **Adjusted and unadjusted Polygon runs no longer share cached bars** (#558). The cache file name now ends in `_tr` or `_raw`, so existing Polygon caches are fetched once more.
 
 ## [1.19.0] — 2026-12-21
