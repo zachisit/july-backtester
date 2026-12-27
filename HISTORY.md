@@ -10,6 +10,7 @@ Dates are GitHub release dates; v1.6.1 and v1.7.0, which have tags but no GitHub
 
 ### Fixes
 
+- **A strategy name in `CONFIG["strategies"]` that matches no plugin, or a `strategies` value that isn't a list, is warned about once** (#607), not on every load (two in a dry run, plus one per portfolio in a full run), and without the doubled `[WARNING]`.
 - **Monte Carlo tail risk and "DD Understated" use daily account returns** (#768). **Results-changing** for `mc_score`, `mc_verdict` and the order of the summary tables, and for which strategies pass `mc_score_min_to_show_in_summary`; trades, P&L and the equity curve are unchanged. Trade P&L was shuffled in dollars, so late trades of a grown account landed on the starting balance (drawdowns over 100%), and positions held together were shuffled as if separate (drawdowns too low). `mc_sampling: "block"` now draws 21-day blocks for these two tests. `mc_score_legacy` / `mc_verdict_legacy` and `mc_edge_pvalue` are unchanged.
   - **Size:** the same money in one position or split over ten identical ones gave a 95th-percentile drawdown of 222% or 39%, and now gives 65% both times (actual drawdown 51%).
 
