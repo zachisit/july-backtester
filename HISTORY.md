@@ -11,6 +11,7 @@ Dates are GitHub release dates; v1.6.1 and v1.7.0, which have tags but no GitHub
 ### Fixes
 
 - **A strategy name in `CONFIG["strategies"]` that matches no plugin, or a `strategies` value that isn't a list, is warned about once** (#607), not on every load (two in a dry run, plus one per portfolio in a full run), and without the doubled `[WARNING]`.
+- **A one-strategy run no longer logs a correlation file it didn't write** (#608). With fewer than two strategies that have trades it now logs `Correlation matrix skipped`.
 - **A Parquet file with both `Close` and `Adj Close` loads instead of stopping the run.** Both columns were renamed to `Close`, and the numeric conversion failed with "arg must be a list, tuple, 1-d array, or Series". `Close` is used, because it's on the same price basis as `Open`, `High` and `Low`. A file with only `Adj Close` loads as before, and two spellings of `Close` itself are still refused (#371). **Results-changing** for a strategy whose `extra_symbols` (#569) names such a file: it was skipped with zero trades, and a rotation with one didn't run. Both now run. Shipped strategies declare no `extra_symbols`.
   - **Tests:** `tests/test_parquet_service.py`.
 
