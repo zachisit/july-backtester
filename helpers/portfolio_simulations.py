@@ -2469,17 +2469,6 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
 
                     # A short sale fills lower. Stops stay anchored to the raw
                     # signal/fill price, so impact increases actual stop risk.
-                    _s_entry_impact_bps = 0.0
-                    _s_impact_add = 0.0
-                    _s_impact_coeff = CONFIG.get('volume_impact_coeff', 0.0)
-                    if _s_impact_coeff > 0 and 'Volume' in df_se.columns:
-                        _s_adv = _daily_adv(df_se['Volume'], date, symbol)
-                        if pd.notna(_s_adv) and _s_adv > 0:
-                            _s_impact_add = _s_impact_coeff * np.sqrt(shares / _s_adv)
-                            _s_entry_fill *= 1 - _s_impact_add
-                            _s_entry_impact_bps = round(_s_impact_add * 10000, 1)
-                    if not np.isfinite(_s_entry_fill) or _s_entry_fill <= 0:
-                        continue
 
                     # Free-margin clamp. The old branch applied this up front via
                     # `alloc = min(total_equity * allocation_pct, _free)`; the
@@ -2530,6 +2519,19 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                         if shares < 1 or _s_margin + commission > cash - reserved_margin - _late_held("F"):
                             _cand(symbol, "short", sig_date, False, "cash")
                             continue
+                    _s_entry_impact_bps = 0.0
+                    _s_impact_add = 0.0
+                    _s_impact_coeff = CONFIG.get('volume_impact_coeff', 0.0)
+                    if _s_impact_coeff > 0 and 'Volume' in df_se.columns:
+                        _s_adv = _daily_adv(df_se['Volume'], date, symbol)
+                        if pd.notna(_s_adv) and _s_adv > 0:
+                            _s_impact_add = _s_impact_coeff * np.sqrt(shares / _s_adv)
+                            _s_entry_fill *= 1 - _s_impact_add
+                            _s_entry_impact_bps = round(_s_impact_add * 10000, 1)
+                    if not np.isfinite(_s_entry_fill) or _s_entry_fill <= 0:
+                        continue
+                    _s_margin = _inst.margin_required(inst_se, shares, _s_entry_fill)
+
                     _fs_new_risk = _fs_risk(shares)
                     if not check_portfolio_heat({**positions, **short_positions, **_late_heat},
                                                 _fs_new_risk, total_equity,
@@ -3260,13 +3262,15 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                 # --- VOLUME-BASED MARKET IMPACT ---
                 entry_impact_bps = 0.0
                 impact_coeff = CONFIG.get('volume_impact_coeff', 0.0)
+                adv_20_impact = np.nan
                 if impact_coeff > 0 and 'Volume' in df.columns:
                     adv_20_impact = _daily_adv(df['Volume'], entry_exec_date, symbol)
                     if pd.notna(adv_20_impact) and adv_20_impact > 0:
-                        order_pct_of_adv = shares / adv_20_impact
-                        impact_additional = impact_coeff * np.sqrt(order_pct_of_adv)
-                        entry_price = entry_price * (1 + impact_additional)
-                        entry_impact_bps = round(impact_additional * 10000, 1)
+                        if inst.margin_mode != _inst.INITIAL_MARGIN:
+                            order_pct_of_adv = shares / adv_20_impact
+                            impact_additional = impact_coeff * np.sqrt(order_pct_of_adv)
+                            entry_price = entry_price * (1 + impact_additional)
+                            entry_impact_bps = round(impact_additional * 10000, 1)
 
                 # Integer contracts for futures; fractional shares pass through for equities.
                 _pre_round = shares
@@ -3304,6 +3308,22 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                             shares -= 1
                             commission_cost = _inst.commission(inst, shares)
                             _margin = _inst.margin_required(inst, shares, entry_price)
+                    # Apply futures market impact only after margin sizing.
+                    if impact_coeff > 0 and pd.notna(adv_20_impact) and adv_20_impact > 0:
+                        while shares >= 1:
+                            impact_additional = impact_coeff * np.sqrt(shares / adv_20_impact)
+                            _impacted_price = entry_price * (1 + impact_additional)
+                            _impacted_margin = _inst.margin_required(inst, shares, _impacted_price)
+                            _impacted_commission = _inst.commission(inst, shares)
+                            if _impacted_margin + _impacted_commission <= _free:
+                                entry_price = _impacted_price
+                                _margin = _impacted_margin
+                                commission_cost = _impacted_commission
+                                entry_impact_bps = round(impact_additional * 10000, 1)
+                                break
+                            shares -= 1
+                        else:
+                            entry_impact_bps = 0.0
                     can_afford = shares >= 1 and (_margin + commission_cost) <= _free
                 else:
                     # Equity cash_full: full notional + commission debited from cash.
