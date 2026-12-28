@@ -6,9 +6,7 @@ integration with ``helpers/llm_verdict.compute_smoothness``:
 * the ``equity`` profile is byte-identical to the legacy hard-coded thresholds,
 * a looser profile can only *reduce* the failure count for the same curve,
 * profile selection resolves from an explicit config key or (under ``auto``)
-  from the instrument asset class,
-* the MC "DD Understated" caveat fires only for a non-equity profile scored
-  under i.i.d. resampling.
+  from the instrument asset class.
 
 No I/O, no network, deterministic.
 """
@@ -23,7 +21,6 @@ from helpers.smoothness_profiles import (
     SMOOTHNESS_PROFILES,
     get_thresholds,
     resolve_profile_name,
-    mc_sampling_caveat,
     resolve_mc_sampling,
 )
 from helpers.llm_verdict import compute_smoothness
@@ -187,26 +184,6 @@ class TestConfigValidation:
     def test_missing_profile_key_is_silent(self):
         from helpers.config_validator import validate_config
         assert validate_config({}) == []
-
-
-class TestMcSamplingCaveat:
-    def test_fires_for_concentrated_iid_dd_understated(self):
-        note = mc_sampling_caveat("DD Understated", CONCENTRATED_FUTURES, "iid")
-        assert note is not None and "block" in note
-
-    def test_none_for_equity_profile(self):
-        assert mc_sampling_caveat("DD Understated", EQUITY, "iid") is None
-
-    def test_none_when_already_block_sampling(self):
-        assert mc_sampling_caveat("DD Understated", CONCENTRATED_FUTURES, "block") is None
-
-    def test_none_without_dd_understated(self):
-        assert mc_sampling_caveat("Robust", CONCENTRATED_FUTURES, "iid") is None
-        assert mc_sampling_caveat(None, CONCENTRATED_FUTURES, "iid") is None
-
-    def test_fires_within_multi_verdict_string(self):
-        note = mc_sampling_caveat("Perf. Outlier, DD Understated", CONCENTRATED_FUTURES, "iid")
-        assert note is not None
 
 
 class TestResolveMcSampling:

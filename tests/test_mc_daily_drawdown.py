@@ -1,4 +1,4 @@
-"""The MC tail-risk and DD-realism tests use compounded daily account returns (#768)."""
+"""The MC tail-risk test uses compounded daily account returns (#768)."""
 import os
 import sys
 
@@ -10,7 +10,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import main
 from config import CONFIG
-from helpers.mc_scoring import simulate_daily_drawdowns
+from helpers.mc_scoring import analyze_mc_results_v2, simulate_daily_drawdowns
 
 DAYS = pd.bdate_range("2004-01-01", periods=2500, tz="UTC")
 
@@ -21,11 +21,20 @@ def _curve(yearly_growth, seed=0):
     return pd.Series(100_000.0 * np.cumprod(daily), index=DAYS)
 
 
-@pytest.mark.parametrize("sampling", ["iid", "block"])
-def test_growth_does_not_inflate_the_simulated_drawdown(sampling):
-    tail = [np.percentile(simulate_daily_drawdowns(
-        _curve(growth), 100_000.0, 300, np.random.default_rng(1), sampling)[1], 95)
-        for growth in (0.05, 0.20, 0.50)]
+def _simulate(curve, sims=300, **kwargs):
+    return simulate_daily_drawdowns(curve, 100_000.0, sims, np.random.default_rng(1), **kwargs)
+
+
+def _score(daily, pnl=(500.0, -200.0) * 30):
+    mc = {"final_equities": np.ones(10), "max_drawdowns": np.full(10, 0.05)}
+    return analyze_mc_results_v2({"initial_capital": 100_000.0}, mc, list(pnl),
+                                 rng=np.random.default_rng(0), daily_drawdowns=daily)
+
+
+@pytest.mark.parametrize("block_days", [1, 21])
+def test_growth_does_not_inflate_the_simulated_drawdown(block_days):
+    tail = [np.percentile(_simulate(_curve(growth), block_days=block_days)[1], 95)
+            for growth in (0.05, 0.20, 0.50)]
     assert 1 > tail[0] > tail[1] > tail[2]
 
 
@@ -33,24 +42,67 @@ def test_first_day_loss_and_intraday_bars():
     """The start is the initial capital, and intraday bars count as one day."""
     index = pd.to_datetime(["2024-01-02 10:00", "2024-01-02 16:00", "2024-01-03 16:00"], utc=True)
     curve = pd.Series([50_000.0, 90_000.0, 95_000.0], index=index)
-    historical, _ = simulate_daily_drawdowns(curve, 100_000.0, 5, np.random.default_rng(1))
-    assert historical == pytest.approx(0.10)
+    assert _simulate(curve)[0] == pytest.approx(0.10)
 
 
-def test_wiped_out_account_is_a_full_drawdown():
-    curve = pd.Series([90_000.0, -5_000.0, 20_000.0], index=DAYS[:3])
-    historical, simulated = simulate_daily_drawdowns(
-        curve, 100_000.0, 200, np.random.default_rng(1))
-    assert historical == 1.0
-    assert np.isfinite(simulated).all() and simulated.max() == 1.0
+def test_blocks_keep_clustered_losses_together():
+    noise = np.random.default_rng(0).normal(0, 0.01, len(DAYS))
+    daily = noise + 0.3 * np.roll(noise, 1) + 0.3 * np.roll(noise, 2)
+    curve = pd.Series(100_000.0 * np.cumprod(1 + daily - daily.mean() + 0.0002), index=DAYS)
+    blocks, single = (np.percentile(_simulate(curve, block_days=n)[1], 95) for n in (21, 1))
+    assert blocks > single * 1.15
 
 
-def _run(monkeypatch, symbols, seed=42):
+@pytest.mark.parametrize("freq, expected", [("B", 21), ("W-FRI", 4), ("ME", 1)])
+def test_block_length_follows_the_timeframe(freq, expected):
+    index = pd.date_range("2004-01-01", periods=200, freq=freq, tz="UTC")
+    curve = pd.Series(np.linspace(100_000.0, 150_000.0, 200), index=index)
+    assert _simulate(curve)[2] == expected
+
+
+@pytest.mark.parametrize("equity", [[-5_000.0], [100_000.0, -5_000.0, 20_000.0]])
+def test_wiped_out_account_reports_the_real_loss(equity):
+    """Includes an account wiped out on its first bar."""
+    daily = _simulate(pd.Series(equity, index=DAYS[:len(equity)]))
+    assert daily[0] == pytest.approx(1.05)
+    assert daily[1].max() == pytest.approx(1.05)
+    scored = _score(daily)
+    assert scored["mc_tail_dd"] == pytest.approx(1.05)
+    assert "High Tail Risk" in scored["mc_verdict"]
+
+
+@pytest.mark.parametrize("equity, capital", [
+    ([99_000.0], 100_000.0), ([1.0, 2.0, 3.0], 0.0), ([100_000.0, np.inf, 100_000.0], 100_000.0)])
+def test_tail_risk_is_not_available_without_usable_returns(equity, capital):
+    daily = simulate_daily_drawdowns(pd.Series(equity, index=DAYS[:len(equity)]), capital, 50)
+    scored = _score(daily)
+    assert scored["mc_verdict"] == "Tail Risk N/A" and scored["mc_score"] == 2
+    assert scored["mc_tail_dd"] is None and scored["mc_tail_method"] == "daily returns"
+
+
+def test_historical_drawdown_only_moves_the_rank():
+    simulated = np.linspace(0.01, 0.40, 40)
+    low, high = _score((0.10, simulated, 21)), _score((0.30, simulated, 21))
+    assert low["mc_dd_rank"] == 0.25 and high["mc_dd_rank"] == 0.75
+    assert low["mc_verdict"] == high["mc_verdict"] == "Robust"
+    assert low["mc_score"] == high["mc_score"] == 4
+
+
+def test_unseeded_draw_leaves_the_global_generator_alone():
+    """The edge test draws from np.random next, so its p-value must not move."""
+    before = np.random.get_state()[1:3]
+    simulate_daily_drawdowns(_curve(0.05), 100_000.0, 5)
+    after = np.random.get_state()[1:3]
+    assert np.array_equal(before[0], after[0]) and before[1] == after[1]
+
+
+def _run(monkeypatch, symbols, seed=42, sizing="fixed"):
     """Real pipeline: the same price path held in ``symbols`` equal positions."""
     for key, value in {"min_trades_for_mc": 5, "num_mc_simulations": 300, "mc_sampling": "iid",
                        "random_seed": seed, "allocation_per_trade": 0.9 / symbols,
                        "max_portfolio_heat": 1.0, "max_pct_adv": 0.0,
-                       "commission_per_share": 0.0}.items():
+                       "commission_per_share": 0.0, "position_sizing_method": sizing,
+                       "fixed_contracts_per_trade": 500}.items():
         monkeypatch.setitem(CONFIG, key, value)
     price = 100 * np.exp(np.cumsum(np.random.default_rng(3).normal(0.0002, 0.02, len(DAYS))))
     bars = pd.DataFrame({"Open": price, "High": price * 1.01, "Low": price * 0.99,
@@ -61,7 +113,7 @@ def _run(monkeypatch, symbols, seed=42):
         signal.iloc[1::20], signal.iloc[16::20] = 1, -1
         return df.assign(Signal=signal)
 
-    captured = {}
+    captured = {"tail": (None, None, None)}
     real = main.simulate_daily_drawdowns
 
     def spy(*args, **kwargs):
@@ -90,3 +142,10 @@ def test_random_seed_repeats_the_drawdowns(monkeypatch):
     _, other = _run(monkeypatch, 1, seed=43)
     assert np.array_equal(first, second)
     assert not np.array_equal(first, other)
+
+
+def test_fixed_contracts_keep_the_dollar_method(monkeypatch):
+    fixed, drawn = _run(monkeypatch, 1, sizing="fixed_contracts")
+    sized, _ = _run(monkeypatch, 1)
+    assert drawn is None and fixed["mc_tail_method"] == "closed trades"
+    assert (sized["mc_tail_method"], sized["mc_tail_block"]) == ("daily returns", 21)

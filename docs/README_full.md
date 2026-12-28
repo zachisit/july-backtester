@@ -671,21 +671,24 @@ Every strategy with 50+ trades is stress-tested with 1,000 simulations that rand
 | i.i.d. (default) | `"iid"` | Each trade is resampled independently. Fast and statistically standard. Assumes no autocorrelation between trades. |
 | Block-bootstrap | `"block"` | Consecutive *blocks* of trades are sampled as a unit, preserving win/loss streaks and regime clustering. Recommended when the Regime Heatmap shows the strategy only loses in one VIX bucket. Auto block size = `floor(sqrt(N))` (Politis-Romano rule of thumb). |
 
-Trades are resampled for the edge test (`No Significant Edge`). The drawdown flags below resample the account's **daily returns** instead, so compounding and positions held at the same time are counted correctly: single days under `"iid"`, 21-day blocks under `"block"`.
+Trades are resampled for the edge test (`No Significant Edge`). The tail-risk flags below resample the account's **daily returns** instead, in blocks of `mc_tail_block_days` (default 21 trading days, which is 4 returns on weekly data), so compounding, positions held at the same time and losing streaks are counted. `1` draws single days, which understates the risk when losses cluster. Runs sized with `fixed_contracts` keep resampling trades in dollars, because their profits don't scale with the account.
 
 | Score | Verdict | What It Means |
 | --- | --- | --- |
-| 5 | Robust | Consistent across simulations. Results are likely genuine. |
-| 3–4 | Good | Solid with minor concerns. Worth investigating further. |
-| 1–2 | Moderate | Some robustness concerns. Proceed with caution. |
-| <= 0 | Weak / Perf. Outlier | Results may be overfitted or luck-dependent. |
+| 4 | Robust | Significant edge, and simulated drawdowns stay under 50%. |
+| 0–2 | One flag | Either the edge or the drawdowns fall short. |
+| < 0 | Two flags | No significant edge, and drawdowns of 50% or more (or not available). |
+
+Runs from before this scoring (#768) have scores from -4 to 5 that include `DD Understated`. Don't compare the two.
 
 **Warning flags in MC Verdict:**
 
-- `Perf. Outlier` — The historical return was worse than 95% of simulations, meaning the actual results are *below* what random sampling would expect. Investigate why.
-- `DD Understated` — Historical drawdowns were better than median simulations. The backtest period may have been unusually favorable.
+- `No Significant Edge` — The average trade profit could plausibly be zero (bootstrap p-value of 0.05 or more).
 - `Moderate Tail Risk` — Worst-case simulations show 50–80% drawdown potential.
 - `High Tail Risk` — Worst-case simulations show >80% drawdown potential. High risk of ruin.
+- `Tail Risk N/A` — The account's returns can't be resampled, for example with a single day of history. Adds no points.
+
+The strategy verdict block also prints the simulated drawdown behind the label (95th percentile), how it was made, and how the actual drawdown ranks among the simulated ones. The rank is for information and doesn't change the score.
 
 ### Walk-Forward Analysis (WFA)
 
@@ -974,6 +977,10 @@ LLM verdict written to 'output/runs/2026-04-30_10-00-40/llm_verdict.json' (1/3 b
 | `trades` | int | Total trade count |
 | `mc_score` | float | Monte Carlo score (-999 = insufficient trades) |
 | `mc_verdict` | string | `"Robust"`, `"High Tail Risk"`, `"N/A (few trades)"`, etc. |
+| `mc_tail_dd` | float | 95th percentile simulated drawdown behind the tail-risk label (0.65 = 65%), or `null` |
+| `mc_tail_method` | string | `"daily returns"`, or `"closed trades"` for `fixed_contracts` sizing |
+| `mc_tail_block` | int | Returns (or trades) per resampled block |
+| `mc_dd_rank` | float | Share of simulated drawdowns no deeper than the actual one. Not scored |
 | `wfa_verdict` | string | `"Pass"`, `"Likely Overfitted"`, or `"N/A"` |
 | `wfa_rolling_verdict` | string | Rolling k-fold WFA verdict or `"N/A"` |
 | `equity_curve` | object | Monthly normalized equity (start = 100) for strategy + all benchmarks |
@@ -1215,7 +1222,8 @@ their `@register_strategy` decorator.
 | `min_trades_for_mc` | `50` | Minimum trades required to run Monte Carlo |
 | `num_mc_simulations` | `1000` | Number of Monte Carlo simulations per strategy |
 | `mc_sampling` | `"iid"` | MC sampling method: `"iid"` (independent, default) or `"block"` (block-bootstrap, preserves streaks) |
-| `mc_block_size` | `None` | Block size for `"block"` sampling. `None` = auto (`floor(sqrt(N))`) |
+| `mc_block_size` | `None` | Trades per block for `"block"` sampling. `None` = auto (`floor(sqrt(N))`) |
+| `mc_tail_block_days` | `21` | Trading days per block of account returns in the tail-risk test, converted to the timeframe. `1` = single days |
 | `save_individual_trades` | `True` | Save per-trade CSV logs to `raw_trades/` |
 | `save_only_filtered_trades` | `False` | If True, only save logs for strategies passing the display filters |
 | `mc_score_min_to_show_in_summary` | `-9999` | Minimum MC score to include in output table |

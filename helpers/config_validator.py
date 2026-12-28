@@ -129,6 +129,7 @@ KNOWN_KEYS: set[str] = {
     # SECTION 18: MC Sampling
     "mc_sampling",
     "mc_block_size",
+    "mc_tail_block_days",
     "random_seed",
     # SECTION 18b: Smoothness verdict profile
     "smoothness_profile",
@@ -310,6 +311,14 @@ def validate_config(config: dict) -> list[str]:
         for msg in validate_rotation_config(rot):
             warnings.append(msg)
             logger.warning(msg)
+
+    _tail_block = config.get("mc_tail_block_days")
+    if _tail_block is not None and (
+            isinstance(_tail_block, bool) or not isinstance(_tail_block, int) or _tail_block < 1):
+        msg = (f"WARNING: mc_tail_block_days must be a whole number of trading days >= 1, "
+               f"got {_tail_block!r}")
+        warnings.append(msg)
+        logger.warning(msg)
 
     # Value-level checks for the position-sizing numerics (#385). These four
     # are read via CONFIG.get(key, default) deep inside the entry loop in

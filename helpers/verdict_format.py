@@ -59,6 +59,21 @@ def _benchmark_margin_pp(result: Mapping, benchmark_label: str,
         return None
 
 
+def format_tail_drawdown(entry: Mapping) -> str | None:
+    """The simulated drawdown behind the MC tail-risk label, and how it was made.
+
+    ``entry`` is a result dict or an ``llm_verdict.json`` strategy entry. ``None``
+    when no Monte Carlo ran, or for a run from before these fields existed.
+    """
+    method = entry.get("mc_tail_method")
+    if not method:
+        return None
+    if entry.get("mc_tail_dd") is None:
+        return f"N/A ({method} could not be simulated)"
+    return (f"{entry['mc_tail_dd']:.1%} (95th pct, {method}, blocks of {entry['mc_tail_block']}); "
+            f"actual DD as deep or deeper than {entry['mc_dd_rank']:.0%} of simulations")
+
+
 def format_strategy_verdict_lines(result: Mapping,
                                   benchmark_returns: Mapping[str, float] | None = None,
                                   indent: str = "  ") -> list[str]:
@@ -92,9 +107,9 @@ def format_strategy_verdict_lines(result: Mapping,
         pv = result.get("mc_edge_pvalue")
         pv_part = f" [edge p={pv:.3f}]" if isinstance(pv, (int, float)) else ""
         lines.append(f"{indent}MC:         {mc_v}{score_part}{pv_part}")
-    mc_note = result.get("mc_sampling_note")
-    if mc_note:
-        lines.append(f"{indent}  note: {mc_note}")
+    tail = format_tail_drawdown(result)
+    if tail:
+        lines.append(f"{indent}Tail DD:    {tail}")
 
     # WFA
     wfa = result.get("wfa_verdict")

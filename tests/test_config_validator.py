@@ -118,3 +118,13 @@ class TestValidateConfig:
         ]
         for key in expected_samples:
             assert key in KNOWN_KEYS, f"KNOWN_KEYS missing '{key}'"
+
+
+class TestMcTailBlockDays:
+    @pytest.mark.parametrize("value", [0, -5, 1.5, "21", True])
+    def test_bad_values_warn(self, value):
+        assert any("mc_tail_block_days" in w for w in validate_config({"mc_tail_block_days": value}))
+
+    @pytest.mark.parametrize("value", [1, 21, None])
+    def test_good_values_are_silent(self, value):
+        assert validate_config({"mc_tail_block_days": value}) == []

@@ -9,9 +9,9 @@ bootstrap") passes ~95% of the time for ANY strategy, because the bootstrap is
 centred on the historical sum. And the legacy drawdown test compared the
 daily mark-to-market drawdown against a closed-trade drawdown distribution.
 
-Score range and verdict vocabulary are unchanged (-4..+5; "Robust" when no
-flags), so summary sorting/filtering and the "DD Understated" caveat keep
-working.
+The score runs from -3 to +4; "Robust" means no flags. "DD Understated" is no
+longer scored (#768): the historical drawdown is below the simulated median
+about half the time with nothing wrong. ``mc_dd_rank`` reports where it ranks.
 """
 import numpy as np
 
@@ -20,8 +20,8 @@ from helpers.monte_carlo import _equity_and_drawdown
 EDGE_P_THRESHOLD = 0.05
 MODERATE_TAIL_DD = 0.50
 HIGH_TAIL_DD = 0.80
+TAIL_BLOCK_DAYS = 21  # one trading month
 _MIN_BOOT = 1000
-_BLOCK_DAYS = 21  # one trading month
 
 
 def bootstrap_mean_pvalue(trade_pnl_list, n_boot=_MIN_BOOT, rng=None,
@@ -78,79 +78,92 @@ def closed_trade_drawdown(trade_pnl_list, initial_capital):
     return float(dd)
 
 
-def _max_drawdowns(returns):
-    """Max drawdown of each compounded path; ``returns`` has one path per row."""
-    paths = np.cumprod(np.hstack([np.ones((len(returns), 1)), 1 + returns]), axis=1)
-    return (1 - paths / np.maximum.accumulate(paths, axis=1)).max(axis=1)
+def _max_drawdowns(growth):
+    """Max drawdown of each compounded path; ``growth`` (1 + return) has one path per row.
+
+    Follows each path as a share of its running peak, which can't overflow. A
+    path that reaches zero stays there, so losses above 100% keep their size.
+    """
+    level = lowest = np.ones(len(growth))
+    for day in growth.T:
+        level = np.where(level > 0, np.minimum(level * day, 1.0), level)
+        lowest = np.minimum(lowest, level)
+    return 1 - lowest
 
 
 def simulate_daily_drawdowns(timeline, initial_capital, num_simulations=1000,
-                             rng=None, sampling="iid"):
+                             rng=None, block_days=TAIL_BLOCK_DAYS):
     """Resample the account's daily returns into max drawdowns.
 
     Shuffling trade P&L in dollars puts late, large trades on the small starting
     balance (drawdown too high) and treats positions held together as separate
     (too low). Daily account returns have neither problem.
-    ``sampling="iid"`` draws single days, ``"block"`` circular 21-day blocks.
+    ``block_days`` is the length in trading days of the circular blocks drawn,
+    converted to the curve's own spacing (21 days = 4 weekly returns). 1 = single
+    returns, which understates the risk when losses cluster.
 
-    Returns ``(historical max drawdown, simulated max drawdowns)``, or ``None``
-    without a curve of at least two days.
+    Returns ``(historical max drawdown, simulated max drawdowns, returns per
+    block)``, all ``None`` when the curve can't be resampled: a single day,
+    infinite equity or no starting capital.
     """
-    if timeline is None:
-        return None
+    unavailable = (None, None, None)
+    if timeline is None or initial_capital <= 0:
+        return unavailable
     equity = timeline.dropna()
-    equity = equity.groupby(equity.index.normalize()).last().to_numpy(dtype=float)
-    # Returns are undefined after a wiped-out account: end on a -100% day.
+    equity = equity.groupby(equity.index.normalize()).last()
+    # Returns are undefined after a wiped-out account: end on that day.
     wiped = np.flatnonzero(equity <= 0)
     if len(wiped):
-        equity = np.append(equity[:wiped[0]], 0.0)
-    equity = np.concatenate(([float(initial_capital)], equity))
-    returns = np.diff(equity) / equity[:-1]
-    n = len(returns)
-    if n < 2:
-        return None
+        equity = equity.iloc[:wiped[0] + 1]
+    n = len(equity)
+    if not np.isfinite(equity).all() or (n < 2 and not len(wiped)):
+        return unavailable
+    growth = equity.to_numpy(dtype=float) / np.append(float(initial_capital), equity[:-1])
 
-    gen = rng if rng is not None else np.random
-    draw = gen.integers if hasattr(gen, "integers") else gen.randint
-    size = min(n, _BLOCK_DAYS) if sampling == "block" else 1
+    days = equity.index.tz_localize(None).to_numpy().astype("datetime64[D]")
+    spacing = np.median(np.busday_count(days[:-1], days[1:])) if n > 1 else 1
+    size = min(n, max(1, round(block_days / max(1, spacing))))
     n_blocks = int(np.ceil(n / size))
+    gen = rng if rng is not None else np.random.default_rng()
     simulated = []
     chunk = max(1, 2_000_000 // n)  # bounds the paths held in memory at once
     for done in range(0, num_simulations, chunk):
         k = min(chunk, num_simulations - done)
-        starts = draw(0, n, size=(k, n_blocks))
-        days = ((starts[:, :, None] + np.arange(size)) % n).reshape(k, -1)[:, :n]
-        simulated.append(_max_drawdowns(returns[days]))
-    return float(_max_drawdowns(returns[None, :])[0]), np.concatenate(simulated)
+        starts = gen.integers(0, n, size=(k, n_blocks))
+        picks = ((starts[:, :, None] + np.arange(size)) % n).reshape(k, -1)[:, :n]
+        simulated.append(_max_drawdowns(growth[picks]))
+    return float(_max_drawdowns(growth[None, :])[0]), np.concatenate(simulated), size
 
 
 def analyze_mc_results_v2(result, mc_results, trade_pnl_list, rng=None, n_boot=None,
                           sampling="iid", block_size=None, daily_drawdowns=None):
     """Score a strategy against its Monte Carlo results.
 
-    Points (same total range as legacy):
+    Points (-3..+4):
       1. Edge test: bootstrap p-value of mean P&L < 0.05 -> +2, else -1
          ("No Significant Edge").
-      2. DD realism: historical DD >= MC median DD -> +1, else -1
-         ("DD Understated").
-      3. Tail risk: MC 95th pct DD < 50% -> +2; < 80% -> -1
+      2. Tail risk: MC 95th pct DD < 50% -> +2; < 80% -> -1
          ("Moderate Tail Risk"); else -2 ("High Tail Risk").
 
-    ``daily_drawdowns`` is the pair from ``simulate_daily_drawdowns`` and feeds
-    points 2 and 3. Without it both use closed-trade drawdowns.
+    ``daily_drawdowns`` is the result of ``simulate_daily_drawdowns``; without
+    simulated drawdowns in it the tail test adds no points ("Tail Risk N/A").
+    ``None`` uses the closed-trade drawdowns in ``mc_results``, for profits that
+    don't scale with the account. ``mc_dd_rank`` is the share of simulated
+    drawdowns no deeper than the historical one, for information only.
     ``rng`` is an optional numpy Generator for reproducibility.
     """
     if mc_results is None:
         return {"mc_verdict": "N/A (Low Trades)", "mc_score": 0}
 
-    initial = result['initial_capital']
-    closed_dd = closed_trade_drawdown(trade_pnl_list, initial)
-    closed = (closed_dd, mc_results['max_drawdowns'])
-    # Each test picks its own drawdowns, so one can change without the other.
-    hist_dd, realism_dds = daily_drawdowns or closed
-    _, tail_dds = daily_drawdowns or closed
-    mc_median_dd = np.percentile(realism_dds, 50)
-    mc_95th_dd = np.percentile(tail_dds, 95)
+    closed_dd = closed_trade_drawdown(trade_pnl_list, result['initial_capital'])
+    if daily_drawdowns is None:
+        method, hist_dd, tail_dds = "closed trades", closed_dd, mc_results['max_drawdowns']
+        block = 1
+        if sampling == "block":
+            block = int(block_size or max(1, int(len(trade_pnl_list) ** 0.5)))
+    else:
+        method = "daily returns"
+        hist_dd, tail_dds, block = daily_drawdowns
 
     p_val = bootstrap_mean_pvalue(trade_pnl_list, n_boot or _MIN_BOOT, rng,
                                   sampling=sampling, block_size=block_size)
@@ -164,24 +177,28 @@ def analyze_mc_results_v2(result, mc_results, trade_pnl_list, rng=None, n_boot=N
         score -= 1
         verdicts.append("No Significant Edge")
 
-    if hist_dd >= mc_median_dd:
-        score += 1
+    tail_dd = dd_rank = None
+    if tail_dds is None:
+        verdicts.append("Tail Risk N/A")
     else:
-        score -= 1
-        verdicts.append("DD Understated")
-
-    if mc_95th_dd < MODERATE_TAIL_DD:
-        score += 2
-    elif mc_95th_dd < HIGH_TAIL_DD:
-        score -= 1
-        verdicts.append("Moderate Tail Risk")
-    else:
-        score -= 2
-        verdicts.append("High Tail Risk")
+        tail_dd = float(np.percentile(tail_dds, 95))
+        dd_rank = float(np.mean(tail_dds <= hist_dd))
+        if tail_dd < MODERATE_TAIL_DD:
+            score += 2
+        elif tail_dd < HIGH_TAIL_DD:
+            score -= 1
+            verdicts.append("Moderate Tail Risk")
+        else:
+            score -= 2
+            verdicts.append("High Tail Risk")
 
     return {
         "mc_verdict": ", ".join(verdicts) if verdicts else "Robust",
         "mc_score": score,
         "mc_edge_pvalue": round(p_val, 4),
         "mc_closed_trade_dd": round(closed_dd, 4),
+        "mc_tail_dd": None if tail_dd is None else round(tail_dd, 4),
+        "mc_tail_method": method,
+        "mc_tail_block": block,
+        "mc_dd_rank": None if dd_rank is None else round(dd_rank, 4),
     }

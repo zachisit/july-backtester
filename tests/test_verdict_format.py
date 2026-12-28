@@ -146,3 +146,19 @@ class TestPrintFunction:
         buf = io.StringIO()
         verdict_format.print_strategy_verdicts([_result()], _BENCH, file=buf)
         assert "STRATEGY VERDICTS" in buf.getvalue()
+
+
+class TestTailDrawdownLine:
+    FIELDS = {"mc_tail_dd": 0.652, "mc_tail_method": "daily returns", "mc_tail_block": 21,
+              "mc_dd_rank": 0.43}
+
+    def test_drawdown_method_block_and_rank_are_shown(self):
+        lines = verdict_format.format_strategy_verdict_lines(_result(**self.FIELDS), _BENCH)
+        line = next(l for l in lines if "Tail DD:" in l)
+        assert "65.2% (95th pct, daily returns, blocks of 21)" in line
+        assert "as deep or deeper than 43% of simulations" in line
+
+    def test_unavailable_and_older_runs(self):
+        unavailable = {**self.FIELDS, "mc_tail_dd": None, "mc_dd_rank": None}
+        assert verdict_format.format_tail_drawdown(unavailable).startswith("N/A")
+        assert verdict_format.format_tail_drawdown(_result()) is None

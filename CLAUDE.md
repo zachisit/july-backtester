@@ -30,7 +30,7 @@ helpers/extra_symbols.py           # Per-strategy extra_symbols (#569): validate
 helpers/simulations.py             # Single-asset trade simulation engine
 helpers/portfolio_simulations.py   # Multi-asset portfolio simulation engine
 helpers/monte_carlo.py             # Monte Carlo resampling (Do-Not-Touch); legacy scoring kept for mc_score_legacy
-helpers/mc_scoring.py              # MC scoring v2 (analyze_mc_results_v2): bootstrap edge test, DD realism and tail risk on daily account returns (simulate_daily_drawdowns)
+helpers/mc_scoring.py              # MC scoring v2 (analyze_mc_results_v2): bootstrap edge test + tail risk from daily account returns (simulate_daily_drawdowns)
 helpers/summary.py                 # Report generation, S3 upload; dynamic benchmark columns via _build_benchmark_columns(); _get_t1_cols()/_get_t2_cols()/_T3_COLS/_VERBOSE_SHORT_NAMES control tiered table layout; _print_table() handles all bordered terminal output
 helpers/wfa.py                     # Walk-Forward Analysis (get_split_date, split_trades, evaluate_wfa)
 helpers/wfa_rolling.py             # Rolling multi-fold WFA (get_fold_dates, evaluate_rolling_wfa)
@@ -156,7 +156,8 @@ Both failures are **silent**: `gh` exits 0 and prints a URL. Nothing tells you t
 "htb_rate_annual": 0.0           # annual hard-to-borrow rate debited daily on short positions; 0.0 = off (e.g. 0.02 easy-to-borrow)
 "short_margin_requirement": 0.5  # equity short collateral as fraction of notional, reserved from buying power (#430); 0.0 = legacy unbounded shorts
 "mc_sampling": "iid"             # "iid" = independent; "block" = block-bootstrap; "auto" = block for concentrated_futures profile else iid
-"mc_block_size": None            # block size for block-bootstrap; None = auto floor(sqrt(N))
+"mc_block_size": None            # trades per block for block-bootstrap; None = auto floor(sqrt(N))
+"mc_tail_block_days": 21         # tail-risk test: trading days per block of account returns, converted to the timeframe; 1 = single days (#768)
 "random_seed": None              # None = unseeded (legacy); int (e.g. 42) = reproducible MC, bootstrap p-value and noise injection (#439); CLI: --seed
 "smoothness_profile": "auto"     # smoothness-verdict thresholds: "auto"|"equity"|"concentrated_futures"
 "volume_impact_coeff": 0.0       # square-root market impact coefficient; 0.0 = disabled
@@ -805,10 +806,11 @@ Controlled by config keys in SECTION 18:
 | `random_seed` | `None` | `None` = unseeded (legacy). An int makes MC scores, the `mc_edge_pvalue` bootstrap and noise injection reproducible (see "Reproducible randomness" below) |
 | `mc_sampling` | `"iid"` | `"iid"` = independent resampling (original behaviour); `"block"` = block-bootstrap; `"auto"` = block for a `concentrated_futures` smoothness profile, else iid |
 | `mc_block_size` | `None` | Trades per block. `None` = auto: `floor(sqrt(N))` (Politis-Romano rule of thumb) |
+| `mc_tail_block_days` | `21` | Trading days per block in the tail-risk test, which resamples account returns, not trades (see "MC Scoring v2") |
 
 - **`"iid"` (default)**: trades are resampled independently, each with equal probability. Fast and statistically clean for strategies with no autocorrelation.
 - **`"block"`**: consecutive blocks of `block_size` trades are sampled as a unit, preserving win/loss streaks and regime clustering. Use when the strategy shows known regime dependency (e.g., consistently loses only during bear markets / high-VIX periods identified by the Regime Heatmap).
-- **`"auto"` (issue #243)**: resolved per strategy in `main.py::run_single_simulation` via `helpers.smoothness_profiles.resolve_mc_sampling` — a `concentrated_futures` profile (single-instrument regime-dependent strategy, e.g. Sleeve A) gets `"block"`, everything else `"iid"`. This calibrates the MC **"DD-Understated"** verdict, which i.i.d. resampling structurally trips for that strategy class. Applied via a **scoped `CONFIG["mc_sampling"]` override** (restored in a `finally`) around the MC call — `helpers/monte_carlo.py` is Do-Not-Touch, so the effective method is chosen at the caller. The effective value is stored on the result as `mc_sampling_effective` and feeds `mc_sampling_caveat` (so the "consider block" note stays silent once block is actually used). Default stays `"iid"` → opt-in, no change to existing runs.
+- **`"auto"` (issue #243)**: resolved per strategy in `main.py::run_single_simulation` via `helpers.smoothness_profiles.resolve_mc_sampling` — a `concentrated_futures` profile (single-instrument regime-dependent strategy, e.g. Sleeve A) gets `"block"`, everything else `"iid"`. This keeps that strategy class's win/loss streaks in the edge test. Applied via a **scoped `CONFIG["mc_sampling"]` override** (restored in a `finally`) around the MC call — `helpers/monte_carlo.py` is Do-Not-Touch, so the effective method is chosen at the caller. The effective value is stored on the result as `mc_sampling_effective`. Default stays `"iid"` → opt-in, no change to existing runs.
 - **Reproducible randomness (#439)**: with `random_seed` set, `run_single_simulation` seeds the process-global `np.random` right before `run_monte_carlo_simulation` (Do-Not-Touch module) with `helpers.rng.derive_seed(seed, portfolio, strat_name, "mc")` (crc32 over JSON-encoded label components, so embedded separators cannot merge components) and restores the prior global state afterwards; the `analyze_mc_results_v2` bootstrap gets `np.random.default_rng(derive_seed(seed, portfolio, strat_name, "boot"))`; `inject_price_noise(df, pct, rng=)` gets `default_rng(derive_seed(seed, "noise", symbol))`. Seeds depend only on labels, never on worker/fork state, so results are identical across runs and `max_workers`. `None` = legacy unseeded behaviour (forked workers may share RNG state). Recommended for reproducible runs: `42` / `--seed 42`.
 - **Auto block size**: `max(1, int(N ** 0.5))`. For 100 trades → blocks of 10; for 400 trades → blocks of 20.
 - **Circular wrap**: blocks that extend past the end of the trade list wrap around — no trades are omitted and edge blocks are not under-represented.
@@ -824,15 +826,14 @@ The curve-smoothness verdict (`compute_smoothness` in `helpers/llm_verdict.py`) 
 - `SMOOTHNESS_PROFILES` — `"equity"` (default; the legacy constants **byte-for-byte**) and `"concentrated_futures"` (looser: `r2_min` 0.70, `positive_months_min` 45, `longest_flat_max` 24, `upthrust_max` 6, `worst_month_min` -20).
 - `get_thresholds(profile)` — `None` → equity defaults (no-regression); a name → that profile (unknown → equity + `[WARNING]`); a `dict` → partial/full override merged over equity defaults.
 - `resolve_profile_name(symbols, config)` — precedence: (1) explicit `config["smoothness_profile"]` if not `"auto"`; (2) `"auto"` → derive from the portfolio's instrument **asset class** via `resolve_instrument` (all symbols futures → `concentrated_futures`, else `equity`); (3) `equity` fallback.
-- `mc_sampling_caveat(mc_verdict, profile, mc_sampling)` — reporting-layer note folding in the MC **"DD Understated"** flag: fires only for a non-equity profile with a "DD Understated" verdict under `mc_sampling="iid"`, recommending `mc_sampling="block"` (block-bootstrap preserves the streak clustering these strategies live on). **Never touches `helpers/monte_carlo.py` or the MC score.**
 
 **Config**: `smoothness_profile` (SECTION 18b, default `"auto"`) — `"auto"` | `"equity"` | `"concentrated_futures"`.
 
-**Wiring**: `compute_smoothness(timeline, profile=None)` gains an optional profile (None = byte-identical equity default) and echoes the applied profile back in the `"profile"` result key. The worker (`main.py::run_single_simulation`) resolves the profile from `portfolio_data` symbols + `CONFIG`, stores `result["smoothness_profile"]` and (when applicable) `result["mc_sampling_note"]`, and passes the profile to `compute_smoothness`. The verdict is surfaced with its profile tag in **all** existing surfaces: `llm_verdict.json` (`smoothness_profile` + `curve_smoothness.profile` + `mc_sampling_note`), the terminal STRATEGY VERDICTS block (`helpers/verdict_format.py`), the PDF tearsheet (`trade_analyzer/report_generator.py`), and the verbose summary tables (`helpers/summary.py` — new `Smooth Prof.` column, short name `Prof`).
+**Wiring**: `compute_smoothness(timeline, profile=None)` gains an optional profile (None = byte-identical equity default) and echoes the applied profile back in the `"profile"` result key. The worker (`main.py::run_single_simulation`) resolves the profile from `portfolio_data` symbols + `CONFIG`, stores `result["smoothness_profile"]`, and passes the profile to `compute_smoothness`. The verdict is surfaced with its profile tag in **all** existing surfaces: `llm_verdict.json` (`smoothness_profile` + `curve_smoothness.profile`), the terminal STRATEGY VERDICTS block (`helpers/verdict_format.py`), the PDF tearsheet (`trade_analyzer/report_generator.py`), and the verbose summary tables (`helpers/summary.py` — new `Smooth Prof.` column, short name `Prof`).
 
 **No-regression guarantee**: default runs (`smoothness_profile="auto"` with equity portfolios, or `profile=None`) produce the exact legacy grades — `smooth_verdict` stays the raw `SMOOTH/ACCEPTABLE/ROUGH` string.
 
-**Tests**: `tests/test_smoothness_profiles.py` — profile thresholds, dict-override merge, `resolve_profile_name` (explicit/auto/mixed/empty), byte-identical equity default, looser-profile-never-adds-failures invariant, and the MC caveat gating.
+**Tests**: `tests/test_smoothness_profiles.py` — profile thresholds, dict-override merge, `resolve_profile_name` (explicit/auto/mixed/empty), byte-identical equity default, and looser-profile-never-adds-failures invariant.
 
 ## Recovery Time
 
@@ -1022,17 +1023,21 @@ In `helpers/summary.py::generate_per_portfolio_summary()`, Step 4b's `save_only_
 
 ## MC Scoring v2 (#429)
 
-`helpers/mc_scoring.py::analyze_mc_results_v2` produces `mc_score` / `mc_verdict` (range -4..5, "Robust" = no flags). The legacy `analyze_mc_results` (helpers/monte_carlo.py, unchanged) still runs and is kept in `mc_score_legacy` / `mc_verdict_legacy` for one release.
+`helpers/mc_scoring.py::analyze_mc_results_v2` produces `mc_score` / `mc_verdict` (range -3..4, "Robust" = no flags). The legacy `analyze_mc_results` (helpers/monte_carlo.py, unchanged) still runs and is kept in `mc_score_legacy` / `mc_verdict_legacy` for one release.
 
 | Test | Pass | Fail | Flag |
 | --- | --- | --- | --- |
 | Edge: one-sided bootstrap p-value of mean trade P&L (resampling demeaned P&L) | p < 0.05: +2 | -1 | `No Significant Edge` |
-| DD realism: historical DD >= MC median DD (both from daily account equity) | +1 | -1 | `DD Understated` |
 | Tail risk: MC 95th pct DD (daily account equity) | <50%: +2 | <80%: -1; else -2 | `Moderate/High Tail Risk` |
 
-- **Drawdowns come from daily account returns (#768)**: `simulate_daily_drawdowns(timeline, initial_capital, n, rng, sampling)` resamples the daily returns of `portfolio_timeline` (last bar per calendar day, starting from `initial_capital`) and compounds them. Shuffling trade P&L in dollars put late, large trades on the starting balance (drawdowns over 100%) and treated positions held together as separate (too low). The effective `mc_sampling` picks single days (`"iid"`) or circular 21-day blocks (`"block"`); `mc_block_size` counts trades and applies only to the edge test and the legacy score. An account that reaches zero ends on a -100% day. Seeded with `derive_seed(seed, portfolio, strat_name, "tail")`. `run_monte_carlo_simulation` still runs for the legacy fields; without `daily_drawdowns` the scorer falls back to closed-trade drawdowns.
+- **Tail risk comes from daily account returns (#768)**: `simulate_daily_drawdowns(timeline, initial_capital, n, rng, block_days)` resamples the daily returns of `portfolio_timeline` (last bar per calendar day, starting from `initial_capital`) in circular blocks and compounds them. Shuffling trade P&L in dollars put late, large trades on the starting balance (drawdowns over 100%) and treated positions held together as separate (too low). `mc_tail_block_days` (default 21 trading days) is converted with the curve's own spacing: 21 daily, 4 weekly, 1 monthly return. `1` = single days, which understates the risk when losses cluster. `mc_sampling` / `mc_block_size` count trades and apply to the edge test, the legacy score and the dollar method below.
+- **`position_sizing_method: "fixed_contracts"` keeps the dollar method** (`mc_results['max_drawdowns']`), because its profits don't scale with the account.
+- A wiped-out account ends on that day and keeps its real loss (105% stays 105%). One day of history, infinite equity or no starting capital gives `Tail Risk N/A` with no points, never the dollar method.
+- **"DD Understated" is not scored (#768)**: with nothing wrong it fires about half the time. `mc_dd_rank` (share of simulated drawdowns no deeper than the historical one) is shown for information.
+- The tail draw has its own generator: `derive_seed(seed, portfolio, strat_name, "tail")`, or a fresh one when unseeded, so it never moves the edge p-value.
+- `mc_score` can't be compared with runs from before #768 (-4..5).
 - The legacy "historical >= 5th percentile" test was near-tautological (passed ~100% of zero-edge strategies); the legacy DD test compared daily-MTM drawdown to a closed-trade distribution.
-- `main.py` sorts trades by `ExitDate` before MC and scoring (end-of-backtest/delisting closes are appended after the loop). Extra result keys: `mc_edge_pvalue`, `mc_closed_trade_dd`.
+- `main.py` sorts trades by `ExitDate` before MC and scoring (end-of-backtest/delisting closes are appended after the loop). Extra result keys: `mc_edge_pvalue`, `mc_closed_trade_dd`, `mc_tail_dd`, `mc_tail_method`, `mc_tail_block`, `mc_dd_rank` (the last four are also in `llm_verdict.json`, the terminal verdict block and the tearsheet's Strategy Verdict).
 - Functions accept an optional numpy `rng` (Generator) for deterministic seeding.
 - The edge bootstrap receives the effective MC sampling method and `mc_block_size`; block mode resamples circular blocks for the edge test too. IID sampling of serially dependent trades can otherwise report a false significant edge even when the risk simulation uses blocks. Block sums use bounded-memory prefix sums.
 - Tests: `tests/test_mc_scoring.py`, `tests/test_mc_daily_drawdown.py`.

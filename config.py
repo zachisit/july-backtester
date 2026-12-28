@@ -202,9 +202,12 @@ CONFIG = {
     # ============================================================
     "mc_sampling": "iid",           # "iid" = independent; "block" = block-bootstrap;
                                     # "auto" = block for a concentrated_futures smoothness
-                                    # profile, else iid (calibrates the MC "DD-Understated"
-                                    # verdict for single-instrument regime-dependent strategies)
-    "mc_block_size": None,          # None = auto floor(sqrt(N))
+                                    # profile, else iid (keeps the win/loss streaks of
+                                    # single-instrument regime-dependent strategies).
+                                    # Trades only: tail risk uses mc_tail_block_days
+    "mc_block_size": None,          # trades per block; None = auto floor(sqrt(N))
+    "mc_tail_block_days": 21,       # tail-risk test: trading days per block of account returns,
+                                    # converted to the timeframe (4 weekly bars). 1 = single days
     "random_seed": None,            # None = unseeded (legacy: MC / bootstrap p-value / noise differ
                                     # run to run). An int (e.g. 42) makes MC scores, the edge p-value
                                     # and noise injection reproducible; seeds are derived per

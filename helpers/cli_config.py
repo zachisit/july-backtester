@@ -689,7 +689,7 @@ _SECTIONS: list[tuple[str, str, list[dict]]] = [
         {
             "flag": "--mc-sims <int>",
             "config_key": "num_mc_simulations",
-            "desc": "Number of Monte Carlo simulation runs. MC Score (-4..5) = bootstrap edge test on mean trade P&L (p<0.05: +2, else -1 'No Significant Edge') + daily-equity DD realism (+1/-1 'DD Understated') + tail risk (+2/-1/-2).",
+            "desc": "Number of Monte Carlo simulation runs. MC Score (-3..4) = bootstrap edge test on mean trade P&L (p<0.05: +2, else -1 'No Significant Edge') + tail risk from daily account returns (+2/-1/-2).",
             "options": None,
             "example": "python main.py --mc-sims 2000",
         },
@@ -703,7 +703,7 @@ _SECTIONS: list[tuple[str, str, list[dict]]] = [
         {
             "flag": "--mc-sampling <str>",
             "config_key": "mc_sampling",
-            "desc": "Resampling method. iid = independent. block = preserves streaks/regimes.",
+            "desc": "How trades are resampled for the edge test. iid = independent. block = preserves streaks/regimes. Tail risk uses mc_tail_block_days.",
             "options": "iid | block",
             "example": "python main.py --mc-sampling block",
         },

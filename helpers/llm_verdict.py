@@ -79,6 +79,10 @@ def generate_llm_verdict(all_results, benchmark_returns, run_id=None, output_dir
             "trades": result.get("Trades"),
             "mc_score": result.get("mc_score"),
             "mc_verdict": result.get("mc_verdict"),
+            "mc_tail_dd": result.get("mc_tail_dd"),
+            "mc_tail_method": result.get("mc_tail_method"),
+            "mc_tail_block": result.get("mc_tail_block"),
+            "mc_dd_rank": result.get("mc_dd_rank"),
             "wfa_verdict": result.get("wfa_verdict"),
             "wfa_rolling_verdict": result.get("wfa_rolling_verdict"),
             "equity_curve": curve,
@@ -86,15 +90,6 @@ def generate_llm_verdict(all_results, benchmark_returns, run_id=None, output_dir
             "curve_smoothness": smoothness,
             "smoothness_profile": profile_name,
         }
-
-        # Fold in the MC "DD Understated" caveat for concentrated/regime-dependent
-        # strategies scored under i.i.d. resampling (reporting-layer only).
-        from helpers.smoothness_profiles import mc_sampling_caveat
-        _mc_note = result.get("mc_sampling_note") or mc_sampling_caveat(
-            result.get("mc_verdict"), profile_name, CONFIG.get("mc_sampling", "iid")
-        )
-        if _mc_note:
-            entry["mc_sampling_note"] = _mc_note
 
         strategy_entries.append(entry)
 
