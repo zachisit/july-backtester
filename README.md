@@ -389,6 +389,12 @@ The Parquet provider is source-agnostic: it reads one file per symbol, named
 `DatetimeIndex`. It does not care how those files were produced — a Norgate export,
 a Polygon pull, or anything else that writes that shape.
 
+On a case-sensitive disk, the default lookup tries the requested symbol, then
+its uppercase and lowercase spellings with `.parquet`. If none exists, it matches
+the whole filename ignoring case, so `GOOG` also finds `Goog.parquet`. If
+several files match at this step, the first name in Python string order wins.
+The stricter `identity_safe_loading` mode skips this fallback.
+
 ```bash
 python main.py --provider parquet --parquet-dir /path/to/your/parquet/files
 ```

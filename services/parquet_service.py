@@ -148,15 +148,18 @@ def _find_parquet_exact(symbol: str, parquet_dir: str) -> str | None:
         if exact_path:
             break
 
-    # Brute-force case-insensitive scan
+    # Directory order varies. Break ties on the original names without
+    # sorting the whole listing for every symbol.
     if exact_path is None:
         for safe in spellings:
-            target = f"{safe.upper()}.parquet"
-            for fname in listing:
-                if fname.upper() == target:
-                    exact_path, exact_safe = os.path.join(parquet_dir, fname), safe
-                    break
-            if exact_path:
+            target = f"{safe}.parquet".upper()
+            matches = (
+                fname for fname in listing
+                if fname.upper() == target and os.path.isfile(os.path.join(parquet_dir, fname))
+            )
+            match = min(matches, default=None)
+            if match is not None:
+                exact_path, exact_safe = os.path.join(parquet_dir, match), safe
                 break
 
     if exact_path is not None:

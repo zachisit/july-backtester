@@ -519,6 +519,10 @@ Under `data_provider = "parquet"`, an index-prefixed request (`I:VIX`, `$I:VIX`,
 - **New-user path**: the `--init` wizard (writes the key, `price_adjustment: "none"`, `pit_warmup_days: 0`, strips index tickers from `comparison_tickers`; all restored when switching away; works on the tracked `config.py`, which is the path every new user takes), `examples/configs/config_databento.py`, or `--provider databento --set price_adjustment=none`. README has the user-facing section.
 - **Tests** (all offline; nothing here may call the paid API): `tests/test_databento_service.py` (real DBN decoder), `tests/test_databento_e2e.py` (full `main.py` runs against `tests/_databento_fake.py`, which serves genuine DBN bytes, models dataset start dates, and must redirect the cache), `tests/test_init_wizard_databento.py`.
 
+### Parquet: mixed-case filenames (#758)
+
+In `_find_parquet_exact`, keep the direct file probes first. The fallback compares the whole name including the extension, ignores directories and takes the smallest matching filename in Python string order. This keeps the result independent of directory order and gives a mixed-case bare file priority over dated history.
+
 ### Parquet: the dated-file fallback matches `TICKER-YYYYMM` only
 
 In `services/parquet_service.py`, `_dated_parquet_files(listing, safe)` is the one rule for what counts as a ticker's delisted history: `<TICKER>-` plus exactly six digits plus `.parquet`, any case (the same six-digit suffix `rule_based_universe` and `pit_universe` read). The fallback lookup, the masked-history warning and the `_multi_` ambiguity message all use it. Before, any `<TICKER>-*.parquet` counted, so a request for `ALL` loaded the preferred share `ALL-B` when no `ALL` file existed, and an unrelated `ALTR-B` next to a single `ALTR-201512` turned a loadable security into an "ambiguous" refusal. **Results-changing:** parquet runs that requested such a ticker loaded another security's prices or dropped a valid one (listed in HISTORY). Exact-file precedence, share-class aliases and the refusal to merge several dated securities are unchanged. Tests: `tests/test_parquet_security_identity.py`.
