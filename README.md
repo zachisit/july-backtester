@@ -14,6 +14,8 @@ Tests trading strategies against full historical US equity data, runs 1,000-path
 
 Supports Polygon, Norgate, Yahoo Finance, Databento, local CSV, and local Parquet. Free to run against Yahoo Finance with no API key.
 
+For CSV files with both `Close` and an adjusted close column, the reader uses `Close` regardless of column order. Files with only `Adj Close` or `Adjusted Close` still work.
+
 Full reference: [docs/README_full.md](docs/README_full.md)
 
 ---

@@ -113,9 +113,16 @@ def _find_csv(symbol: str, csv_dir: str) -> str | None:
 
 def _normalise_columns(df: pd.DataFrame) -> pd.DataFrame:
     """
-    Rename columns to their canonical equivalents in-place (returns new df).
+    Return a frame with canonical column names.
     Date-like columns → "Date"; OHLCV columns → Title-Case canonical names.
     """
+    # Prefer the close on the same price basis as Open, High and Low (#667).
+    if any(col.strip().lower() == "close" for col in df.columns):
+        adjusted = [col for col in df.columns
+                    if col.strip().lower() in ("adj close", "adjusted close")]
+        if adjusted:
+            df = df.drop(columns=adjusted)
+
     col_map: dict[str, str] = {}
     for col in df.columns:
         key = col.strip().lower()
@@ -124,8 +131,7 @@ def _normalise_columns(df: pd.DataFrame) -> pd.DataFrame:
         elif key in _COL_ALIASES:
             col_map[col] = _COL_ALIASES[key]
     df = df.rename(columns=col_map)
-    # Drop duplicate column names that arise when both 'Close' and 'Adj Close'
-    # are present — both map to 'Close'.  Keep the first occurrence.
+    # Keep the first occurrence for any remaining duplicate aliases.
     return df.loc[:, ~df.columns.duplicated(keep="first")]
 
 

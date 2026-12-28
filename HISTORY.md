@@ -10,6 +10,8 @@ Dates are GitHub release dates; v1.6.1 and v1.7.0, which have tags but no GitHub
 
 ### Fixes
 
+- **CSV files with both `Close` and an adjusted close now use `Close` in either column order** (#667). **Results-changing** for files where `Adj Close` or `Adjusted Close` came before `Close`. Re-run affected backtests before comparing results. Files with only an adjusted close keep their previous behavior.
+
 - **A strategy name in `CONFIG["strategies"]` that matches no plugin, or a `strategies` value that isn't a list, is warned about once** (#607), not on every load (two in a dry run, plus one per portfolio in a full run), and without the doubled `[WARNING]`.
 - **A one-strategy run no longer logs a correlation file it didn't write** (#608). With fewer than two strategies that have trades it now logs `Correlation matrix skipped`.
 

@@ -221,7 +221,7 @@ Reads historical OHLCV data from local CSV files. Useful for custom feeds, propr
 | `Open` | `open` | Numeric |
 | `High` | `high` | Numeric |
 | `Low` | `low` | Numeric |
-| `Close` | `close`, `close/last`, `adj close`, `adjusted close` | Numeric. `Adj Close` and `Close/Last` (Nasdaq format) are silently treated as `Close`. |
+| `Close` | `close`, `close/last`, `adj close`, `adjusted close` | Numeric. If `Close` is present, the reader ignores `Adj Close` and `Adjusted Close` in any column order. Nasdaq's `Close/Last` is also supported. |
 | `Volume` | `volume` | Numeric |
 
 Extra columns (e.g. `VWAP`, `Turnover`) are silently ignored. The date column may be a named column or the CSV index. Multiple date formats are supported (ISO `YYYY-MM-DD`, US `MM/DD/YYYY`, datetime strings with time components, etc.).
