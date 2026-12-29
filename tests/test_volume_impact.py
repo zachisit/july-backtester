@@ -6,6 +6,7 @@ Covers:
   TestConfigDefaults          — volume_impact_coeff presence and default
   TestImpactFormula           — sqrt formula correctness and monotonicity
   TestNoRegressionZeroCoeff   — zero coeff leaves entry price unchanged
+  TestShortInitialRiskAfterImpact — equity short InitialRisk uses the impacted fill
 """
 
 import os
@@ -276,3 +277,49 @@ class TestVolumeImpactEndToEnd:
         assert result is not None, "Simulation returned None"
         bps_values = [t.get("VolumeImpact_bps", 0) for t in result["trade_log"]]
         assert all(v == 0 for v in bps_values), f"Expected all zero bps: {bps_values}"
+
+
+# ---------------------------------------------------------------------------
+# TestShortInitialRiskAfterImpact
+# ---------------------------------------------------------------------------
+
+class TestShortInitialRiskAfterImpact:
+    """An equity short's InitialRisk is stop - recorded fill, impact included."""
+
+    @staticmethod
+    def _short(stop_pct):
+        import pandas as pd
+        from unittest.mock import patch
+        from helpers.portfolio_simulations import run_portfolio_simulation
+
+        idx = pd.bdate_range("2023-01-02", periods=8)
+        close = np.array([100.0, 100.0, 100.0, 101.0, 101.0, 101.0, 101.0, 101.0])
+        df = pd.DataFrame({"Open": close, "High": close + 1, "Low": close - 1,
+                           "Close": close, "Volume": 10_000.0}, index=idx)
+        signal = pd.Series(0.0, index=idx)
+        signal.iloc[2], signal.iloc[5] = -2, -1
+        config = {"slippage_pct": 0.0005, "commission_per_share": 0.0,
+                  "execution_time": "close", "max_pct_adv": 0.05,
+                  "volume_impact_coeff": 0.1, "htb_rate_annual": 0.0,
+                  "position_sizing_method": "fixed", "max_portfolio_heat": 1.0}
+        with patch.dict("config.CONFIG", config):
+            result = run_portfolio_simulation(
+                portfolio_data={"TEST": df}, signals={"TEST": signal},
+                initial_capital=100_000.0, allocation_pct=0.10,
+                spy_df=None, vix_df=None, tnx_df=None,
+                stop_config={"type": "percentage", "value": stop_pct})
+        return result["trade_log"][0]
+
+    def test_initial_risk_measured_from_impacted_fill(self):
+        trade = self._short(0.05)
+        fill = 100.0 * (1 - 0.0005) * (1 - 0.1 * np.sqrt(trade["Shares"] / 10_000.0))
+        assert trade["EntryPrice"] == pytest.approx(fill)
+        assert trade["InitialRisk"] == pytest.approx(105.0 - fill)
+        assert trade["RMultiple"] == pytest.approx(
+            trade["Profit"] / (trade["InitialRisk"] * trade["Shares"]))
+
+    def test_stop_exit_uses_the_same_basis(self):
+        """A stop-out takes the separate stop path; it reads the same stored risk."""
+        trade = self._short(0.015)
+        assert trade["ExitReason"].startswith("Stop Loss")
+        assert trade["InitialRisk"] == pytest.approx(101.5 - trade["EntryPrice"])
