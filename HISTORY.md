@@ -8,6 +8,10 @@ Dates are GitHub release dates; v1.6.1 and v1.7.0, which have tags but no GitHub
 
 - **Databento data provider** (`data_provider: "databento"`, #609). Covers US equities (`EQUS.SUMMARY` daily, `XNAS.ITCH` intraday) and CME futures (`GLBX.MDP3`, continuous `ES.c.0` or contract months). Bars are **unadjusted**, so a run with the default `price_adjustment: "total_return"` stops at startup until you set `"none"`. Official daily stock bars start **2024-07-02**; earlier start dates are moved forward with a warning. Index tickers (VIX, TNX) aren't available and return no data. Every request is priced first, and `databento_max_cost_usd` (default $5) caps the run's total spend; a run that would exceed it stops with exit code 1. Futures roots the engine has no contract spec (point value and tick size) for stop the run with instructions instead of being sized and filled wrongly. Daily futures bars merge the short Sunday-evening session into Monday, and a contract code that covers two contracts ten years apart stops the run. Results are cached for 24h. Needs `DATABENTO_API_KEY` and `pip install databento`. Set it up with `python main.py --init` (now offers Databento), `examples/configs/config_databento.py`, or `--provider databento --set price_adjustment=none`; see the README's Databento section. No existing provider's behaviour changes.
 
+### Fixes
+
+- **Futures entry market impact now uses the actual filled contract quantity.** Previously, market impact was calculated using the requested quantity before margin-based affordability reduced the position size. This could result in inaccurate execution prices for futures entries. Long and short futures entries now calculate market impact using the affordable filled quantity, with the long side rechecking affordability at the impacted price. **This changes results for futures runs with `volume_impact_coeff` above 0.** Runs with `volume_impact_coeff` set to 0 are unaffected. Re-run affected futures backtests before comparing results with previous runs.
+
 ## [1.19.0] — 2026-12-21
 
 Full release notes: [v1.19.0](docs/releases/v1.19.0.md). Covers everything merged since [v1.18.0](docs/releases/v1.18.0.md).
@@ -30,9 +34,6 @@ Full release notes: [v1.19.0](docs/releases/v1.19.0.md). Covers everything merge
   - **Migration:** an existing checkout in `custom_strategies/private/` keeps working after you pull. Git's `unable to rmdir` warning is expected; leave the folder in place.
 
 ### Fixes
-
-
-- **Futures entry market impact now uses the actual filled contract quantity.** Previously, market impact was calculated using the requested quantity before margin-based affordability reduced the position size. This could result in inaccurate execution prices for futures entries. Long and short futures entries now calculate market impact using the affordable filled quantity, with the long side rechecking affordability at the impacted price. **This changes results for futures runs with `volume_impact_coeff` above 0.** Runs with `volume_impact_coeff` set to 0 are unaffected. Re-run affected futures backtests before comparing results with previous runs.
 
 - **CSV and Parquet include the whole end date, for daily and intraday bars** (#562, #565). **Results-changing** for CSV and Parquet runs whose bars on the end date are stamped after midnight UTC. Both readers cut the range at midnight at the start of `end_date`, so intraday runs lost the final day and daily files stamped at 21:00 UTC or New York midnight lost their last bar. A supplied end date now covers its whole UTC calendar date, for padded (`2026-12-02`) and unpadded (`2026-12-2`) spellings, and `end_date: None` leaves the range open (Parquet used to report no data). Yahoo's request uses the same UTC boundary.
   - **Size:** on a four-bar fixture ending 2026-12-02, buy-and-hold went from 0.00% (last bar Dec 1) to 5.00% (last bar Dec 2).
