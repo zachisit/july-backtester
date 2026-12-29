@@ -490,3 +490,14 @@ class TestNasdaqFormat:
         result = get_price_data("AAPL", "2023-01-01", "2023-12-31", _config_for(tmp_path))
         assert result is not None
         assert abs(result["Volume"].iloc[0] - 1_234_567) < 1
+
+    def test_newest_first_file_loads_oldest_first(self, tmp_path):
+        """Nasdaq.com exports list the newest row first."""
+        header, *rows = _NASDAQ_CSV.strip().splitlines()
+        _write_csv(tmp_path, "OLD", _NASDAQ_CSV)
+        _write_csv(tmp_path, "NEW", "\n".join([header, *reversed(rows)]))
+        cfg = _config_for(tmp_path)
+        oldest_first = get_price_data("OLD", "2023-01-01", "2023-12-31", cfg)
+        newest_first = get_price_data("NEW", "2023-01-01", "2023-12-31", cfg)
+        assert newest_first.index.is_monotonic_increasing
+        pd.testing.assert_frame_equal(newest_first, oldest_first)
