@@ -122,14 +122,30 @@ class TestHappyPath:
         result = get_price_data("AAPL", "2023-01-01", "2023-12-31", _config_for(tmp_path))
         assert list(result.columns) == ["Open", "High", "Low", "Close", "Volume"]
 
-    def test_adj_close_mapped_to_close(self, tmp_path):
-        """'Adj Close' in the header should be silently treated as 'Close'."""
-        csv = _standard_csv().replace("Date,Open,High,Low,Close,Volume",
-                                      "Date,Open,High,Low,Adj Close,Volume")
+    @pytest.mark.parametrize("adjusted", ["Adj Close", "Adjusted Close"])
+    def test_adj_close_mapped_to_close(self, tmp_path, adjusted):
+        """An adjusted close is still usable when there is no Close column."""
+        csv = _standard_csv(n=2).replace(",Close,", f",{adjusted},")
         _write_csv(tmp_path, "AAPL", csv)
         result = get_price_data("AAPL", "2023-01-01", "2023-12-31", _config_for(tmp_path))
-        assert "Close" in result.columns
-        assert "Adj Close" not in result.columns
+        assert result["Close"].tolist() == [102, 103]
+        assert adjusted not in result.columns
+
+    @pytest.mark.parametrize("headers,prices", [
+        ("Close,Adj Close", "100,50"),
+        ("Adj Close,Close", "50,100"),
+        (" Adjusted CLOSE , cLoSe ", "50,100"),
+        ("Adj Close,Adjusted Close,Close", "50,50,100"),
+    ])
+    def test_close_wins_over_adjusted_close(self, tmp_path, headers, prices):
+        """The closing price must stay on the same basis as Open, High and Low (#667)."""
+        _write_csv(tmp_path, "AAPL", f"""
+            Date,Open,High,Low,{headers},Volume
+            2023-01-03,99,102,98,{prices},1000
+        """)
+        result = get_price_data("AAPL", "2023-01-01", "2023-12-31", _config_for(tmp_path))
+        assert list(result.columns) == ["Open", "High", "Low", "Close", "Volume"]
+        assert result["Close"].tolist() == [100]
 
 
 # ---------------------------------------------------------------------------
