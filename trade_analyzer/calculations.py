@@ -111,6 +111,9 @@ def calculate_drawdown_details(
 ) -> Tuple[pd.Series, pd.Series, float, float, pd.DataFrame]:
     """
     Calculates drawdown amount, percent, max values, and detailed periods based on Cum Profit.
+
+    The running peak starts at $0, the profit before the first trade, so a losing first trade
+    is already a drawdown. The series has no entry for that $0, so the period starts at trade 1.
     """
     default_return = pd.Series(dtype=float), pd.Series(dtype=float), 0.0, 0.0, pd.DataFrame()
     if not isinstance(cumulative_profit_series, pd.Series) or cumulative_profit_series.empty or len(cumulative_profit_series) < 2:
@@ -129,7 +132,7 @@ def calculate_drawdown_details(
         cum_profit = cumulative_profit_series.ffill().bfill()
         if cum_profit.empty or cum_profit.isnull().any(): return default_return
 
-        running_max = cum_profit.cummax()
+        running_max = cum_profit.cummax().clip(lower=0)
         drawdown_amount = (running_max - cum_profit).clip(lower=0)
         drawdown_percent = pd.Series(np.zeros(len(cum_profit)), index=cum_profit.index)
         positive_peak_mask = running_max > 1e-9
@@ -141,9 +144,10 @@ def calculate_drawdown_details(
         max_dd_percent = float(drawdown_percent.max() if not drawdown_percent.empty else 0.0)
 
         drawdown_periods = []
-        peak_index_loc, peak_value = (0, cum_profit.iloc[0]) if not cum_profit.empty else (0, 0)
-        trough_index_loc, trough_value = peak_index_loc, peak_value
-        in_drawdown, start_index_loc = False, 0
+        first_profit = cum_profit.iloc[0]
+        peak_index_loc, peak_value = 0, max(first_profit, 0.0)
+        trough_index_loc, trough_value = 0, first_profit
+        in_drawdown, start_index_loc = first_profit < peak_value, 0
         
         for i in range(1, len(cum_profit)):
             current_profit, current_index_loc = cum_profit.iloc[i], i
