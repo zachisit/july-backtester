@@ -177,7 +177,7 @@ def _cache_key(symbol: str, req: dict, tf: str) -> tuple[str, str]:
     """Cache (symbol, timeframe) labels that cannot collide with another provider.
 
     helpers/caching keys files by symbol/dates/timeframe only. Polygon writes
-    ``SPY_<dates>_day_1``; this writes ``DATABENTO-EQUS.SUMMARY-SPY_<dates>_dbn-D_1``.
+    ``SPY_<dates>_day_1_raw``; this writes ``DATABENTO-EQUS.SUMMARY-SPY_<dates>_dbn-D_1``.
     """
     return f"DATABENTO-{req['dataset']}-{symbol}", f"dbn-{tf}"
 
