@@ -4,7 +4,17 @@ import pandas as pd
 import numpy as np
 from config import CONFIG
 
-def calculate_advanced_metrics(pnl_list, portfolio_timeline, duration_list):
+def calculate_advanced_metrics(pnl_list, portfolio_timeline, duration_list, initial_capital=None):
+    """Trade and equity-curve metrics for one simulation.
+
+    ``initial_capital`` (#612): the account value before the first bar in
+    ``portfolio_timeline``. When given, the first bar's return is measured
+    against it, the running peak starts at it, and Calmar's annual return is
+    final equity / initial_capital. It is never added to the curve, so bar
+    counts and the span stay those of the end-of-bar observations. ``None``
+    keeps the curve-only behaviour, for curves that already start at the
+    starting balance (rotation).
+    """
     metrics = {"max_drawdown": 0, "profit_factor": 0, "win_rate": 0, "sharpe_ratio": 0, "calmar_ratio": 0, "avg_trade_duration": 0}
     if not pnl_list: return metrics
     
@@ -18,7 +28,10 @@ def calculate_advanced_metrics(pnl_list, portfolio_timeline, duration_list):
         metrics["avg_trade_duration"] = np.mean(duration_list)
 
     if not portfolio_timeline.empty and len(portfolio_timeline) > 1:
-        bar_returns = portfolio_timeline.pct_change().dropna()
+        bar_returns = portfolio_timeline.pct_change()
+        if initial_capital is not None:
+            bar_returns.iloc[0] = portfolio_timeline.iloc[0] / initial_capital - 1
+        bar_returns = bar_returns.dropna()
         if len(bar_returns) > 1:
             from helpers.timeframe_utils import get_bars_per_year
             bars_per_year = get_bars_per_year(CONFIG)
@@ -27,12 +40,15 @@ def calculate_advanced_metrics(pnl_list, portfolio_timeline, duration_list):
             metrics["sharpe_ratio"] = (excess_returns.mean() / excess_returns.std()) * np.sqrt(bars_per_year) if excess_returns.std() > 0 else 0
         
         running_peak = portfolio_timeline.expanding(min_periods=1).max()
+        if initial_capital is not None:
+            running_peak = running_peak.clip(lower=initial_capital)
         drawdown = (portfolio_timeline - running_peak) / running_peak
         metrics["max_drawdown"] = abs(drawdown.min())
         
         duration_years = (portfolio_timeline.index[-1] - portfolio_timeline.index[0]).days / 365.25
         if duration_years > 0:
-            annual_return = (portfolio_timeline.iloc[-1] / portfolio_timeline.iloc[0]) ** (1 / duration_years) - 1
+            start_value = portfolio_timeline.iloc[0] if initial_capital is None else initial_capital
+            annual_return = (portfolio_timeline.iloc[-1] / start_value) ** (1 / duration_years) - 1
             metrics["calmar_ratio"] = annual_return / metrics["max_drawdown"] if metrics["max_drawdown"] > 0 else np.inf
 
         # --- Recovery time ---

@@ -216,7 +216,7 @@ capped to `universe_top_n` by dollar volume.
 
 Per-bar resolution is deliberately *not* offered: `resolve_universe` costs ~10s/date because it reopens real Parquet files, so ~5,000 trading days is ~14 hours just to build the schedule. `pit:`'s per-bar mask is cheap only because it reads pre-existing membership YAML rather than price data. The span index is built **once** and reused across re-base dates — rebuilding it per date multiplies the expensive part by `len(dates)`.
 
-**Config keys:** `universe_min_price` (**0.0 = off**, #474), `universe_price_basis` (`"adjusted"` | `"split_unadjusted"`, #508), `universe_min_dollar_volume` (1e6), `universe_min_bars` (252), `universe_top_n` (None), `universe_adv_window` (20), `universe_exclude_prefixes` (`("$", "#")`), `universe_exclude_symbols` (`()`), `universe_rebase` (`"annual"`).
+**Config keys:** `universe_min_price` (**0.0 = off**, #474), `universe_price_basis` (`"adjusted"` | `"split_unadjusted"`, #508), `universe_min_dollar_volume` (1e6), `universe_min_bars` (252), `universe_top_n` (None), `universe_adv_window` (20), `universe_exclude_prefixes` (`("$", "#")`), `universe_exclude_symbols` (`()`), `universe_rebase` (`"annual"`), `universe_span_cache` (unset = next to the corpus; see Performance below).
 
 **The price screen is off by default (#474).** The corpus stores only retrospectively *adjusted* prices (Norgate total-return, then Polygon split-adjusted) and no as-traded close or split history, so `close(s, D)` depends on splits and dividends **after** D. A `$5` screen on it is look-ahead: it removed 15 of the 2005 top-500 (AAPL at an adjusted $0.95, NVDA $0.18, AMZN $2.23, ...), 14 in 2010, 8 in 2015 and 0 in 2024; a re-base on a crash date is worse (62 of the top-500 on 2009-03-02). Those are mostly future split winners, so AAPL first entered `rule:us_liquid_500` in 2008 and NVDA in 2020. **Cost of turning it off:** the dollar-volume screen removes the illiquid tail, not every penny name. `rule:us_all` (and a large `universe_top_n`) now admits genuine sub-$1 and bankrupt names the old screen excluded correctly (2024-01-02: 396 passing names under $5, 27 under $1). A correct as-of screen needs the split history to un-adjust each close: see `universe_price_basis` below (#508). An explicit `universe_min_price > 0` still applies and logs a `WARNING` once per threshold; it must be a finite number >= 0 (`ValueError` otherwise). **Residual look-ahead:** total-return adjustment scales price by the cumulative dividend factor but not volume, so early dollar volume is understated by up to that factor. That moves names across `universe_min_dollar_volume` and, under `universe_top_n`, changes membership itself, not only ranking.
 
@@ -227,7 +227,7 @@ Per-bar resolution is deliberately *not* offered: `resolve_universe` costs ~10s/
 2. **`$` and `#` prefixes are not investable.** 1,160 index series (`$NYA`, `$DJITR`) and 455 breadth series (`#NYSEAD`) carry price and volume columns, so no liquidity screen rejects them — and they out-rank everything on notional dollar volume. Before this filter a top-100 universe came back as *almost entirely indices*. Excluded by default.
 3. **Ticker reuse.** `WB` is Wachovia (`WB-200812`) until 2008 and Weibo (`WB`) from 2014; `V` was Vivendi (`V-200608`) before Visa (`V`). Resolution is by **security ID**, never bare ticker — which also sidesteps `parquet_service`'s ambiguous `_multi_` bare-ticker fallback, since `WB-200812.parquet` matches exactly.
 
-**Performance:** a metadata-only span index over all 36,684 securities builds in **~8.5s**, cached to `<parquet_data_dir>/../.span_index.parquet`; universe resolution is then ~10s per date.
+**Performance:** a metadata-only span index over all 36,684 securities builds in **~8.5s**, cached to `<parquet_data_dir>/../.span_index_<hash of the corpus path>.parquet` and rebuilt when the corpus changes; universe resolution is then ~10s per date. `universe_span_cache` (unset = that path) takes another path, or `False` for no cache. If the file cannot be written the run warns and carries on.
 
 **What it is NOT:** the S&P 500, Russell, or any index. If a thesis depends on index membership *itself* — reconstitution flow, inclusion effects, benchmark-relative mandates — this does not substitute. **Results produced on this universe must say so.**
 
@@ -494,8 +494,13 @@ printed extreme. The level is **static — it does not trail**.
 - **Config key**: `csv_data_dir` (default `"csv_data"`, relative to project root). Add to `config.py` when switching providers.
 - **Column normalisation**: case-insensitive; `Adj Close` / `Adjusted Close` → `Close`. Duplicate column names after rename (e.g. both `Close` and `Adj Close` present) are deduplicated by keeping the first occurrence: `df.loc[:, ~df.columns.duplicated(keep="first")]`.
 - **Date parsing**: `pd.to_datetime()` with no explicit format — handles ISO, US slash format, and datetime strings with time components. Index is always converted to UTC.
+- **Row order**: `csv_service` and `parquet_service` sort by date (stable), because the engine reads rows in order and Nasdaq.com exports are newest-first.
 - **Date filter**: Includes the start date and every bar on the final UTC date, including daily bars stamped at the session close. With `end_date=None`, the range has no upper bound. The reader returns `None` if the filtered result is empty.
-- **Tests**: `tests/test_csv_service.py` — 32 tests, all using `tmp_path` real-file fixtures (no mocking of I/O).
+- **Tests**: `tests/test_csv_service.py` — 54 tests, all using `tmp_path` real-file fixtures (no mocking of I/O).
+
+### Parquet: column normalisation
+
+A Parquet file with both `Close` and `Adj Close` loads `Close`; `Adj Close` is used only when it is the only close column. Two spellings of `Close` itself still raise (#371).
 
 ### Parquet: index prefixes never load a bare equity (#521)
 
@@ -834,6 +839,13 @@ The curve-smoothness verdict (`compute_smoothness` in `helpers/llm_verdict.py`) 
 
 **Tests**: `tests/test_smoothness_profiles.py` — profile thresholds, dict-override merge, `resolve_profile_name` (explicit/auto/mixed/empty), byte-identical equity default, looser-profile-never-adds-failures invariant, and the MC caveat gating.
 
+## Risk Metrics Baseline (#612)
+
+- `calculate_advanced_metrics(..., initial_capital=None)` in `helpers/simulations.py`: when `initial_capital` is given, the first bar's return is `timeline[0] / initial_capital - 1`, the running peak is floored at `initial_capital`, and Calmar's annual return is `timeline[-1] / initial_capital` over the unchanged `(index[-1] - index[0]).days / 365.25` span. The baseline is never added to the curve, so bar counts and the exported curve are unchanged. `None` keeps the curve-only behaviour.
+- **Who passes it**: the signal engine (`run_portfolio_simulation`) does, because its curve is end-of-bar equity from the first in-window bar. Rotation does not: its curve is seeded with the starting cash and fills happen at the next Open, so point 0 is already `initial_capital` (pinned in `tests/test_rotation_idle_cash.py::TestFirstPointIsStartingBalance612`).
+- **Unchanged end-of-bar consumers**: rolling Sharpe, smoothness, WFA (already uses `initial_capital` for a window that starts before the curve), `<stem>_equity.csv` and the PDF/text tearsheet. The tearsheet computes its own drawdown and Sharpe from the curve, so it can differ from the terminal by the first bar.
+- **Tests**: `tests/test_first_bar_risk_metrics.py` (first bar loses, is flat, gains; recovery seeded at `initial_capital`; `None` parity).
+
 ## Recovery Time
 
 `max_recovery_days` and `avg_recovery_days` are computed inside `calculate_advanced_metrics` in `helpers/simulations.py` and surface in all four summary functions.
@@ -841,7 +853,7 @@ The curve-smoothness verdict (`compute_smoothness` in `helpers/llm_verdict.py`) 
 - **`max_recovery_days`**: longest calendar-day gap from any drawdown trough back to the prior equity peak.
 - **`avg_recovery_days`**: mean calendar days across all completed recoveries (rounded to 1 decimal).
 - Both are `None` when the equity curve ends in an open drawdown (never fully recovered to its prior peak). `fillna('N/A')` in the summary display pipeline shows them as `N/A` in that case.
-- **Algorithm**: linear scan with two pointers — outer loop finds the start of each drawdown period; inner loop scans forward to the first bar that reaches or exceeds the peak value at drawdown start. Only completed recoveries (where `j < n`) contribute to the list. A recovery of 0 calendar days (same-bar artefact) is excluded.
+- **Algorithm**: linear scan with two pointers — outer loop finds the start of each drawdown period; inner loop scans forward to the first bar that reaches or exceeds the peak value at drawdown start. Only completed recoveries (where `j < n`) contribute to the list. A recovery of 0 calendar days (same-bar artefact) is excluded. When `initial_capital` is passed (#612), the peak is floored at it, so a drawdown can start on the first bar.
 - **No config keys**: always computed when the equity curve has ≥ 2 bars.
 - **Tests**: `tests/test_recovery_time.py` — 6 tests: flat/uptrend → None, single dip-and-recover, open drawdown at end → None, max ≥ avg, known calendar-day value, and summary column presence.
 
@@ -868,7 +880,7 @@ Applied on top of the flat `slippage_pct`:
 
 **Example** (coeff=0.1, order consumes 1% of ADV): additional slippage = 0.1 × √0.01 = **1 bp**. At 5% of ADV: **~2.2 bp**.
 
-**`VolumeImpact_bps` field** in trade log: entry impact bps + exit impact bps, rounded to 1 decimal place. Zero when `volume_impact_coeff=0.0`. Useful for identifying which trades were most penalised by market impact. `InitialRisk` is measured from the impacted fill on every leg.
+**`VolumeImpact_bps` field** in trade log: entry impact bps + exit impact bps, rounded to 1 decimal place. Zero when `volume_impact_coeff=0.0`. A partial scale-out pays impact on the shares it sells and logs the same round-trip sum. Useful for identifying which trades were most penalised by market impact. `InitialRisk` is measured from the impacted fill on every leg.
 
 **Guard**: only fires when `Volume` column is present in the symbol's DataFrame and `adv_20 > 0`. Silent no-op otherwise.
 
