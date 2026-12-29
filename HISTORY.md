@@ -31,6 +31,9 @@ Full release notes: [v1.19.0](docs/releases/v1.19.0.md). Covers everything merge
 
 ### Fixes
 
+
+- **Futures entry market impact now uses the actual filled contract quantity.** Previously, market impact was calculated using the requested quantity before margin-based affordability reduced the position size. This could result in inaccurate execution prices for futures entries. Long and short futures entries now calculate market impact using the affordable filled quantity, with the long side rechecking affordability at the impacted price. **This changes results for futures runs with `volume_impact_coeff` above 0.** Runs with `volume_impact_coeff` set to 0 are unaffected. Re-run affected futures backtests before comparing results with previous runs.
+
 - **CSV and Parquet include the whole end date, for daily and intraday bars** (#562, #565). **Results-changing** for CSV and Parquet runs whose bars on the end date are stamped after midnight UTC. Both readers cut the range at midnight at the start of `end_date`, so intraday runs lost the final day and daily files stamped at 21:00 UTC or New York midnight lost their last bar. A supplied end date now covers its whole UTC calendar date, for padded (`2026-12-02`) and unpadded (`2026-12-2`) spellings, and `end_date: None` leaves the range open (Parquet used to report no data). Yahoo's request uses the same UTC boundary.
   - **Size:** on a four-bar fixture ending 2026-12-02, buy-and-hold went from 0.00% (last bar Dec 1) to 5.00% (last bar Dec 2).
 - **Each strategy call gets its own copy of `<key>_raw_df`** (#614, #595). The worker's shared extra-symbol frame was passed to every call, so a plugin that changed it in place changed what later calls received, including the matching `comparison_tickers` dependency frame. Not results-changing for shipped strategies, since none declares `extra_symbols`. `<key>_raw_df` is now documented.
