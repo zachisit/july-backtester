@@ -173,7 +173,7 @@ Both failures are **silent**: `gh` exits 0 and prints a URL. Nothing tells you t
 
 **Signal convention:** Strategy functions return a DataFrame with a `Signal` column: `1` = enter/hold long, `-1` = exit/flat, `0` = no change.
 
-**Caching:** `helpers/caching.py` stores Parquet files in `data_cache/` keyed by `{symbol}_{start}_{end}_{timeframe}_{multiplier}.parquet`. TTL is 24h. Delete the folder to force a fresh fetch.
+**Caching:** `helpers/caching.py` stores Parquet files in `data_cache/` keyed by `{symbol}_{start}_{end}_{timeframe}_{multiplier}.parquet`. Polygon files end in `_tr` (`price_adjustment: "total_return"`) or `_raw` before `.parquet` (#558). TTL is 24h. Delete the folder to force a fresh fetch.
 
 **API key resolution order** (in `helpers/aws_utils.py`): environment variable → `.env` file. No AWS Secrets Manager.
 
@@ -216,7 +216,7 @@ capped to `universe_top_n` by dollar volume.
 
 Per-bar resolution is deliberately *not* offered: `resolve_universe` costs ~10s/date because it reopens real Parquet files, so ~5,000 trading days is ~14 hours just to build the schedule. `pit:`'s per-bar mask is cheap only because it reads pre-existing membership YAML rather than price data. The span index is built **once** and reused across re-base dates — rebuilding it per date multiplies the expensive part by `len(dates)`.
 
-**Config keys:** `universe_min_price` (**0.0 = off**, #474), `universe_price_basis` (`"adjusted"` | `"split_unadjusted"`, #508), `universe_min_dollar_volume` (1e6), `universe_min_bars` (252), `universe_top_n` (None), `universe_adv_window` (20), `universe_exclude_prefixes` (`("$", "#")`), `universe_exclude_symbols` (`()`), `universe_rebase` (`"annual"`).
+**Config keys:** `universe_min_price` (**0.0 = off**, #474), `universe_price_basis` (`"adjusted"` | `"split_unadjusted"`, #508), `universe_min_dollar_volume` (1e6), `universe_min_bars` (252), `universe_top_n` (None), `universe_adv_window` (20), `universe_exclude_prefixes` (`("$", "#")`), `universe_exclude_symbols` (`()`), `universe_rebase` (`"annual"`), `universe_span_cache` (unset = next to the corpus; see Performance below).
 
 **The price screen is off by default (#474).** The corpus stores only retrospectively *adjusted* prices (Norgate total-return, then Polygon split-adjusted) and no as-traded close or split history, so `close(s, D)` depends on splits and dividends **after** D. A `$5` screen on it is look-ahead: it removed 15 of the 2005 top-500 (AAPL at an adjusted $0.95, NVDA $0.18, AMZN $2.23, ...), 14 in 2010, 8 in 2015 and 0 in 2024; a re-base on a crash date is worse (62 of the top-500 on 2009-03-02). Those are mostly future split winners, so AAPL first entered `rule:us_liquid_500` in 2008 and NVDA in 2020. **Cost of turning it off:** the dollar-volume screen removes the illiquid tail, not every penny name. `rule:us_all` (and a large `universe_top_n`) now admits genuine sub-$1 and bankrupt names the old screen excluded correctly (2024-01-02: 396 passing names under $5, 27 under $1). A correct as-of screen needs the split history to un-adjust each close: see `universe_price_basis` below (#508). An explicit `universe_min_price > 0` still applies and logs a `WARNING` once per threshold; it must be a finite number >= 0 (`ValueError` otherwise). **Residual look-ahead:** total-return adjustment scales price by the cumulative dividend factor but not volume, so early dollar volume is understated by up to that factor. That moves names across `universe_min_dollar_volume` and, under `universe_top_n`, changes membership itself, not only ranking.
 
@@ -227,7 +227,7 @@ Per-bar resolution is deliberately *not* offered: `resolve_universe` costs ~10s/
 2. **`$` and `#` prefixes are not investable.** 1,160 index series (`$NYA`, `$DJITR`) and 455 breadth series (`#NYSEAD`) carry price and volume columns, so no liquidity screen rejects them — and they out-rank everything on notional dollar volume. Before this filter a top-100 universe came back as *almost entirely indices*. Excluded by default.
 3. **Ticker reuse.** `WB` is Wachovia (`WB-200812`) until 2008 and Weibo (`WB`) from 2014; `V` was Vivendi (`V-200608`) before Visa (`V`). Resolution is by **security ID**, never bare ticker — which also sidesteps `parquet_service`'s ambiguous `_multi_` bare-ticker fallback, since `WB-200812.parquet` matches exactly.
 
-**Performance:** a metadata-only span index over all 36,684 securities builds in **~8.5s**, cached to `<parquet_data_dir>/../.span_index.parquet`; universe resolution is then ~10s per date.
+**Performance:** a metadata-only span index over all 36,684 securities builds in **~8.5s**, cached to `<parquet_data_dir>/../.span_index_<hash of the corpus path>.parquet` and rebuilt when the corpus changes; universe resolution is then ~10s per date. `universe_span_cache` (unset = that path) takes another path, or `False` for no cache. If the file cannot be written the run warns and carries on.
 
 **What it is NOT:** the S&P 500, Russell, or any index. If a thesis depends on index membership *itself* — reconstitution flow, inclusion effects, benchmark-relative mandates — this does not substitute. **Results produced on this universe must say so.**
 
@@ -392,8 +392,8 @@ The engine is instrument-aware: **`helpers/instruments.py`** resolves a per-symb
 - **Scaled exits:** a fractional exit signal `-1 < s < 0` scales OUT `abs(s)` of the position; full exit remains `s <= -1`.
 - **Sub-bar resolution (opt-in):** `config["intrabar_resolution"]=True` + `intrabar_data` passed to `run_portfolio_simulation` refines stop fills via `helpers/intrabar.py` (gap-through-stop fills at the sub-bar open). Off by default → unchanged. `main.py::_build_intrabar_data` fetches finer bars per symbol via the data provider; an optional `config["intrabar_parquet_source"]` overrides that with one 1-min OHLC parquet. That path is resolved **portably** — `~`/`$ENV` expansion + relative paths resolved against the project root via `_resolve_intrabar_source` — and if the file is absent the run **warns and falls back to the provider fetch** rather than silently disabling sub-bar resolution (no more contributor-local absolute-path dependency).
 - **Data path:** `services/futures_service.py` (Polygon dedicated `/futures/v1/aggs`), plus CSV/Parquet for pre-built continuous series; `services/__init__.py` dispatches futures tickers to the futures endpoint. `helpers/continuous_contract.py` builds back-adjusted continuous series (panama/ratio + volume-roll). `helpers/data_quality.py` missing-bar check is calendar-aware (skipped for `CME_ETH`).
-- Polygon futures selects bars by the UTC calendar date of `window_start` (#568). An overnight exchange session can close on a different date. `end_date=None` leaves the end open. An exact inclusive end accepts a Unix nanosecond timestamp as an integer or integer string with at least 16 digits, excluding the sign and leading zeros. Other numeric ends, including floats, log an "Invalid futures end date" warning and return `None`.
-  - A start date is required. Supply it in the CLI's `YYYY-MM-DD` format (single-digit months and days are accepted) or as a native Polygon timestamp. Direct reader calls also accept spellings such as `12/02/2026` for the end date only.
+- Polygon futures selects bars by the UTC calendar date of `window_start` (#568). An overnight exchange session can close on a different date. `end_date=None` leaves the end open. Either bound accepts a Unix nanosecond timestamp as an unsigned integer or integer string with at least 18 digits, leading zeros not counted (a microsecond epoch has 16); as an end it is exact and inclusive. Other numeric bounds, including signed values and floats, log an "Invalid futures start date" or "Invalid futures end date" warning and return `None` without a request.
+  - A start date is required; `None` is refused the same way. Supply it in the CLI's `YYYY-MM-DD` format (single-digit months and days are accepted) or as a nanosecond timestamp. Direct reader calls also accept spellings such as `12/02/2026` for the end date only.
 - **Config:** SECTION 27 `instruments` (asset-class defaults, per-root point-value/tick tables, per-symbol overrides), SECTION 28 `intrabar_resolution`/`intrabar_timeframe`/`intrabar_multiplier`, SECTION 29 `maintenance_margin_pct`.
 - **Exit configs (v1.11.0, issue #234):**
   - `{"type":"trailing_atr","stop_mult":..,"trail_mult":..,"t1_mult":..,"point_cap":N,"floor":"breakeven"}` — Sleeve A mechanic: ATR **locked at the breakout bar** (the signal bar — resolved from `signal_date` on the long path and `sig_date` on the short, correct under both `execution_time` modes and in both directions; both previously anchored to the bar before the fill and were wrong under `"close"`); initial stop `entry - min(stop_mult*atr, point_cap)`; arms the trail when price reaches `entry + eff_stop_dist*(t1_mult/stop_mult)` (target is R:R off the *capped* stop); post-arm ratchets `running-max High - trail_mult*atr_locked` (trail leg uncapped), floored at literal entry. **Bidirectional** — `side="long"`/`"short"` mirror in `_update_trailing_atr_stop`; the short entry/cover loops wire the full stop/target/trail + margin-call + real InitialRisk/RMultiple, and open shorts are marked-to-market at end-of-backtest.
@@ -494,8 +494,13 @@ printed extreme. The level is **static — it does not trail**.
 - **Config key**: `csv_data_dir` (default `"csv_data"`, relative to project root). Add to `config.py` when switching providers.
 - **Column normalisation**: case-insensitive; `Adj Close` / `Adjusted Close` → `Close`. Duplicate column names after rename (e.g. both `Close` and `Adj Close` present) are deduplicated by keeping the first occurrence: `df.loc[:, ~df.columns.duplicated(keep="first")]`.
 - **Date parsing**: `pd.to_datetime()` with no explicit format — handles ISO, US slash format, and datetime strings with time components. Index is always converted to UTC.
+- **Row order**: `csv_service` and `parquet_service` sort by date (stable), because the engine reads rows in order and Nasdaq.com exports are newest-first.
 - **Date filter**: Includes the start date and every bar on the final UTC date, including daily bars stamped at the session close. With `end_date=None`, the range has no upper bound. The reader returns `None` if the filtered result is empty.
-- **Tests**: `tests/test_csv_service.py` — 32 tests, all using `tmp_path` real-file fixtures (no mocking of I/O).
+- **Tests**: `tests/test_csv_service.py` — 54 tests, all using `tmp_path` real-file fixtures (no mocking of I/O).
+
+### Parquet: column normalisation
+
+A Parquet file with both `Close` and `Adj Close` loads `Close`; `Adj Close` is used only when it is the only close column. Two spellings of `Close` itself still raise (#371).
 
 ### Parquet: index prefixes never load a bare equity (#521)
 
@@ -834,6 +839,13 @@ The curve-smoothness verdict (`compute_smoothness` in `helpers/llm_verdict.py`) 
 
 **Tests**: `tests/test_smoothness_profiles.py` — profile thresholds, dict-override merge, `resolve_profile_name` (explicit/auto/mixed/empty), byte-identical equity default, looser-profile-never-adds-failures invariant, and the MC caveat gating.
 
+## Risk Metrics Baseline (#612)
+
+- `calculate_advanced_metrics(..., initial_capital=None)` in `helpers/simulations.py`: when `initial_capital` is given, the first bar's return is `timeline[0] / initial_capital - 1`, the running peak is floored at `initial_capital`, and Calmar's annual return is `timeline[-1] / initial_capital` over the unchanged `(index[-1] - index[0]).days / 365.25` span. The baseline is never added to the curve, so bar counts and the exported curve are unchanged. `None` keeps the curve-only behaviour.
+- **Who passes it**: the signal engine (`run_portfolio_simulation`) does, because its curve is end-of-bar equity from the first in-window bar. Rotation does not: its curve is seeded with the starting cash and fills happen at the next Open, so point 0 is already `initial_capital` (pinned in `tests/test_rotation_idle_cash.py::TestFirstPointIsStartingBalance612`).
+- **Unchanged end-of-bar consumers**: rolling Sharpe, smoothness, WFA (already uses `initial_capital` for a window that starts before the curve), `<stem>_equity.csv` and the PDF/text tearsheet. The tearsheet computes its own drawdown and Sharpe from the curve, so it can differ from the terminal by the first bar.
+- **Tests**: `tests/test_first_bar_risk_metrics.py` (first bar loses, is flat, gains; recovery seeded at `initial_capital`; `None` parity).
+
 ## Recovery Time
 
 `max_recovery_days` and `avg_recovery_days` are computed inside `calculate_advanced_metrics` in `helpers/simulations.py` and surface in all four summary functions.
@@ -841,7 +853,7 @@ The curve-smoothness verdict (`compute_smoothness` in `helpers/llm_verdict.py`) 
 - **`max_recovery_days`**: longest calendar-day gap from any drawdown trough back to the prior equity peak.
 - **`avg_recovery_days`**: mean calendar days across all completed recoveries (rounded to 1 decimal).
 - Both are `None` when the equity curve ends in an open drawdown (never fully recovered to its prior peak). `fillna('N/A')` in the summary display pipeline shows them as `N/A` in that case.
-- **Algorithm**: linear scan with two pointers — outer loop finds the start of each drawdown period; inner loop scans forward to the first bar that reaches or exceeds the peak value at drawdown start. Only completed recoveries (where `j < n`) contribute to the list. A recovery of 0 calendar days (same-bar artefact) is excluded.
+- **Algorithm**: linear scan with two pointers — outer loop finds the start of each drawdown period; inner loop scans forward to the first bar that reaches or exceeds the peak value at drawdown start. Only completed recoveries (where `j < n`) contribute to the list. A recovery of 0 calendar days (same-bar artefact) is excluded. When `initial_capital` is passed (#612), the peak is floored at it, so a drawdown can start on the first bar.
 - **No config keys**: always computed when the equity curve has ≥ 2 bars.
 - **Tests**: `tests/test_recovery_time.py` — 6 tests: flat/uptrend → None, single dip-and-recover, open drawdown at end → None, max ≥ avg, known calendar-day value, and summary column presence.
 
