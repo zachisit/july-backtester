@@ -845,11 +845,10 @@ def _load_span_index(config: dict | None):
     its on-disk cache, because scanning 36k parquet footers takes tens of
     seconds and this is called once per portfolio.
     """
-    from helpers.rule_based_universe import build_span_index, default_cache_path
+    from helpers.rule_based_universe import build_span_index, span_cache_path
 
     data_dir = _parquet_corpus_dir(config)
-    cache = (config or {}).get("universe_span_cache") or default_cache_path(data_dir)
-    return build_span_index(data_dir, cache_path=cache)
+    return build_span_index(data_dir, cache_path=span_cache_path(config, data_dir))
 
 
 def _tenure_end(security: str):
