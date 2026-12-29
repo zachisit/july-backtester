@@ -11,9 +11,18 @@ Dates are GitHub release dates; v1.6.1 and v1.7.0, which have tags but no GitHub
 ### Fixes
 
 - **A strategy name in `CONFIG["strategies"]` that matches no plugin, or a `strategies` value that isn't a list, is warned about once** (#607), not on every load (two in a dry run, plus one per portfolio in a full run), and without the doubled `[WARNING]`.
-- **Polygon futures refuses start and end dates it can't use** (#589, #590). A direct reader call with a negative or microsecond end returned no bars with no warning, and `start_date=None` was sent to Polygon as the text `None`. A missing or unreadable start, and any numeric date that isn't an unsigned integer of at least 18 digits, now logs a warning and returns `None` with no request sent. `main.py` runs are unchanged.
+- **Adjusted and unadjusted Polygon runs no longer share cached bars** (#558). The cache file name now ends in `_tr` or `_raw`, so existing Polygon caches are fetched once more.
+- **A Parquet file with both `Close` and `Adj Close` loads instead of stopping the run.** Both columns were renamed to `Close`, and the numeric conversion failed with "arg must be a list, tuple, 1-d array, or Series". `Close` is used, because it's on the same price basis as `Open`, `High` and `Low`. A file with only `Adj Close` loads as before, and two spellings of `Close` itself are still refused (#371). **Results-changing** for a strategy whose `extra_symbols` (#569) names such a file: it was skipped with zero trades, and a rotation with one didn't run. Both now run. Shipped strategies declare no `extra_symbols`.
+  - **Tests:** `tests/test_parquet_service.py`.
 - **A Parquet file with no usable prices in the date range no longer stops the run** (#680). When every row in range was missing `Open`, `High`, `Low` or `Close`, `main.py` ended with an `IndexError`. The symbol is now skipped with a warning that names the file.
+- **Newest-first CSV and Parquet files are no longer backtested backwards.** **Results-changing for `data_provider = "csv"` or `"parquet"`** with files that aren't in date order, which includes Nasdaq.com exports. The loaders kept the file's row order and the engine reads rows in that order, so signals and P&L were computed on reversed prices. Both loaders now sort by date; files already in date order load the same as before.
+  - **Size:** the same synthetic AAPL prices, SMA Crossover (20d/50d), 2015 to 2024: +8.05% oldest-first and -0.59% newest-first before, +8.05% for both now.
+  - **Tests:** `tests/test_csv_service.py`, `tests/test_parquet_service.py`.
+- **Polygon futures refuses start and end dates it can't use** (#589, #590). A direct reader call with a negative or microsecond end returned no bars with no warning, and `start_date=None` was sent to Polygon as the text `None`. A missing or unreadable start, and any numeric date that isn't an unsigned integer of at least 18 digits, now logs a warning and returns `None` with no request sent. `main.py` runs are unchanged.
+- **Building the membership masks for `pit:` and `rule:` portfolios no longer walks the whole schedule for every symbol and bar** (#651). `pit_members_on` rebuilt the list of change dates on each call. The masks are the same. With 783 change dates and 5,478 bars, a symbol's lookups go from about 50 ms to 1 ms.
+  - **Tests:** `tests/test_point_in_time.py`.
 - **A one-strategy run no longer logs a correlation file it didn't write** (#608). With fewer than two strategies that have trades it now logs `Correlation matrix skipped`.
+- **`rule:` universes reuse the span index between runs** (#546). With `universe_span_cache` unset, every run re-read the footer of every corpus file. It now caches next to the corpus and rebuilds when the corpus changes; `False` turns it off. Renaming a corpus file (`BBB` to `BBB-200812`) now rebuilds the index too; `pit:` runs, which already cached, could keep the old name.
 
 ### Internal
 

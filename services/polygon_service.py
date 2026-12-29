@@ -124,7 +124,8 @@ def get_price_data(symbol, start_date, end_date, config):
     is_index = polygon_symbol.upper().startswith("I:")
     _adjusted = (not is_index) and config.get("price_adjustment") == "total_return"
 
-    cached_df = get_cached_data(polygon_symbol, start_date, end_date, timespan, multiplier)
+    basis = "tr" if _adjusted else "raw"  # adjusted and as-traded bars never share a file
+    cached_df = get_cached_data(polygon_symbol, start_date, end_date, timespan, multiplier, basis)
     if cached_df is not None:
         if _adjusted:
             _note_price_basis(polygon_symbol, cached_df.attrs.get("cache_mtime"))
@@ -200,7 +201,7 @@ def get_price_data(symbol, start_date, end_date, config):
     if not complete:
         logger.warning(f"Incomplete Polygon data for '{symbol}' (pagination aborted); returning {len(df)} bars without caching.")
     elif not df.empty:
-        set_cached_data(df, polygon_symbol, start_date, end_date, timespan, multiplier)
+        set_cached_data(df, polygon_symbol, start_date, end_date, timespan, multiplier, basis)
 
     return df[available_cols]
 
