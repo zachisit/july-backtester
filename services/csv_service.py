@@ -242,6 +242,9 @@ def get_price_data(symbol: str, start_date: str, end_date: str | date | None, co
     if df is None:
         return None
 
+    # The engine reads rows in file order, and Nasdaq.com exports are newest-first.
+    df = df.sort_index(kind="stable")
+
     # --- Validate required columns ---
     missing = [c for c in _CANONICAL_COLS if c not in df.columns]
     if missing:
