@@ -1,0 +1,46 @@
+name: Bug
+description: An error, a wrong result, or a result you can't explain
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Issues are public.** Leave out strategy rules, parameters, results, private data, API keys and local file paths.
+        Please search [open and closed issues](https://github.com/zachisit/july-backtester/issues?q=is%3Aissue) first.
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: The output of `python main.py --version`, and the commit if you know it.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: What happened
+      description: Include the error message if there is one. Check it for keys and local paths first.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: The smallest example that shows it, using made-up or public data. Say whether it also happens on the latest `main`.
+    validations:
+      required: true
+  - type: textarea
+    id: workaround
+    attributes:
+      label: Workaround
+      description: What you did to get past it, if anything.
+  - type: textarea
+    id: confidence
+    attributes:
+      label: Confirmed or guessed
+      description: Which parts you checked, and which parts are a guess, such as the cause.

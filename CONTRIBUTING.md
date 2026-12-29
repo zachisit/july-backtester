@@ -165,6 +165,12 @@ Before opening a pull request, confirm each of the following:
 - Tests that need file I/O should use `tmp_path` fixtures (see `tests/test_csv_service.py` for examples).
 - Run the full suite with `pytest -v` before submitting.
 
+## Reporting Problems and Gaps
+
+If you hit a bug, wrong docs, or something the backtester can't do, [open an issue](https://github.com/zachisit/july-backtester/issues/new/choose), even if you found a way around it. Issues are public, so describe the problem and not your strategy.
+
+If you use an AI tool, [AGENTS.md](AGENTS.md) tells it to look for these problems while it works and to ask you before posting anything.
+
 ## Same-Bar Re-Entry Invariant
 
 **No harness may book an entry on a bar that already closed a trade on the same symbol, unless both fills sit at the same point in that bar and the entry is a new decision.** Bar data has no intrabar path. An exit and a re-entry inside one bar need the price to travel out through the exit and back to the entry trigger, and the bar cannot show whether that happened. Booking both inflates trade count and every per-trade statistic with it (a private repo issue, #401).

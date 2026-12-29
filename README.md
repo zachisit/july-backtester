@@ -681,6 +681,8 @@ python main.py --provider databento --set price_adjustment=none --start 2024-07-
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for dev setup, how to add a strategy plugin, and the PR checklist.
 
+Found a bug, or something the backtester can't do? [Open an issue](https://github.com/zachisit/july-backtester/issues/new/choose). If you use an AI tool, [AGENTS.md](AGENTS.md) tells it to look for these while it works and to ask you before posting.
+
 ---
 
 ## License
