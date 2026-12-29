@@ -210,8 +210,13 @@ class TestTerminalEventChains:
     def test_order_does_not_change_the_ledger(self):
         a = ("A", TerminalEvent(D[2], successor="B", ratio=.5))
         b = ("B", TerminalEvent(D[2], cash_per_share=30.0))
-        pd.testing.assert_frame_equal(self._run(dict([a, b])).ledger, self._run(dict([b, a])).ledger,
-                                      check_exact=True)
+        ab, ba = self._run(dict([a, b])), self._run(dict([b, a]))
+        pd.testing.assert_frame_equal(ab.ledger, ba.ledger, check_exact=True)
+        # Issue #594 (M12): the event log must not change either. Settled before
+        # A's conversion, B would log 0 shares, then a pass-through row for A's 50.
+        pd.testing.assert_frame_equal(ab.events, ba.events, check_exact=True)
+        assert list(zip(ab.events["Symbol"], ab.events["Event"])) == [
+            ("A", "terminal_settlement"), ("B", "terminal_settlement")]
 
     def test_conversion_into_an_already_terminated_successor_applies_its_settlement(self):
         r = self._run({"A": TerminalEvent(D[3], successor="B", ratio=.5),
