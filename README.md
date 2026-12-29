@@ -609,9 +609,15 @@ Pass any of these to override `config.py` for a single run:
 ```
 --min-pandl <float>       Min P&L % to show (-9999 = show all)
 --max-dd <float>          Max drawdown to show (1.0 = show all)
---min-mc-score <float>    Min MC score to show
---min-vs-spy <float>      Min outperformance vs SPY
+--min-mc-score <float>    Min MC score to show (-9999 = show all)
+--min-vs-spy <float>      Min outperformance vs the first benchmark (-9999 = show all)
 ```
+
+The value `-9999` disables that minimum even when a strategy trails a benchmark
+by more than 9,999 percentage points. Other values are inclusive thresholds.
+The `min_performance_vs_spy` and `min_performance_vs_qqq` settings apply to
+the first and second benchmarks in order. Later benchmarks are for display only.
+If no strategies pass, the summary lists the checks each strategy failed.
 
 **Monte Carlo**
 ```
