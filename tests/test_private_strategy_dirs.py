@@ -271,6 +271,29 @@ def test_tracked_files_reference_no_other_repo_of_the_owner():
     assert not bad, bad
 
 
+# Allowed before "#<n>": this repo, placeholders, and prose like "pre-#491".
+_SHORT_REF_PREFIXES = {"data-repo", "july-backtester", "repo", "pre-", "post-", "pr", "issue"}
+
+
+def _foreign_short_refs(text):
+    """``<name>#<n>`` references to another repo (#598). ``x.md#..`` is an anchor."""
+    return [m.group(0) for m in re.finditer(r"([A-Za-z][A-Za-z0-9_.-]*)#[0-9]+", text)
+            if m.group(1).lower() not in _SHORT_REF_PREFIXES
+            and not m.group(1).endswith(".md")]
+
+
+def test_tracked_files_use_no_short_reference_to_another_repo():
+    bad = [f"{rel}: {ref}" for rel, text in _tracked_text_files()
+           for ref in _foreign_short_refs(text)]
+    assert not bad, bad
+
+
+def test_short_reference_guard_catches_a_made_up_name():
+    ref = "zz-fake-private-repo" + "#2"  # split so this file passes the scan
+    assert _foreign_short_refs(f"see {ref}.") == [ref]
+    assert _foreign_short_refs("pre-#491, repo#3, PR#4 and HISTORY.md#119") == []
+
+
 # --- scripts/entry_trigger_delta.py ---------------------------------------
 
 def test_report_treats_every_non_public_plugin_as_private(tmp_path):

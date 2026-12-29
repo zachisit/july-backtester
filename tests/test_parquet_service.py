@@ -271,6 +271,16 @@ class TestGetPriceData:
         assert result is not None
         assert result.index.max() <= pd.Timestamp("2023-01-10", tz="UTC")
 
+    def test_newest_first_file_loads_oldest_first(self, tmp_path):
+        df = _make_ohlcv_df()
+        _write_parquet(tmp_path, "OLD", df)
+        _write_parquet(tmp_path, "NEW", df[::-1])
+        cfg = {"parquet_data_dir": str(tmp_path)}
+        oldest_first = get_price_data("OLD", "2023-01-01", "2023-12-31", cfg)
+        newest_first = get_price_data("NEW", "2023-01-01", "2023-12-31", cfg)
+        assert newest_first.index.is_monotonic_increasing
+        pd.testing.assert_frame_equal(newest_first, oldest_first)
+
     def test_out_of_range_returns_none(self, tmp_path):
         """All data before start_date — after filtering, result is None."""
         df = _make_ohlcv_df(5, start="2020-01-02")
