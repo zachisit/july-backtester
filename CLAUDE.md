@@ -173,7 +173,7 @@ Both failures are **silent**: `gh` exits 0 and prints a URL. Nothing tells you t
 
 **Signal convention:** Strategy functions return a DataFrame with a `Signal` column: `1` = enter/hold long, `-1` = exit/flat, `0` = no change.
 
-**Caching:** `helpers/caching.py` stores Parquet files in `data_cache/` keyed by `{symbol}_{start}_{end}_{timeframe}_{multiplier}.parquet`. TTL is 24h. Delete the folder to force a fresh fetch.
+**Caching:** `helpers/caching.py` stores Parquet files in `data_cache/` keyed by `{symbol}_{start}_{end}_{timeframe}_{multiplier}.parquet`. Polygon files end in `_tr` (`price_adjustment: "total_return"`) or `_raw` before `.parquet` (#558). TTL is 24h. Delete the folder to force a fresh fetch.
 
 **API key resolution order** (in `helpers/aws_utils.py`): environment variable → `.env` file. No AWS Secrets Manager.
 
