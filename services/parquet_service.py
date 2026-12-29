@@ -269,6 +269,12 @@ def _normalise_columns(df: pd.DataFrame) -> pd.DataFrame:
     Ensure the DataFrame has the canonical column names
     [Open, High, Low, Close, Volume] regardless of source casing.
     """
+    # With both present, 'Close' is on the same price basis as Open/High/Low.
+    # Two spellings of 'Close' itself are still refused (#371).
+    if any(col.strip().lower() == "close" for col in df.columns):
+        df = df.drop(columns=[col for col in df.columns
+                              if col.strip().lower() in ("adj close", "adjusted close")])
+
     col_map = {}
     for col in df.columns:
         lower = col.strip().lower()
@@ -503,6 +509,9 @@ def get_price_data(symbol: str, start_date: str, end_date: str | date | None, co
     df = _to_utc_index(df)
     if df is None:
         return None
+
+    # The engine reads rows in file order.
+    df = df.sort_index(kind="stable")
 
     # Ensure numeric types
     for col in _CANONICAL_COLS:

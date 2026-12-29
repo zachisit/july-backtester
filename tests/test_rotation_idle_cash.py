@@ -555,3 +555,13 @@ class TestReviewFixesRound2:
         data["SWEEP"] = _make_df(100.0 + 5.0 * np.sin(t / 6.0))
         res = rotation.run_rotation(data, self._never, _cfg(cash_sweep_symbol="SWEEP"))
         assert res["sharpe_ratio"] != 0 and abs(res["sharpe_ratio"]) < 1e3
+
+
+class TestFirstPointIsStartingBalance612:
+    """#612: rotation seeds its curve with the starting cash and fills at the next
+    Open, so point 0 is initial_capital and rotation does not pass it to
+    calculate_advanced_metrics (that would add a zero-return bar)."""
+    def test_first_point_is_initial_capital_with_trades(self):
+        res = rotation.run_rotation(_two_fund_universe(), _always(), _cfg())
+        assert len(res["trade_log"]) > 0
+        assert res["portfolio_timeline"].iloc[0] == C0

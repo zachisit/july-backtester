@@ -170,6 +170,18 @@ class TestNormaliseColumns:
         result = _normalise_columns(df)
         assert "Close" in result.columns
 
+    @pytest.mark.parametrize("alias", ["Adj Close", "adjusted close"])
+    @pytest.mark.parametrize("alias_first", [True, False])
+    def test_close_wins_over_adj_close(self, alias, alias_first):
+        df = _make_ohlcv_df()
+        df.insert(0 if alias_first else len(df.columns), alias, df["Close"] / 2)
+        pd.testing.assert_frame_equal(_normalise_columns(df), _make_ohlcv_df())
+
+    def test_lower_case_close_wins_over_adj_close(self):
+        df = _make_ohlcv_df().rename(columns={"Close": "close"})
+        df["Adj Close"] = df["close"] / 2
+        pd.testing.assert_frame_equal(_normalise_columns(df), _make_ohlcv_df())
+
     def test_extra_columns_dropped(self):
         df = self._df({"Open": 0, "High": 0, "Low": 0, "Close": 0, "Volume": 0, "Extra": 0})
         result = _normalise_columns(df)
@@ -270,6 +282,16 @@ class TestGetPriceData:
         result = get_price_data("TEST", "2023-01-01", "2023-01-10", _config_for(tmp_path))
         assert result is not None
         assert result.index.max() <= pd.Timestamp("2023-01-10", tz="UTC")
+
+    def test_newest_first_file_loads_oldest_first(self, tmp_path):
+        df = _make_ohlcv_df()
+        _write_parquet(tmp_path, "OLD", df)
+        _write_parquet(tmp_path, "NEW", df[::-1])
+        cfg = {"parquet_data_dir": str(tmp_path)}
+        oldest_first = get_price_data("OLD", "2023-01-01", "2023-12-31", cfg)
+        newest_first = get_price_data("NEW", "2023-01-01", "2023-12-31", cfg)
+        assert newest_first.index.is_monotonic_increasing
+        pd.testing.assert_frame_equal(newest_first, oldest_first)
 
     def test_out_of_range_returns_none(self, tmp_path):
         """All data before start_date — after filtering, result is None."""
