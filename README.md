@@ -253,6 +253,9 @@ adjusted yourself. The default `polygon` provider is refused for these runs:
 its `adjusted=true` prices are split-only. Polygon's `I:VIX` history also
 starts in 2023.
 
+For a plugin that returns only target weights, the tearsheet explains that
+there are no signal columns and omits the empty signal-state counts.
+
 See [docs/TARGET_WEIGHT_PORTFOLIOS.md](docs/TARGET_WEIGHT_PORTFOLIOS.md).
 
 ## Databento

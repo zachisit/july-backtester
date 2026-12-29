@@ -434,6 +434,35 @@ def _pdf_pages(path):
 
 
 class TestReport:
+    def test_weights_only_report_explains_the_missing_signal_panel(self, portfolio_run):
+        import matplotlib.pyplot as plt
+        from trade_analyzer import portfolio_report as pr
+        run_dir, _ = portfolio_run
+        art = pr.load_artifacts(run_dir / "analyzer_csvs" / "VIXY-SVXY-SGOV" / "VIX_eVRP_Dual_SGOV_funded.csv")
+        art["signals"] = art["signals"][art["summary"]["symbols"]].copy()
+        art["signals"]["target_exposure"] = 1.0
+        art["summary"]["activity"]["signal_state_sessions"] = {}
+        pages = pr.build_pages(art, "Weights only")
+        try:
+            panel = pages[1].axes[-1]
+            assert not panel.axison
+            assert any("no signal columns" in t.get_text() for t in panel.texts)
+            assert not any("Signal state (sessions)" in t.get_text() for t in pages[3].texts)
+        finally:
+            for page in pages:
+                plt.close(page)
+
+    def test_weights_only_markdown_omits_empty_signal_counts(self, portfolio_run, tmp_path):
+        from trade_analyzer import portfolio_report as pr
+        run_dir, _ = portfolio_run
+        art = pr.load_artifacts(run_dir / "analyzer_csvs" / "VIXY-SVXY-SGOV" / "VIX_eVRP_Dual_SGOV_funded.csv")
+        art["signals"] = art["signals"][art["summary"]["symbols"]]
+        art["summary"]["activity"]["signal_state_sessions"] = {}
+        md = tmp_path / "weights.md"
+        pr.write_markdown(art, str(md), str(tmp_path / "images"))
+        assert "Signal-state sessions:" not in md.read_text(encoding="utf-8")
+        assert (tmp_path / "images" / "signals.png").is_file()
+
     def test_report_all_dispatches_to_portfolio_tearsheet(self, portfolio_run, monkeypatch):
         import report
         run_dir, summary = portfolio_run
@@ -448,6 +477,7 @@ class TestReport:
         assert "portfolio-NAV based" in text and "not any single ticker" in text
         assert "SGOV (cash sleeve)" in text and "| SPY |" in text
         assert "Transaction costs" in text and "Unfilled target days" in text
+        assert f"Signal-state sessions: {summary['activity']['signal_state_sessions']}" in text
         for img in ("portfolio_nav.png", "drawdown.png", "holdings.png", "exposure.png", "signals.png"):
             assert (out / "images" / img).is_file()
         # The trade analyzer was not used: no MC / R-multiple sections.
@@ -589,7 +619,12 @@ class TestReviewRegressions:
         sig = pd.DataFrame({"x": np.arange(12.0), "state": [f"s{i % 7}" for i in range(12)]}, index=idx)
         fig = plot_signals(sig, idx, [])
         import matplotlib.pyplot as plt
-        plt.close(fig)
+        try:
+            assert fig.axes[0].axison
+            assert any(line.get_label() == "x" for line in fig.axes[0].lines)
+            assert fig.axes[0].get_legend() is not None
+        finally:
+            plt.close(fig)
 
     def test_report_all_mixed_run_dispatches_each_csv(self, portfolio_run, monkeypatch, tmp_path):
         import shutil
