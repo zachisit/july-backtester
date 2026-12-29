@@ -48,6 +48,7 @@ import datetime
 import logging
 import os
 from functools import lru_cache
+from operator import itemgetter
 from pathlib import Path
 from typing import Iterable
 
@@ -666,8 +667,7 @@ def pit_members_on(schedule: list[tuple[str, frozenset]], date: str) -> frozense
         The set of index members on that date.  Empty frozenset if *date* is
         before the first schedule entry.
     """
-    dates = [s[0] for s in schedule]
-    idx = bisect.bisect_right(dates, date) - 1
+    idx = bisect.bisect_right(schedule, date, key=itemgetter(0)) - 1
     if idx < 0:
         return frozenset()
     return schedule[idx][1]
