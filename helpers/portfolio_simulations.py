@@ -1742,6 +1742,15 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                 _min_units = _unit_step(_pscale) if _pinst.integer_units else 1e-9
                 if pd.notna(_praw) and _pexit_shares >= _min_units and _pexit_shares < pos['shares']:
                     _pexit = _inst.apply_slippage(_pinst, _praw, "sell")
+                    # Market impact on the shares sold (mirror of the full exit below).
+                    _pexit_impact_bps = 0.0
+                    _pexit_coeff = CONFIG.get('volume_impact_coeff', 0.0)
+                    if _pexit_coeff > 0 and 'Volume' in portfolio_data[symbol].columns:
+                        _adv_pexit = _daily_adv(portfolio_data[symbol]['Volume'], date, symbol)
+                        if pd.notna(_adv_pexit) and _adv_pexit > 0:
+                            _pimpact = _pexit_coeff * np.sqrt(_pexit_shares / _adv_pexit)
+                            _pexit = _pexit * (1 - _pimpact)
+                            _pexit_impact_bps = round(_pimpact * 10000, 1)
                     _pcomm = _inst.commission(_pinst, _pexit_shares)
                     if _pinst.margin_mode == _inst.INITIAL_MARGIN:
                         _pgross = (_pexit - pos['entry_price']) * _pexit_shares * _pinst.point_value
@@ -1775,7 +1784,8 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                         'is_win': 1 if _pnet > 0 else 0,
                         'HoldDuration': _hold_duration_days(pos['entry_date'], date),
                         'MAE_pct': _pmae, 'MFE_pct': _pmfe, 'ExitReason': 'Partial Scale-Out',
-                        'InitialRisk': _pirps, 'RMultiple': _prm, 'VolumeImpact_bps': 0.0,
+                        'InitialRisk': _pirps, 'RMultiple': _prm,
+                        'VolumeImpact_bps': round(pos.get('entry_impact_bps', 0.0) + _pexit_impact_bps, 1),
                     }
                     _plog.update(pos.get('features', {}))
                     trade_log.append(_plog)
