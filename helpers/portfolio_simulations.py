@@ -3726,7 +3726,7 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
         final_pnl_percent = sum(pnl_list) / initial_capital
     else:
         final_pnl_percent = (portfolio_timeline.dropna().iloc[-1] / initial_capital) - 1
-    metrics = calculate_advanced_metrics(pnl_list, portfolio_timeline.dropna(), duration_list)
+    metrics = calculate_advanced_metrics(pnl_list, portfolio_timeline.dropna(), duration_list, initial_capital=initial_capital)
 
     # #387. Logged once per run rather than per site: the ADV cap is armed by
     # default and fires per entry, so a per-site warning is thousands of lines

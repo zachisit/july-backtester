@@ -23,7 +23,7 @@
       "max_recovery_days": 1,
       "pnl_percent": 0.028985,
       "profit_factor": null,
-      "sharpe_ratio": 6.763573,
+      "sharpe_ratio": 6.337401,
       "win_rate": 1.0
     },
     "trade_log": [
@@ -71,7 +71,7 @@
       "max_recovery_days": 1,
       "pnl_percent": 0.002863,
       "profit_factor": null,
-      "sharpe_ratio": 10.169253,
+      "sharpe_ratio": 8.250085,
       "win_rate": 1.0
     },
     "trade_log": [
@@ -120,7 +120,7 @@
       "max_recovery_days": 1,
       "pnl_percent": 0.007275,
       "profit_factor": null,
-      "sharpe_ratio": 14.445048,
+      "sharpe_ratio": 12.259552,
       "win_rate": 1.0
     },
     "trade_log": [
@@ -216,7 +216,7 @@
       "max_recovery_days": 1,
       "pnl_percent": 0.0084,
       "profit_factor": null,
-      "sharpe_ratio": 12.609566,
+      "sharpe_ratio": 11.075362,
       "win_rate": 1.0
     },
     "trade_log": [
@@ -264,7 +264,7 @@
       "max_drawdown": 0.18135,
       "pnl_percent": -0.18135,
       "profit_factor": 0.0,
-      "sharpe_ratio": -13.498867,
+      "sharpe_ratio": -12.412185,
       "win_rate": 0.0
     },
     "trade_log": [
@@ -352,7 +352,7 @@
       "max_drawdown": 0.003536,
       "pnl_percent": -0.003536,
       "profit_factor": 0.0,
-      "sharpe_ratio": -10.982023,
+      "sharpe_ratio": -11.018798,
       "win_rate": 0.0
     },
     "trade_log": [
@@ -422,7 +422,7 @@
       "max_recovery_days": 1,
       "pnl_percent": 0.0235,
       "profit_factor": null,
-      "sharpe_ratio": 14.314929,
+      "sharpe_ratio": 12.871726,
       "win_rate": 1.0
     },
     "trade_log": [
@@ -472,7 +472,7 @@
       "max_recovery_days": 1,
       "pnl_percent": 0.000907,
       "profit_factor": null,
-      "sharpe_ratio": -1.554631,
+      "sharpe_ratio": -1.828054,
       "win_rate": 1.0
     },
     "trade_log": [
@@ -522,7 +522,7 @@
       "max_recovery_days": 1,
       "pnl_percent": -0.007121,
       "profit_factor": 0.0,
-      "sharpe_ratio": -7.551493,
+      "sharpe_ratio": -7.306199,
       "win_rate": 0.0
     },
     "trade_log": [
@@ -572,7 +572,7 @@
       "max_recovery_days": 1,
       "pnl_percent": -0.002949,
       "profit_factor": 0.578307,
-      "sharpe_ratio": -3.508404,
+      "sharpe_ratio": -3.484105,
       "win_rate": 0.5
     },
     "trade_log": [
@@ -662,15 +662,15 @@
     "equity_len": 40,
     "scalars": {
       "Trades": 13,
-      "avg_recovery_days": 4.3,
+      "avg_recovery_days": 3.9,
       "avg_trade_duration": 1.384615,
-      "calmar_ratio": 30.298689,
+      "calmar_ratio": 30.121564,
       "initial_capital": 100000.0,
       "max_drawdown": 0.002154,
       "max_recovery_days": 6,
       "pnl_percent": 0.009163,
       "profit_factor": 1.872195,
-      "sharpe_ratio": 0.479345,
+      "sharpe_ratio": 0.403218,
       "win_rate": 0.538462
     },
     "trade_log": [
@@ -960,7 +960,7 @@
       "max_drawdown": 0.007905,
       "pnl_percent": -0.006893,
       "profit_factor": 0.0,
-      "sharpe_ratio": -7.789281,
+      "sharpe_ratio": -7.600427,
       "win_rate": 0.0
     },
     "trade_log": [
@@ -1015,7 +1015,7 @@
       "max_recovery_days": 3,
       "pnl_percent": 0.006463,
       "profit_factor": null,
-      "sharpe_ratio": 4.342875,
+      "sharpe_ratio": 3.957031,
       "win_rate": 1.0
     },
     "trade_log": [
@@ -1083,7 +1083,7 @@
       "max_recovery_days": 1,
       "pnl_percent": -0.007121,
       "profit_factor": 0.0,
-      "sharpe_ratio": -7.551493,
+      "sharpe_ratio": -7.306199,
       "win_rate": 0.0
     },
     "trade_log": [
@@ -1132,7 +1132,7 @@
       "max_recovery_days": 1,
       "pnl_percent": 0.001786,
       "profit_factor": 1.864175,
-      "sharpe_ratio": 0.33072,
+      "sharpe_ratio": 0.063654,
       "win_rate": 0.5
     },
     "trade_log": [
@@ -1202,7 +1202,7 @@
       "max_recovery_days": 1,
       "pnl_percent": 0.019367,
       "profit_factor": null,
-      "sharpe_ratio": 14.836302,
+      "sharpe_ratio": 13.241029,
       "win_rate": 1.0
     },
     "trade_log": [
@@ -1252,7 +1252,7 @@
       "max_recovery_days": 1,
       "pnl_percent": 0.0035,
       "profit_factor": null,
-      "sharpe_ratio": 4.844786,
+      "sharpe_ratio": 4.031016,
       "win_rate": 1.0
     },
     "trade_log": [
@@ -1302,7 +1302,7 @@
       "max_recovery_days": 1,
       "pnl_percent": 0.048415,
       "profit_factor": null,
-      "sharpe_ratio": 15.706013,
+      "sharpe_ratio": 14.115371,
       "win_rate": 1.0
     },
     "trade_log": [
@@ -1352,7 +1352,7 @@
       "max_recovery_days": 1,
       "pnl_percent": 0.00969,
       "profit_factor": null,
-      "sharpe_ratio": 13.385096,
+      "sharpe_ratio": 11.782635,
       "win_rate": 1.0
     },
     "trade_log": [
@@ -1403,7 +1403,7 @@
       "max_recovery_days": 1,
       "pnl_percent": 0.009158,
       "profit_factor": null,
-      "sharpe_ratio": 12.773804,
+      "sharpe_ratio": 11.328904,
       "win_rate": 1.0
     },
     "trade_log": [
@@ -1453,7 +1453,7 @@
       "max_recovery_days": 1,
       "pnl_percent": 0.0485,
       "profit_factor": null,
-      "sharpe_ratio": 15.525171,
+      "sharpe_ratio": 13.970026,
       "win_rate": 1.0
     },
     "trade_log": [
@@ -1501,7 +1501,7 @@
       "max_recovery_days": 1,
       "pnl_percent": 0.003909,
       "profit_factor": null,
-      "sharpe_ratio": 10.731425,
+      "sharpe_ratio": 8.714749,
       "win_rate": 1.0
     },
     "trade_log": [
@@ -1549,7 +1549,7 @@
       "max_recovery_days": 1,
       "pnl_percent": 0.003885,
       "profit_factor": null,
-      "sharpe_ratio": 10.323008,
+      "sharpe_ratio": 8.415907,
       "win_rate": 1.0
     },
     "trade_log": [
@@ -1666,7 +1666,7 @@
       "max_recovery_days": 1,
       "pnl_percent": 0.004842,
       "profit_factor": null,
-      "sharpe_ratio": 4.272823,
+      "sharpe_ratio": 3.782817,
       "win_rate": 1.0
     },
     "trade_log": [
@@ -1714,7 +1714,7 @@
       "max_recovery_days": 1,
       "pnl_percent": 0.002878,
       "profit_factor": null,
-      "sharpe_ratio": 6.081039,
+      "sharpe_ratio": 4.833215,
       "win_rate": 1.0
     },
     "trade_log": [
