@@ -3287,7 +3287,8 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                     # cash outlay at entry is commission (margin is collateral, not spent).
                     _margin = _inst.margin_required(inst, shares, entry_price)
                     _free = cash - reserved_margin - _late_held("F")   # #495
-                    if _margin + commission_cost > _free:
+                    _cash_cut = _margin + commission_cost > _free
+                    if _cash_cut:
                         _sizing_diag.record("clamped_by_cash", symbol)
                         # Largest count whose margin AND commission fit:
                         # floor(free / (margin_per + commission_per)). This
@@ -3321,6 +3322,9 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                                 commission_cost = _impacted_commission
                                 entry_impact_bps = round(impact_additional * 10000, 1)
                                 break
+                            if not _cash_cut:
+                                _sizing_diag.record("clamped_by_cash", symbol)
+                                _cash_cut = True
                             shares -= 1
                         else:
                             entry_impact_bps = 0.0

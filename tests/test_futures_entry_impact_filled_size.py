@@ -80,3 +80,37 @@ def test_futures_entry_impact_uses_margin_filled_contracts(
 
     assert trade["Shares"] == expected_contracts
     assert trade["EntryPrice"] == pytest.approx(expected_entry)
+
+def _run(side, symbols, capital):
+    idx = pd.bdate_range("2024-01-02", periods=30)
+    df = pd.DataFrame({
+        "Open": 5000.0, "High": 5001.0, "Low": 4999.0,
+        "Close": 5000.0, "Volume": 10000.0,
+    }, index=idx)
+    sig = pd.Series(0, index=idx)
+    sig.iloc[21], sig.iloc[26] = side, -1
+    return ps.run_portfolio_simulation(
+        {s: df for s in symbols}, {s: sig for s in symbols},
+        capital, 1.0, None, None, None, {"type": "none"}
+    )
+
+
+def test_impact_that_costs_a_contract_is_reported(settings, monkeypatch):
+    monkeypatch.setitem(ps.CONFIG, "fixed_contracts_per_trade", 4)
+    result = _run(1, ["ESM6"], 100_000.0)
+    assert result["trade_log"][0]["Shares"] == 3.0
+    assert result["sizing_diagnostics"] == {"clamped_by_cash": 1}
+
+
+@pytest.mark.parametrize(
+    "side, capital, expected",
+    [(1, 31_000.0, 1.0), (-2, 31_500.0, 3.0)],
+)
+def test_next_entry_sees_the_margin_of_the_impacted_fill(
+    settings, monkeypatch, side, capital, expected
+):
+    monkeypatch.setitem(ps.CONFIG, "volume_impact_coeff", 5.0)
+    result = _run(side, ["ESM6", "MESM6"], capital)
+    assert {t["Symbol"]: t["Shares"] for t in result["trade_log"]} == {
+        "ESM6": 1.0, "MESM6": expected
+    }
