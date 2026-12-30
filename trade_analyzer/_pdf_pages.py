@@ -6,6 +6,7 @@
 # Dependencies: only trade_analyzer sub-modules + matplotlib/pandas/numpy.
 from __future__ import annotations
 
+import os
 import traceback
 from datetime import datetime
 from typing import Any, Optional
@@ -850,10 +851,9 @@ def generate_tearsheet_pdf(report_data: dict, output_path: str):
     print(f"\n--- Generating Tearsheet PDF: {output_path} ---")
     T = _T()
 
-    try:
-        os.makedirs(os.path.dirname(output_path), exist_ok=True)
-    except Exception:
-        pass
+    parent = os.path.dirname(output_path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
 
     trades_df        = report_data.get('trades_df', pd.DataFrame())
     initial_equity   = report_data.get('initial_equity', 50_000)
