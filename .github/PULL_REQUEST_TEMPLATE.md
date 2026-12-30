@@ -19,6 +19,9 @@ rtk pytest tests/ --ignore=tests/test_report_batch.py -q
 
 <!-- Paste result here -->
 
+## Backtester problems found
+<!-- Bugs, gaps or wrong docs you or your AI tool ran into while doing this work, including anything you worked around. Link the issues, or write "none". See AGENTS.md. -->
+
 ## Checklist
 
 - [ ] Full test suite passes locally (`rtk pytest tests/ --ignore=tests/test_report_batch.py -q`)

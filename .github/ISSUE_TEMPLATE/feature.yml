@@ -1,0 +1,34 @@
+name: Gap or feature request
+description: Something you need that the backtester can't do
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Issues are public.** Describe the missing capability, not your strategy. Leave out strategy rules, parameters, results, private data and API keys.
+        Please search [open and closed issues](https://github.com/zachisit/july-backtester/issues?q=is%3Aissue) first.
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: The output of `python main.py --version`, and the commit if you know it.
+    validations:
+      required: true
+  - type: textarea
+    id: need
+    attributes:
+      label: What you need the backtester to do
+    validations:
+      required: true
+  - type: textarea
+    id: today
+    attributes:
+      label: What happens today
+      description: What you tried, and where it stops short.
+    validations:
+      required: true
+  - type: textarea
+    id: workaround
+    attributes:
+      label: Workaround
+      description: What you did instead, if anything, and what it costs you.
