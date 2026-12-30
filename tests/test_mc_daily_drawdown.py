@@ -53,6 +53,23 @@ def test_blocks_keep_clustered_losses_together():
     assert blocks > single * 1.15
 
 
+def test_drawdown_is_measured_from_the_peak():
+    """A peak above the starting capital, then a fall that stays above it."""
+    curve = pd.Series([150_000.0, 120_000.0], index=DAYS[:2])
+    assert _simulate(curve)[0] == pytest.approx(0.20)
+
+
+def test_wiped_out_path_stays_wiped_out():
+    """A draw can put the winning day after the wipe."""
+    curve = pd.Series([150_000.0, -7_500.0], index=DAYS[:2])
+    assert _simulate(curve, block_days=1)[1].max() == pytest.approx(1.05)
+
+
+def test_returns_the_requested_number_of_paths():
+    """2,500 bars are drawn in chunks of 800 paths."""
+    assert len(_simulate(_curve(0.05))[1]) == 300
+
+
 @pytest.mark.parametrize("freq, expected", [("B", 21), ("W-FRI", 4), ("ME", 1)])
 def test_block_length_follows_the_timeframe(freq, expected):
     index = pd.date_range("2004-01-01", periods=200, freq=freq, tz="UTC")
@@ -142,6 +159,13 @@ def test_random_seed_repeats_the_drawdowns(monkeypatch):
     _, other = _run(monkeypatch, 1, seed=43)
     assert np.array_equal(first, second)
     assert not np.array_equal(first, other)
+
+
+def test_tail_draw_does_not_move_the_edge_test(monkeypatch):
+    drawn, _ = _run(monkeypatch, 1)
+    monkeypatch.setattr(main, "simulate_daily_drawdowns", lambda *a, **k: (None, None, None))
+    skipped, _ = _run(monkeypatch, 1)
+    assert drawn["mc_edge_pvalue"] == skipped["mc_edge_pvalue"]
 
 
 def test_fixed_contracts_keep_the_dollar_method(monkeypatch):
