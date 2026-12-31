@@ -14,8 +14,8 @@ Merges:
 
 Run from the project root:
 
-    rtk python scripts/build_research_index.py
-    rtk python scripts/build_research_index.py --runs-only myrun other-run
+    python scripts/build_research_index.py
+    python scripts/build_research_index.py --runs-only myrun other-run
 """
 
 import csv

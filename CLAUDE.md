@@ -1,6 +1,6 @@
 # CLAUDE.md — july-backtester
 
-> **RTK RULE — NON-NEGOTIABLE**: Every terminal command MUST be prefixed with `rtk`. No exceptions. This includes `rtk git`, `rtk grep`, `rtk pytest`, `rtk ls`, `rtk read`, etc. Bare `grep`, `git`, `pytest`, `find` etc. are FORBIDDEN in this project.
+@AGENTS.md
 
 > **GH POSTING RULE — NON-NEGOTIABLE**: Never pass comment/issue/review text as a shell argument. Use `python3 scripts/gh_post.py` for every GitHub comment, review, issue creation, and issue-body edit. `gh issue comment --body "..."` and `gh api -f body=@file` are FORBIDDEN — both have silently destroyed real comments in this project. See [Posting to GitHub](#posting-to-github).
 
@@ -500,6 +500,10 @@ printed extreme. The level is **static — it does not trail**.
 - **Date filter**: Includes the start date and every bar on the final UTC date, including daily bars stamped at the session close. With `end_date=None`, the range has no upper bound. The reader returns `None` if the filtered result is empty.
 - **Tests**: `tests/test_csv_service.py` — 54 tests, all using `tmp_path` real-file fixtures (no mocking of I/O).
 
+### Parquet: column normalisation
+
+A Parquet file with both `Close` and `Adj Close` loads `Close`; `Adj Close` is used only when it is the only close column. Two spellings of `Close` itself still raise (#371).
+
 ### Parquet: index prefixes never load a bare equity (#521)
 
 The Parquet reader includes every bar on the final UTC date, including daily bars stamped at exchange-local midnight. With `end_date=None`, it reads all available bars from the start date.
@@ -777,14 +781,14 @@ A short, wide banner figure (`figsize=(10, 3), dpi=150`) that shows the full dra
 ## Init Wizard (--init)
 
 ```bash
-rtk python main.py --init
+python main.py --init
 ```
 
 Interactive four-step wizard for first-time setup. Writes `config.py` in the project root (after confirmation).
 
 **Four steps:**
-1. **Data provider** — choose `yahoo` / `csv` / `polygon` / `norgate`. If Polygon is selected, optionally enter the API key (appended to `.env`).
-2. **Capital & dates** — `initial_capital` (default 100 000), `start_date` (default 2010-01-01). End date is always a dynamic `datetime.now()` expression in the written file.
+1. **Data provider** — choose `yahoo` / `csv` / `parquet` / `polygon` / `norgate` / `databento`. If Polygon or Databento is selected, optionally enter the API key (appended to `.env`).
+2. **Capital & dates** — `initial_capital` (default 100 000), `start_date` (default 2010-01-01). End date is always a dynamic `datetime.now()` expression, in a new file and in a patched one.
 3. **What to test** — `single` (comma-separated tickers → written as `"My Symbols": [...]` in `portfolios`) or `portfolio` (nasdaq100 JSON or custom named list → `portfolios`).
 4. **Confirm & write** — shows a file list, asks for explicit `y/n` confirmation before writing anything.
 
@@ -792,7 +796,7 @@ Interactive four-step wizard for first-time setup. Writes `config.py` in the pro
 - Stdlib only (`sys`, `os`, `pathlib`, `textwrap`, `datetime`, `argparse`) — zero new dependencies.
 - No network calls.
 - Nothing written without explicit user confirmation at Step 4.
-- If `config.py` already exists it is patched in place (`_patch_existing_config`): only `data_provider`, `initial_capital`, `start_date` and `portfolios` are rewritten, and keys it cannot match are skipped. A fresh `config.py` is built by `_build_config` with a dynamic `datetime.now()` end date.
+- If `config.py` already exists it is patched in place (`_patch_existing_config`): only `data_provider`, `initial_capital`, `start_date`, `end_date` and `portfolios` are rewritten (plus the Databento settings when switching to or from it), and keys it cannot match are skipped. A fresh `config.py` is built by `_build_config` with a dynamic `datetime.now()` end date.
 - Polygon API key appended to `.env` only if `POLYGON_API_KEY=` is not already present.
 
 **Interactive prompt functions** (`_ask`, `_confirm`) require a TTY and are not unit-tested. `_build_config` and colour helpers are fully unit-tested.
@@ -837,6 +841,13 @@ The curve-smoothness verdict (`compute_smoothness` in `helpers/llm_verdict.py`) 
 
 **Tests**: `tests/test_smoothness_profiles.py` — profile thresholds, dict-override merge, `resolve_profile_name` (explicit/auto/mixed/empty), byte-identical equity default, looser-profile-never-adds-failures invariant, and the MC caveat gating.
 
+## Risk Metrics Baseline (#612)
+
+- `calculate_advanced_metrics(..., initial_capital=None)` in `helpers/simulations.py`: when `initial_capital` is given, the first bar's return is `timeline[0] / initial_capital - 1`, the running peak is floored at `initial_capital`, and Calmar's annual return is `timeline[-1] / initial_capital` over the unchanged `(index[-1] - index[0]).days / 365.25` span. The baseline is never added to the curve, so bar counts and the exported curve are unchanged. `None` keeps the curve-only behaviour.
+- **Who passes it**: the signal engine (`run_portfolio_simulation`) does, because its curve is end-of-bar equity from the first in-window bar. Rotation does not: its curve is seeded with the starting cash and fills happen at the next Open, so point 0 is already `initial_capital` (pinned in `tests/test_rotation_idle_cash.py::TestFirstPointIsStartingBalance612`).
+- **Unchanged end-of-bar consumers**: rolling Sharpe, smoothness, WFA (already uses `initial_capital` for a window that starts before the curve), `<stem>_equity.csv` and the PDF/text tearsheet. The tearsheet computes its own drawdown and Sharpe from the curve, so it can differ from the terminal by the first bar.
+- **Tests**: `tests/test_first_bar_risk_metrics.py` (first bar loses, is flat, gains; recovery seeded at `initial_capital`; `None` parity).
+
 ## Recovery Time
 
 `max_recovery_days` and `avg_recovery_days` are computed inside `calculate_advanced_metrics` in `helpers/simulations.py` and surface in all four summary functions.
@@ -844,7 +855,7 @@ The curve-smoothness verdict (`compute_smoothness` in `helpers/llm_verdict.py`) 
 - **`max_recovery_days`**: longest calendar-day gap from any drawdown trough back to the prior equity peak.
 - **`avg_recovery_days`**: mean calendar days across all completed recoveries (rounded to 1 decimal).
 - Both are `None` when the equity curve ends in an open drawdown (never fully recovered to its prior peak). `fillna('N/A')` in the summary display pipeline shows them as `N/A` in that case.
-- **Algorithm**: linear scan with two pointers — outer loop finds the start of each drawdown period; inner loop scans forward to the first bar that reaches or exceeds the peak value at drawdown start. Only completed recoveries (where `j < n`) contribute to the list. A recovery of 0 calendar days (same-bar artefact) is excluded.
+- **Algorithm**: linear scan with two pointers — outer loop finds the start of each drawdown period; inner loop scans forward to the first bar that reaches or exceeds the peak value at drawdown start. Only completed recoveries (where `j < n`) contribute to the list. A recovery of 0 calendar days (same-bar artefact) is excluded. When `initial_capital` is passed (#612), the peak is floored at it, so a drawdown can start on the first bar.
 - **No config keys**: always computed when the equity curve has ≥ 2 bars.
 - **Tests**: `tests/test_recovery_time.py` — 6 tests: flat/uptrend → None, single dip-and-recover, open drawdown at end → None, max ≥ avg, known calendar-day value, and summary column presence.
 
@@ -871,7 +882,7 @@ Applied on top of the flat `slippage_pct`:
 
 **Example** (coeff=0.1, order consumes 1% of ADV): additional slippage = 0.1 × √0.01 = **1 bp**. At 5% of ADV: **~2.2 bp**.
 
-**`VolumeImpact_bps` field** in trade log: entry impact bps + exit impact bps, rounded to 1 decimal place. Zero when `volume_impact_coeff=0.0`. Useful for identifying which trades were most penalised by market impact.
+**`VolumeImpact_bps` field** in trade log: entry impact bps + exit impact bps, rounded to 1 decimal place. Zero when `volume_impact_coeff=0.0`. A partial scale-out pays impact on the shares it sells and logs the same round-trip sum. Useful for identifying which trades were most penalised by market impact. `InitialRisk` is measured from the impacted fill on every leg.
 
 **Guard**: only fires when `Volume` column is present in the symbol's DataFrame and `adv_20 > 0`. Silent no-op otherwise.
 

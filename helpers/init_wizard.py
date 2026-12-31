@@ -75,7 +75,9 @@ def _ask(prompt: str, choices: list[str] | None = None, default: str = "") -> st
     """
     Prompt the user for input, validate against *choices* if supplied.
 
-    Returns the lowercase-stripped answer (or *default* on empty Enter).
+    Returns the stripped answer (or *default* on empty Enter). Only an answer
+    checked against *choices* is lower-cased; free text such as a portfolio
+    name is returned as typed.
     Exits cleanly on Ctrl-C / EOF.
     """
     choice_hint = f"[{'/'.join(choices)}]" if choices else ""
@@ -84,16 +86,18 @@ def _ask(prompt: str, choices: list[str] | None = None, default: str = "") -> st
 
     while True:
         try:
-            raw = input(full_prompt).strip().lower()
+            raw = input(full_prompt).strip()
         except (EOFError, KeyboardInterrupt):
             print()
             sys.exit(0)
 
-        answer = raw or default.lower()
+        answer = raw or default
 
-        if choices and answer not in [c.lower() for c in choices]:
-            print(red(f"  Please enter one of: {', '.join(choices)}"))
-            continue
+        if choices:
+            answer = answer.lower()
+            if answer not in [c.lower() for c in choices]:
+                print(red(f"  Please enter one of: {', '.join(choices)}"))
+                continue
 
         return answer
 
@@ -298,7 +302,7 @@ def _build_config(
 
     Parameters
     ----------
-    provider             : one of 'yahoo', 'csv', 'polygon', 'norgate', 'databento'
+    provider             : one of 'yahoo', 'csv', 'parquet', 'polygon', 'norgate', 'databento'
     capital              : initial capital as a float
     start                : start_date string e.g. '2010-01-01'
     end_expr             : Python expression for end_date, e.g.
@@ -471,6 +475,34 @@ f'}}\n'
 # In-place patcher for existing config.py
 # ---------------------------------------------------------------------------
 
+def _patch_end_date(text: str) -> tuple[str, str]:
+    """Make ``end_date`` follow today's date. Returns (text, change message or "").
+
+    Only a quoted date or ``None`` is replaced: any other value is an expression
+    somebody wrote (usually already "today"), so it is left alone. The value
+    needs the ``datetime`` class, so the import is added when it is missing.
+    """
+    pattern = re.compile(
+        r'^(?P<key>[ \t]*"end_date"[ \t]*:[ \t]*)(?P<val>"[^"\n]*"|\'[^\'\n]*\'|None)'
+        r'(?P<comma>[ \t]*,?)[^\n]*$', re.MULTILINE)
+    if not pattern.search(text):
+        return text, ""
+
+    if re.search(r"^from datetime import [^\n]*\bdatetime\b(?! as)", text, re.MULTILINE):
+        expr = 'datetime.now().strftime("%Y-%m-%d")'
+    elif re.search(r"^import datetime[ \t]*(#[^\n]*)?$", text, re.MULTILINE):
+        expr = 'datetime.datetime.now().strftime("%Y-%m-%d")'
+    else:
+        expr = 'datetime.now().strftime("%Y-%m-%d")'
+        text, n = re.subn(r"^(?=CONFIG\b[^\n=]*=)", "from datetime import datetime\n\n",
+                          text, count=1, flags=re.MULTILINE)
+        if not n:
+            return text, "end_date NOT changed (set it to today's date by hand)"
+
+    text = pattern.sub(lambda m: f"{m['key']}{expr}{m['comma']}", text)
+    return text, "end_date → today (follows the date of each run)"
+
+
 def _patch_existing_config(
     config_path: Path,
     provider: str,
@@ -541,6 +573,11 @@ def _patch_existing_config(
         text = new_text
         changes.append(f'start_date → "{start}"')
 
+    # --- end_date ---
+    text, _end_change = _patch_end_date(text)
+    if _end_change:
+        changes.append(_end_change)
+
     # --- portfolios ---
     if mode == "single":
         portfolio_dict = {"My Symbols": symbols_or_portfolio}
@@ -577,14 +614,15 @@ def run_init_wizard() -> None:
     _section("Step 1 of 4 — Data Provider")
     print(textwrap.dedent("""\
       Available providers:
-        yahoo    — free, no API key needed (default)
-        csv      — load OHLCV CSV files from a local folder
+        yahoo     — free, no API key needed (default)
+        csv       — load OHLCV CSV files from a local folder (csv_data/)
+        parquet   — load Parquet files from a local folder (parquet_data/data/)
         polygon   — Polygon.io REST API (free tier available)
         norgate   — Norgate Data subscription required
         databento — Databento API, pay per use (unadjusted bars; daily stocks from 2024-07-02)
     """))
 
-    provider = _ask("Which provider?", choices=["yahoo", "csv", "polygon", "norgate", "databento"],
+    provider = _ask("Which provider?", choices=["yahoo", "csv", "parquet", "polygon", "norgate", "databento"],
                     default="yahoo")
 
     api_key = ""
@@ -629,7 +667,7 @@ def run_init_wizard() -> None:
         except ValueError:
             print(red("  Invalid date. Use YYYY-MM-DD format."))
 
-    # end_date — always use dynamic today expression in the written file
+    # end_date — always today, in a new file and in a patched one (_patch_end_date)
     end_expr = 'datetime.now().strftime("%Y-%m-%d")'
     print(f"\n  {yellow('End date')}: today (dynamic — always runs to the latest available bar)")
 

@@ -10,7 +10,7 @@ reports three numbers per universe:
   covers_start  : that file's first bar is <= membership_start (+ tolerance)
   covers_span   : file covers BOTH ends of the membership window (the honest one)
 
-Run:  rtk python scripts/verify_pit_span_coverage.py
+Run:  python scripts/verify_pit_span_coverage.py
 """
 import os
 import sys

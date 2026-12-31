@@ -82,10 +82,10 @@ graph TD
     A[Run Setup Wizard: python main.py --init] --> B{Select Data Provider}
     B -->|Polygon.io / Databento| C[Enter API Key]
     B -->|Yahoo / Norgate / CSV / Parquet| D[No API Key Needed]
-    C --> E[Configure Account]
+    C --> E[Set Capital & Start Date]
     D --> E
-    E -->|Set Capital, Dates, & Slippage| F[Select Initial Portfolio]
-    F -->|Choose Nasdaq 100, S&P 500, etc.| G[Wizard Writes config.py]
+    E --> F[Choose What to Test]
+    F -->|Single symbols, Nasdaq 100, or your own list| G[Wizard Writes config.py]
     G --> I[Setup Complete - Ready to Run]
 ```
 
@@ -680,6 +680,8 @@ python main.py --provider databento --set price_adjustment=none --start 2024-07-
 ## Contributing
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for dev setup, how to add a strategy plugin, and the PR checklist.
+
+Found a bug, or something the backtester can't do? [Open an issue](https://github.com/zachisit/july-backtester/issues/new/choose). If you use an AI tool, [AGENTS.md](AGENTS.md) tells it to look for these while it works and to ask you before posting.
 
 ---
 

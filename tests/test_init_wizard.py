@@ -8,6 +8,8 @@ Covers:
   TestPatchExistingConfig  — _patch_existing_config: in-place key patching,
                              non-destructive behaviour, missing-key tolerance,
                              valid Python output
+  TestEndDateIsToday       — end_date follows today in the shipped config.py and
+                             in one the wizard patches (#822)
   TestColourHelpers        — bold/green/yellow/cyan/red return strings,
                              plain text when _USE_COLOR is False
 """
@@ -15,6 +17,9 @@ Covers:
 import ast
 import os
 import sys
+from datetime import datetime
+from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -24,6 +29,7 @@ if PROJECT_ROOT not in sys.path:
 
 from helpers.init_wizard import (
     _build_config,
+    _patch_end_date,
     _patch_existing_config,
     bold,
     cyan,
@@ -246,6 +252,77 @@ class TestPatchExistingConfig:
             ast.parse(text)
         except SyntaxError as exc:
             pytest.fail(f"Patched config is not valid Python: {exc}")
+
+
+# ---------------------------------------------------------------------------
+# end_date follows today (#822)
+# ---------------------------------------------------------------------------
+
+def _load(text):
+    namespace = {}
+    exec(compile(text, "config.py", "exec"), namespace)  # noqa: S102
+    return namespace["CONFIG"]
+
+
+class _FakeDatetime(datetime):
+    @classmethod
+    def now(cls, tz=None):
+        return cls(2031, 5, 6)
+
+
+class TestEndDateIsToday:
+
+    @pytest.mark.parametrize("value", ['"2026-12-31",  # a fixed date', "'2026-12-31',", "None,"])
+    @pytest.mark.parametrize("header", [
+        '"""Doc."""\nfrom __future__ import annotations\nimport os\n',
+        "from datetime import date, datetime\n",
+        "import datetime\n",
+        "import datetime  # stdlib\n",
+        "from datetime import datetime as dt\n",
+        "",
+    ])
+    def test_fixed_end_date_becomes_today(self, header, value):
+        text = f'{header}CONFIG = {{\n    "end_date": {value}\n    "timeframe": "D",\n}}\n'
+        patched, change = _patch_end_date(text)
+        with patch("datetime.datetime", _FakeDatetime):
+            config = _load(patched)
+        assert config == {"end_date": "2031-05-06", "timeframe": "D"}
+        assert "today" in change
+
+    def test_an_expression_is_left_alone(self):
+        text = 'CONFIG = {\n    "end_date": os.environ.get("END", "2025-01-01"),\n}\n'
+        assert _patch_end_date(text) == (text, "")
+
+    def test_says_so_when_it_cannot_add_the_import(self):
+        text = 'SETTINGS = {\n    "end_date": "2026-12-31",\n}\n'
+        patched, change = _patch_end_date(text)
+        assert patched == text
+        assert "NOT changed" in change
+
+    def test_shipped_config_runs_to_today(self):
+        text = (Path(PROJECT_ROOT) / "config.py").read_text(encoding="utf-8")
+        with patch("datetime.datetime", _FakeDatetime):
+            assert _load(text)["end_date"] == "2031-05-06"
+
+    def test_wizard_updates_a_clone_with_a_fixed_date(self, tmp_path, capsys):
+        """The full wizard on an existing config.py, as an older clone has it."""
+        from helpers import init_wizard
+        text = (Path(PROJECT_ROOT) / "config.py").read_text(encoding="utf-8")
+        old = text.replace('"end_date": datetime.now().strftime("%Y-%m-%d"),', '"end_date": "2026-12-31",')
+        old = old.replace("from datetime import datetime\n", "")
+        assert old != text and "datetime.now" not in old
+        (tmp_path / "helpers").mkdir()
+        (tmp_path / "config.py").write_text(old, encoding="utf-8")
+        answers = ["parquet", "100000", "2010-01-01", "portfolio", "custom", "spy,QQQ", "My ETF Basket", "y"]
+        with patch.object(init_wizard, "__file__", str(tmp_path / "helpers" / "init_wizard.py")), \
+             patch("builtins.input", side_effect=answers):
+            init_wizard.run_init_wizard()
+        with patch("datetime.datetime", _FakeDatetime):
+            config = _load((tmp_path / "config.py").read_text(encoding="utf-8"))
+        assert config["end_date"] == "2031-05-06"
+        assert config["data_provider"] == "parquet"
+        assert config["portfolios"] == {"My ETF Basket": ["SPY", "QQQ"]}
+        assert "end_date → today" in capsys.readouterr().out
 
 
 # ---------------------------------------------------------------------------
