@@ -268,7 +268,7 @@ desktop app, so it could never run in CI or on a server.
 
 ```python
 "start_date": "2004-01-01",                            # How far back to test
-"end_date": "2026-12-31",                              # Fixed date: update it, or pass --end
+"end_date": datetime.now().strftime("%Y-%m-%d"),       # Today; set a fixed date, or pass --end
 ```
 
 Setting `start_date` to a date earlier than the provider's available data is fine — the tool will use whatever the earliest available bar is.
@@ -463,7 +463,7 @@ Make sure your virtual environment is activated (`source venv/bin/activate` or t
 > ```bash
 > python main.py --init
 > ```
-> The wizard walks you through provider selection, API key setup, capital/dates, and symbol choice, then, after you confirm, writes `config.py`. If `config.py` already exists, only the keys the wizard asked about (`data_provider`, `initial_capital`, `start_date`, `portfolios`) are patched in place.
+> The wizard walks you through provider selection, API key setup, capital/dates, and symbol choice, then, after you confirm, writes `config.py`. If `config.py` already exists, only the keys the wizard asked about (`data_provider`, `initial_capital`, `start_date`, `portfolios`) are patched in place, and `end_date` is set to follow today's date.
 
 ### CLI Flags
 
@@ -1196,7 +1196,7 @@ their `@register_strategy` decorator.
 | `upload_to_s3` | `False` | Enable S3 uploads of output files |
 | `s3_reports_bucket` | — | S3 bucket name. Requires `upload_to_s3: True`. |
 | `start_date` | `"2004-01-01"` | Backtest start date (YYYY-MM-DD) |
-| `end_date` | `"2026-12-31"` | Backtest end date. A fixed string in `config.py`, not today's date: update it, or pass `--end YYYY-MM-DD`. |
+| `end_date` | today | Backtest end date. Follows the date of each run; set a fixed `"YYYY-MM-DD"` in `config.py` to pin it, or pass `--end YYYY-MM-DD` for one run. |
 | `initial_capital` | `100000.0` | Starting account size in dollars |
 | `timeframe` | `"D"` | Bar frequency: `"D"` daily, `"H"` hourly, `"MIN"` minute, `"W"` weekly, `"M"` monthly. **Intraday support**: metrics (Sharpe, Sortino, HTB fees) automatically adjust for bars-per-year (252 for daily, 1,638 for 1H, 409 for 4H, 6,552 for 15m, etc.) |
 | `timeframe_multiplier` | `1` | For sub-daily bars only — e.g., `5` with `"MIN"` gives 5-minute bars, `4` with `"H"` gives 4-hour bars |

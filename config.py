@@ -10,6 +10,7 @@ to the repo. Keep experiment configs locally and copy values into this file
 temporarily when reproducing an experiment, then restore before committing.
 """
 import os
+from datetime import datetime
 
 CONFIG = {
     # ============================================================
@@ -37,7 +38,9 @@ CONFIG = {
     # SECTION 2: BACKTEST PERIOD & CAPITAL
     # ============================================================
     "start_date": "2004-01-01",
-    "end_date": "2026-12-31",  # update this or set to today's date before running
+    # Today, so runs reach the latest available bar. For a fixed end, use a date
+    # such as "2025-12-31", or pass --end for one run.
+    "end_date": datetime.now().strftime("%Y-%m-%d"),
     "initial_capital": 100000.0,
 
     # ============================================================

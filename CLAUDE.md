@@ -785,8 +785,8 @@ python main.py --init
 Interactive four-step wizard for first-time setup. Writes `config.py` in the project root (after confirmation).
 
 **Four steps:**
-1. **Data provider** — choose `yahoo` / `csv` / `polygon` / `norgate`. If Polygon is selected, optionally enter the API key (appended to `.env`).
-2. **Capital & dates** — `initial_capital` (default 100 000), `start_date` (default 2010-01-01). End date is always a dynamic `datetime.now()` expression in the written file.
+1. **Data provider** — choose `yahoo` / `csv` / `parquet` / `polygon` / `norgate` / `databento`. If Polygon or Databento is selected, optionally enter the API key (appended to `.env`).
+2. **Capital & dates** — `initial_capital` (default 100 000), `start_date` (default 2010-01-01). End date is always a dynamic `datetime.now()` expression, in a new file and in a patched one.
 3. **What to test** — `single` (comma-separated tickers → written as `"My Symbols": [...]` in `portfolios`) or `portfolio` (nasdaq100 JSON or custom named list → `portfolios`).
 4. **Confirm & write** — shows a file list, asks for explicit `y/n` confirmation before writing anything.
 
@@ -794,7 +794,7 @@ Interactive four-step wizard for first-time setup. Writes `config.py` in the pro
 - Stdlib only (`sys`, `os`, `pathlib`, `textwrap`, `datetime`, `argparse`) — zero new dependencies.
 - No network calls.
 - Nothing written without explicit user confirmation at Step 4.
-- If `config.py` already exists it is patched in place (`_patch_existing_config`): only `data_provider`, `initial_capital`, `start_date` and `portfolios` are rewritten, and keys it cannot match are skipped. A fresh `config.py` is built by `_build_config` with a dynamic `datetime.now()` end date.
+- If `config.py` already exists it is patched in place (`_patch_existing_config`): only `data_provider`, `initial_capital`, `start_date`, `end_date` and `portfolios` are rewritten (plus the Databento settings when switching to or from it), and keys it cannot match are skipped. A fresh `config.py` is built by `_build_config` with a dynamic `datetime.now()` end date.
 - Polygon API key appended to `.env` only if `POLYGON_API_KEY=` is not already present.
 
 **Interactive prompt functions** (`_ask`, `_confirm`) require a TTY and are not unit-tested. `_build_config` and colour helpers are fully unit-tested.

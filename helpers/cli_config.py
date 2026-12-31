@@ -460,7 +460,7 @@ _SECTIONS: list[tuple[str, str, list[dict]]] = [
         {
             "flag": "--end <YYYY-MM-DD>",
             "config_key": "end_date",
-            "desc": "Backtest end date. Defaults to end_date in config.py (a fixed date, not today).",
+            "desc": "Backtest end date. Defaults to end_date in config.py (today, unless you changed it).",
             "options": None,
             "example": "python main.py --end 2023-12-31",
         },
