@@ -16,6 +16,7 @@ Covers the two pure helpers and all four engine wiring sites (long/short entry
 gate, long/short priority sort key) in helpers/portfolio_simulations.py.
 """
 
+import numpy as np
 import pandas as pd
 import pytest
 from unittest.mock import patch
@@ -595,8 +596,62 @@ class TestEntryLoopSkipsBarsWithoutASignal:
         assert set(trades["Symbol"]) == {"X", "Y"}
         assert spy.call_count == 2  # one per entry, not one per symbol and bar
 
-    def test_two_bars_on_one_date_are_refused(self):
+    @pytest.mark.parametrize("priority", ["alphabetical", "signal_date"])
+    @pytest.mark.parametrize("mode", ["edge", "level"])
+    @pytest.mark.parametrize("execution_time", ["open", "close"])
+    def test_results_match_a_run_that_looks_up_every_bar(self, mode, execution_time, priority):
+        """Object signals aren't matched in bulk, so that run visits every bar."""
+        rng = np.random.default_rng(0)
+        data, signals = {}, {}
+        for sym in "ABCDEF":
+            frame, idx = _frame_px(list(100 * np.exp(np.cumsum(rng.normal(0, 0.02, 150)))))
+            keep = np.sort(rng.choice(150, 130, replace=False))  # calendars with different gaps
+            data[sym] = frame.iloc[keep]
+            signals[sym] = pd.Series(rng.choice([0.0, 1.0, -1.0, -2.0], 130, p=[0.7, 0.1, 0.1, 0.1]),
+                                     index=idx[keep])
+        with patch.dict(CONFIG, {"execution_time": execution_time, "entry_priority": priority,
+                                 "entry_trigger": mode}):
+            bulk, every_bar = (
+                run_portfolio_simulation(data, sigs, 100_000.0, 0.3, None, None, None,
+                                         {"type": "percentage", "value": 0.03}, start_date="2024-02-01")
+                for sigs in (signals, {s: v.astype(object) for s, v in signals.items()}))
+        assert len(bulk["trade_log"]) > 20
+        pd.testing.assert_frame_equal(pd.DataFrame(bulk["trade_log"]), pd.DataFrame(every_bar["trade_log"]))
+        pd.testing.assert_series_equal(bulk["portfolio_timeline"], every_bar["portfolio_timeline"])
+
+    def test_signals_on_a_period_index_still_trade(self):
         df, sig = _frame(), _sig([0, 1, 1, -1, 0, 0, 0])
-        rows = [0, 1, 2, 3, 4, 5, 5, 6]
-        with pytest.raises(ValueError, match="X: more than one bar at 2024-01-09"):
-            _run({"X": df.iloc[rows]}, {"X": sig.iloc[rows]}, "edge")
+        df.index, sig.index = pd.Index(list(DATES), dtype=object), DATES.to_period("D")
+        assert list(_run({"X": df}, {"X": sig}, "edge")["Symbol"]) == ["X"]
+
+    @pytest.mark.parametrize("execution_time", ["open", "close"])
+    def test_symbol_without_bars_does_not_stop_the_run(self, execution_time):
+        df, sig = _frame().tz_localize("UTC"), _sig([0, 1, 1, -1, 0, 0, 0]).tz_localize("UTC")
+        data = {"X": df, "EMPTY": df.iloc[:0], "NAIVE": _frame().iloc[:0]}
+        with patch.dict(CONFIG, {"execution_time": execution_time}):
+            trades = _run(data, {"X": sig, "EMPTY": sig.iloc[:0]}, "edge", allocation_pct=0.2)
+        assert list(trades["Symbol"]) == ["X"]
+
+    @pytest.mark.parametrize("mode", ["edge", "level"])
+    def test_unreadable_signals_still_stop_the_run(self, mode):
+        """On bars with no entry, which the bulk match would have skipped."""
+        sig = _sig([0, 0, 0, 1, 1, -1, 0])
+        for dtype in ("Int64", object):
+            missing = sig.astype(dtype)
+            missing.iloc[1] = pd.NA
+            with pytest.raises(TypeError):
+                _run({"X": _frame()}, {"X": missing}, mode)
+        twice = [0, 1, 1, 2, 3, 4, 5, 6]
+        with pytest.raises(ValueError):
+            _run({"X": _frame()}, {"X": sig.iloc[twice]}, mode)
+        with pytest.raises(ValueError):
+            _run({"X": _frame().iloc[twice]}, {"X": sig}, mode)
+
+    @pytest.mark.parametrize("execution_time", ["open", "close"])
+    def test_two_bars_on_one_date_before_the_start_do_not_stop_the_run(self, execution_time):
+        rows = [0, 0, 1, 2, 3, 4, 5, 6]
+        df, sig = _frame().iloc[rows], _sig([0, 0, 0, 1, 1, -1, 0]).iloc[rows]
+        with patch.dict(CONFIG, {"execution_time": execution_time, "entry_trigger": "edge"}):
+            result = run_portfolio_simulation({"X": df}, {"X": sig}, 100_000.0, 0.2, None, None, None,
+                                              {"type": "none"}, start_date=DATES[2])
+        assert [t["Symbol"] for t in result["trade_log"]] == ["X"]

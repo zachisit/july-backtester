@@ -841,20 +841,25 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
 
     # Symbols whose entry signal can fill on each date, resolved once. The entry
     # loops run bars x symbols, and most of those bars carry no entry signal.
+    # Only unique dates of one type and plain numeric signals are matched in bulk.
+    # Anything else keeps every bar, so _is_entry_bar reads it or raises.
     _entry_symbols = {1: {}, -2: {}}
     for _sym, _df in portfolio_data.items():
-        _dup = _df.index[_df.index.duplicated()]
-        _dup = _dup[_dup >= all_dates[0]]
-        if len(_dup):
-            raise ValueError(f"{_sym}: more than one bar at {_dup[0]}")
-        if _sym not in signals:
+        _bars = _df.index
+        if _sym not in signals or not len(_bars):
             continue
+        _sig = signals[_sym]
+        _bulk = (_bars.dtype == _sig.index.dtype and _bars.is_unique and _sig.index.is_unique
+                 and isinstance(_sig.dtype, np.dtype) and _sig.dtype.kind in "biuf")
         for _val, _by_date in _entry_symbols.items():
-            _mask = signals[_sym] == _val if _edge_masks is None else _edge_masks[_sym][_val]
-            _on = _df.index.isin(_mask.index[_mask])
-            if execution_time == "open":
-                _on = np.r_[False, _on[:-1]]  # fills on the bar after the signal
-            for _d in _df.index[_on]:
+            _fills = _bars
+            if _bulk:
+                _mask = _sig == _val if _edge_masks is None else _edge_masks[_sym][_val]
+                _on = _bars.isin(_mask.index[_mask])
+                if execution_time == "open":
+                    _on = np.r_[False, _on[:-1]]  # fills on the bar after the signal
+                _fills = _bars[_on]
+            for _d in _fills[_fills >= all_dates[0]]:
                 _by_date.setdefault(_d, set()).add(_sym)
 
     def _close_long_now(symbol, pos, exit_date, raw_exit_price, exit_reason):
