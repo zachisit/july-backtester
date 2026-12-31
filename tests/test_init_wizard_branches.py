@@ -57,10 +57,17 @@ class TestSection:
 class TestAsk:
 
     def test_ask_returns_user_input(self):
-        """_ask() returns the lowercase-stripped answer from input() (lines 84-96)."""
-        with patch("builtins.input", return_value="Yahoo"):
-            result = _ask("Which provider?")
+        """An answer checked against choices is lower-cased."""
+        with patch("builtins.input", return_value=" Yahoo "):
+            result = _ask("Which provider?", choices=["yahoo", "csv"])
         assert result == "yahoo"
+
+    def test_ask_keeps_free_text_as_typed(self):
+        """Free text (a portfolio name) keeps its capitals, and so does a default (#822)."""
+        with patch("builtins.input", return_value=" My ETF Basket "):
+            assert _ask("Portfolio name", default="My Portfolio") == "My ETF Basket"
+        with patch("builtins.input", return_value=""):
+            assert _ask("Portfolio name", default="My Portfolio") == "My Portfolio"
 
     def test_ask_returns_default_on_empty_enter(self):
         """Empty input → default returned (line 90)."""
