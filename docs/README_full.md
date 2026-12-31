@@ -99,6 +99,8 @@ This installs: `pandas`, `numpy`, `tqdm`, `boto3` (S3 uploads only), `requests`,
 
 ## API Key Setup
 
+You only need a key for Polygon.io or Databento. Yahoo Finance, Norgate, CSV and Parquet need none.
+
 The backtester reads your Polygon.io API key directly from a `.env` file or environment variable — no AWS configuration required.
 
 1. Get your Polygon.io API key from [https://polygon.io/dashboard/api-keys](https://polygon.io/dashboard/api-keys)
@@ -115,7 +117,7 @@ The backtester reads your Polygon.io API key directly from a `.env` file or envi
    POLYGON_API_KEY=your_key_here
    ```
 
-4. That's it. The backtester reads `POLYGON_API_KEY` at runtime. No changes to `config.py` are needed for the default setup.
+4. That's it. Set `"data_provider": "polygon"` in `config.py` (or pass `--provider polygon`), and the backtester reads `POLYGON_API_KEY` at runtime.
 
 Your `.env` file is gitignored and will never be committed. If you prefer not to use a `.env` file, you can also set `POLYGON_API_KEY` as a standard system environment variable and the tool will pick it up automatically.
 
@@ -142,25 +144,26 @@ All settings live in one file: [config.py](../config.py). Open it in any text ed
 
 ### Quick Setup Checklist
 
-- [ ] Add `POLYGON_API_KEY` to your `.env` file (copy `.env.example` to get started)
 - [ ] Set `upload_to_s3` and `s3_reports_bucket` if you want S3 uploads (optional)
-- [ ] Choose `data_provider`: `"polygon"`, `"norgate"`, `"yahoo"`, `"csv"`, or `"parquet"`
+- [ ] Choose `data_provider` (required, no default): `"yahoo"`, `"csv"`, `"parquet"`, `"polygon"`, `"norgate"`, or `"databento"`
+- [ ] For Polygon or Databento, add your API key to `.env` (copy `.env.example` to get started)
 - [ ] Set `start_date` and `initial_capital`
 - [ ] Add at least one entry to `portfolios` in `config.py` (single ticker, list, or JSON file)
 
 ### Data Provider Settings
 
-Five data providers are supported. Set `data_provider` in `config.py`:
+Six data providers are supported, and none is the default. Until you pick one, a run stops with a message that lists them. Set `data_provider` in `config.py`:
 
 ```python
-"data_provider": "polygon",   # Polygon.io — API key via .env (default)
+"data_provider": "yahoo",     # Yahoo Finance via yfinance (free, no API key needed)
+# "data_provider": "polygon", # Polygon.io — API key via .env
 # "data_provider": "norgate", # Norgate Data — requires local Norgate installation
-# "data_provider": "yahoo",   # Yahoo Finance via yfinance (free, no API key needed)
+# "data_provider": "databento", # Databento — API key via .env, pay per use (see the Databento section of README.md)
 # "data_provider": "csv",     # Local CSV files (see CSV Data Provider section below)
 # "data_provider": "parquet", # Local .parquet files you supply (see Parquet Data Provider section below)
 ```
 
-#### Polygon.io (default)
+#### Polygon.io
 
 Requires a Polygon.io account and API key set in `.env` as `POLYGON_API_KEY`. A paid plan is needed for full historical data. See [API Key Setup](#api-key-setup) above.
 
@@ -1192,7 +1195,7 @@ their `@register_strategy` decorator.
 
 | Setting | Default | Description |
 | --- | --- | --- |
-| `data_provider` | `"polygon"` | `"polygon"`, `"norgate"`, `"yahoo"`, `"csv"`, or `"parquet"` |
+| `data_provider` | none, you must set it | `"yahoo"`, `"csv"`, `"parquet"`, `"polygon"`, `"norgate"`, or `"databento"` |
 | `upload_to_s3` | `False` | Enable S3 uploads of output files |
 | `s3_reports_bucket` | — | S3 bucket name. Requires `upload_to_s3: True`. |
 | `start_date` | `"2004-01-01"` | Backtest start date (YYYY-MM-DD) |

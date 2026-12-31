@@ -178,7 +178,8 @@ def fetch_extra_symbols(requests: dict, config: dict, fetcher: Callable,
     symbols that returned no data (or raised).
     """
     symbols = sorted({s for extras in requests.values() for s in extras.values()})
-    provider = config.get("data_provider", "polygon")
+    from helpers.data_provider import configured_provider
+    provider = configured_provider(config)
     start = warmup_fetch_start(config["start_date"], config)
     dfs, failed = {}, []
     for sym in symbols:

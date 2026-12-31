@@ -112,7 +112,8 @@ def price_basis(config: dict) -> tuple[str, str]:
     "total_return"`` on Polygon silently drops dividends (for SGOV, the whole
     T-bill yield). Local files cannot be verified by the engine.
     """
-    provider = str(config.get("data_provider") or "polygon").lower()
+    from helpers.data_provider import configured_provider
+    provider = configured_provider(config)
     adjustment = config.get("price_adjustment", "total_return")
     if adjustment != "total_return":
         return PRICE_ONLY, (f"price_adjustment={adjustment!r}: prices are not adjusted for distributions, "
@@ -125,6 +126,8 @@ def price_basis(config: dict) -> tuple[str, str]:
     if provider == "polygon":
         return PRICE_ONLY, ("Polygon adjusted=true prices are split-adjusted only; dividends are not "
                             "included, so distributions are excluded from NAV")
+    if not provider:
+        return AS_SUPPLIED, "no data_provider is recorded, so the price basis is unknown"
     return AS_SUPPLIED, (f"prices as supplied by the {provider} files; the engine cannot verify whether "
                          f"they are total-return adjusted (distributions are included only if they are)")
 

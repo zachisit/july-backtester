@@ -12,7 +12,7 @@ Tests trading strategies against full historical US equity data, runs 1,000-path
 
 **Intraday support**: Backtest on hourly (1H, 4H), 5-minute, 15-minute, or 30-minute bars with automatic metrics annualization (Sharpe, Sortino, HTB fees).
 
-Supports Polygon, Norgate, Yahoo Finance, Databento, local CSV, and local Parquet. Free to run against Yahoo Finance with no API key.
+Supports Polygon, Norgate, Yahoo Finance, Databento, local CSV, and local Parquet. **There is no default: you pick one** with the setup wizard, in `config.py` or with `--provider`. Yahoo Finance and your own CSV or Parquet files are free and need no API key.
 
 Full reference: [docs/README_full.md](docs/README_full.md)
 
@@ -560,7 +560,7 @@ Pass any of these to override `config.py` for a single run:
 
 **Data**
 ```
---provider <str>          norgate | yahoo | polygon | csv | parquet
+--provider <str>          norgate | yahoo | polygon | csv | parquet | databento
 --csv-dir <path>          CSV folder (--provider csv only)
 --parquet-dir <path>      Parquet folder (--provider parquet only)
 ```

@@ -22,11 +22,16 @@ pip install -r requirements.txt
 cp .env.example .env
 # Edit .env and add: POLYGON_API_KEY=your_key_here
 
-# 5. Verify the setup
+# 5. Pick a data provider (there is no default; yahoo is free and needs no key)
+python main.py --init
+
+# 6. Verify the setup
 python main.py --dry-run
 ```
 
-You should see a "RUN SUMMARY" box with strategy count, portfolio size, and task estimate. If that prints without errors, you're good to go.
+You should see a "RUN SUMMARY" box with strategy count, portfolio size, and task estimate. If that prints without errors, you're good to go. To check the setup without changing `config.py`, skip step 5 and run `python main.py --dry-run --provider yahoo`.
+
+`config.py` is tracked, so leave your own provider choice out of your PRs: it ships with none set.
 
 ## How to Add a New Strategy
 

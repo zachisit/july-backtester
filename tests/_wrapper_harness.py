@@ -89,6 +89,9 @@ def run_wrapper(tmp_path, patches: dict, cli_args=(), *, env: dict | None = None
     the form `"..." not in result.stderr`, which holds trivially when main()
     produced no output at all.
     """
+    # config.py ships with no provider and main() stops without one (#833), before
+    # anything most callers test. A caller about that passes its own value.
+    patches = {"data_provider": "polygon", **patches}
     wrapper = tmp_path / "run_patched.py"
     wrapper.write_text(wrapper_source(patches, cli_args), encoding="utf-8")
 

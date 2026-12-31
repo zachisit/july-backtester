@@ -72,25 +72,25 @@ class TestDryRun:
     """--dry-run exits 0 after the run summary, without fetching any data."""
 
     def test_exits_zero(self):
-        result = _run("--dry-run", extra_env={"POLYGON_API_KEY": "test-key"})
+        result = _run("--dry-run", "--provider", "polygon", extra_env={"POLYGON_API_KEY": "test-key"})
         assert result.returncode == 0
 
     def test_prints_run_summary_header(self):
-        result = _run("--dry-run", extra_env={"POLYGON_API_KEY": "test-key"})
+        result = _run("--dry-run", "--provider", "polygon", extra_env={"POLYGON_API_KEY": "test-key"})
         assert "RUN SUMMARY" in result.stderr
 
     def test_prints_dry_run_exit_message(self):
-        result = _run("--dry-run", extra_env={"POLYGON_API_KEY": "test-key"})
+        result = _run("--dry-run", "--provider", "polygon", extra_env={"POLYGON_API_KEY": "test-key"})
         assert "[DRY RUN]" in result.stderr
 
     def test_does_not_fetch_data(self):
         """Data fetcher init logs 'Using Polygon.io Data Service' — must not appear."""
-        result = _run("--dry-run", extra_env={"POLYGON_API_KEY": "test-key"})
+        result = _run("--dry-run", "--provider", "polygon", extra_env={"POLYGON_API_KEY": "test-key"})
         combined = result.stdout + result.stderr
         assert "Using Polygon.io Data Service" not in combined
 
     def test_name_prefix_appears_in_run_id(self):
-        result = _run("--dry-run", "--name", "ci-test", extra_env={"POLYGON_API_KEY": "test-key"})
+        result = _run("--dry-run", "--provider", "polygon", "--name", "ci-test", extra_env={"POLYGON_API_KEY": "test-key"})
         assert result.returncode == 0
         assert "ci-test_" in result.stderr
 
@@ -100,7 +100,7 @@ class TestDryRun:
     ("parquet_delisting_dates", "0"),
 ])
 def test_non_boolean_flag_stops_the_run(key, value):
-    result = _run("--dry-run", "--set", f"{key}={value}",
+    result = _run("--dry-run", "--provider", "polygon", "--set", f"{key}={value}",
                   extra_env={"POLYGON_API_KEY": "placeholder"})
     assert result.returncode == 1
     assert f"config '{key}' must be True or False" in result.stdout + result.stderr

@@ -139,7 +139,8 @@ def get_split_events(symbols, config: dict) -> dict | None:
         # fixed_risk floors every symbol, but only a cash-funded equity has a
         # split scale (futures never do): look up only those (QA session 22).
         symbols = [s for s in symbols if _is_cash_equity(s, config)]
-    provider = str(config.get("data_provider", "polygon")).strip().lower()
+    from helpers.data_provider import configured_provider
+    provider = configured_provider(config)
     if provider == "parquet":
         from helpers.rule_based_universe import resolve_parquet_dir
         return corpus_split_events(symbols, resolve_parquet_dir(config))

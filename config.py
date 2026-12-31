@@ -16,12 +16,14 @@ CONFIG = {
     # ============================================================
     # SECTION 1: DATA PROVIDER
     # ============================================================
-    # "polygon" | "norgate" | "yahoo" | "csv" | "parquet" | "databento"
+    # REQUIRED, no default: "yahoo" | "csv" | "parquet" | "polygon" | "norgate" | "databento"
+    # yahoo, csv and parquet are free and need no API key. Set it here, with
+    # `python main.py --init`, or for one run with --provider.
     # databento: set DATABENTO_API_KEY in .env and price_adjustment="none"
     # (its bars are unadjusted). Optional keys: databento_dataset,
     # databento_futures_dataset, databento_max_cost_usd (cap on a run's TOTAL spend, default 5.0).
     # polygon_api_secret_name: name of the env-var / .env key that holds the key.
-    "data_provider": "polygon",
+    "data_provider": "",
     "polygon_api_secret_name": "POLYGON_API_KEY",
     # Retries (exponential backoff, honours Retry-After) on HTTP 429/5xx per request. 0 = off.
     "polygon_max_retries": 5,
