@@ -38,6 +38,7 @@ Dates are GitHub release dates; v1.6.1 and v1.7.0, which have tags but no GitHub
 - **The name guard also catches short cross-repo references** (#598), such as a repository name followed by `#` and a number.
 - **AI tools are told to report the bugs, gaps and wrong docs they run into** (#789). `AGENTS.md` holds the rule and `CLAUDE.md` loads it. They draft an issue and ask the user before posting. Adds bug and feature request forms, and a question in the PR template.
 - **AI tools and contributors are no longer told to use `rtk`** (#820). It's a maintainer's own tool that new users don't have, so an AI tool that followed `CLAUDE.md` failed on its first command.
+- **The docs give the real cost of market impact, and the real CSV rules** (#836). At `volume_impact_coeff` 0.1, an order of 1% of daily volume costs 100 bp and 5% costs 224 bp, not 1 bp and 2.2 bp. A missing SPY, QQQ, VIX or TNX file logs a warning instead of stopping the run, and the default minimum is 200 bars, not 250, with skipped symbols named in the log. Docs only.
 
 ## [1.19.0] — 2026-12-21
 
