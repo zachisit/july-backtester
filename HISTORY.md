@@ -37,6 +37,7 @@ Dates are GitHub release dates; v1.6.1 and v1.7.0, which have tags but no GitHub
 
 - **The name guard also catches short cross-repo references** (#598), such as a repository name followed by `#` and a number.
 - **AI tools are told to report the bugs, gaps and wrong docs they run into** (#789). `AGENTS.md` holds the rule and `CLAUDE.md` loads it. They draft an issue and ask the user before posting. Adds bug and feature request forms, and a question in the PR template.
+- **AI tools and contributors are no longer told to use `rtk`** (#820). It's a maintainer's own tool that new users don't have, so an AI tool that followed `CLAUDE.md` failed on its first command.
 
 ## [1.19.0] — 2026-12-21
 

@@ -2,8 +2,6 @@
 
 @AGENTS.md
 
-> **RTK RULE — NON-NEGOTIABLE**: Every terminal command MUST be prefixed with `rtk`. No exceptions. This includes `rtk git`, `rtk grep`, `rtk pytest`, `rtk ls`, `rtk read`, etc. Bare `grep`, `git`, `pytest`, `find` etc. are FORBIDDEN in this project.
-
 > **GH POSTING RULE — NON-NEGOTIABLE**: Never pass comment/issue/review text as a shell argument. Use `python3 scripts/gh_post.py` for every GitHub comment, review, issue creation, and issue-body edit. `gh issue comment --body "..."` and `gh api -f body=@file` are FORBIDDEN — both have silently destroyed real comments in this project. See [Posting to GitHub](#posting-to-github).
 
 ## What This Is
@@ -781,7 +779,7 @@ A short, wide banner figure (`figsize=(10, 3), dpi=150`) that shows the full dra
 ## Init Wizard (--init)
 
 ```bash
-rtk python main.py --init
+python main.py --init
 ```
 
 Interactive four-step wizard for first-time setup. Writes `config.py` in the project root (after confirmation).

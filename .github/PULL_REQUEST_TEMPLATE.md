@@ -14,7 +14,7 @@
 ## Tests
 <!-- Paste the full test suite result below — not just the files you added -->
 ```
-rtk pytest tests/ --ignore=tests/test_report_batch.py -q
+pytest tests/ --ignore=tests/test_report_batch.py -q
 ```
 
 <!-- Paste result here -->
@@ -24,7 +24,7 @@ rtk pytest tests/ --ignore=tests/test_report_batch.py -q
 
 ## Checklist
 
-- [ ] Full test suite passes locally (`rtk pytest tests/ --ignore=tests/test_report_batch.py -q`)
+- [ ] Full test suite passes locally (`pytest tests/ --ignore=tests/test_report_batch.py -q`)
 - [ ] No API keys, `.env` files, `data_cache/`, or `output/` committed
 - [ ] `CLAUDE.md` updated if new helpers, config keys, or architecture changes were made
 - [ ] `README.md` updated if user-facing config or behaviour changed
