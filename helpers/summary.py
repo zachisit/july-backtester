@@ -57,6 +57,52 @@ def safe_path_component(name):
 # fraction, so `max_drawdown <= 1.0` admits every ordinary equity strategy.
 _DEFAULT_MAX_ACCEPTABLE_DD = 1.0
 
+# The documented "show all" setting disables a minimum altogether. A long
+# run can lag its benchmark by more than 9,999 percentage points (#786).
+_NO_MINIMUM = -9999
+
+
+def _filter_summary(frame, benchmark_columns, empty_message, *, min_trades=None):
+    """Apply the shared display filters and explain each rejection if none pass."""
+    max_dd = CONFIG.get("max_acceptable_drawdown", _DEFAULT_MAX_ACCEPTABLE_DD)
+    min_calmar = CONFIG.get("min_calmar_to_show_in_summary", -999.0)
+    checks = {
+        f"Max DD <= {max_dd:.0%}": frame["max_drawdown"] <= max_dd,
+        f"Min Calmar >= {min_calmar:.2f}": frame["calmar_ratio"] >= min_calmar,
+    }
+    if min_trades is not None:
+        checks[f"Trades >= {min_trades}"] = frame["Trades"] >= min_trades
+
+    min_mc = CONFIG.get("mc_score_min_to_show_in_summary", _NO_MINIMUM)
+    if min_mc != _NO_MINIMUM:
+        checks[f"MC Score >= {min_mc}"] = frame["mc_score"] >= min_mc
+    min_pnl = CONFIG.get("min_pandl_to_show_in_summary", _NO_MINIMUM)
+    if min_pnl != _NO_MINIMUM:
+        checks[f"P&L >= {min_pnl:.2f}%"] = frame["pnl_percent"] * 100 >= min_pnl
+
+    # The legacy settings follow the first two benchmarks by position.
+    # Later benchmarks are display-only, regardless of their returns.
+    keys = ("min_performance_vs_spy", "min_performance_vs_qqq")
+    for column, key in zip(benchmark_columns["result_keys"], keys):
+        minimum = CONFIG.get(key, _NO_MINIMUM)
+        if minimum != _NO_MINIMUM and column in frame:
+            label = benchmark_columns["display_names"][column]
+            checks[f"{label} >= {minimum:.2f}%"] = frame[column] * 100 >= minimum
+
+    passed = pd.DataFrame(checks).fillna(False)
+    filtered = frame.loc[passed.all(axis=1)].copy()
+    if filtered.empty:
+        print(f"\n{empty_message}")
+        for index, row in passed.iterrows():
+            result = frame.loc[index]
+            group = result.get("Portfolio", result.get("Asset"))
+            name = result["Strategy"]
+            if pd.notna(group) and group:
+                name = f"{group} / {name}"
+            print(f"  {name} did not meet " + ", ".join(row.index[~row]))
+    return filtered
+
+
 # ---------------------------------------------------------------------------
 # Benchmark Column Builder
 # ---------------------------------------------------------------------------
@@ -229,47 +275,11 @@ def generate_single_asset_summary_report(symbol_results, benchmark_returns, symb
         return
 
     summary_df = pd.DataFrame(symbol_results)
-    max_dd_filter = CONFIG.get("max_acceptable_drawdown", _DEFAULT_MAX_ACCEPTABLE_DD)
-    mc_score_min = CONFIG.get("mc_score_min_to_show_in_summary", -999)
-    min_pnl = CONFIG.get("min_pandl_to_show_in_summary", -999.0)
-    min_calmar = CONFIG.get("min_calmar_to_show_in_summary", -999.0)
-
-    # Build filter mask
-    filter_mask = (
-        (summary_df['max_drawdown'] <= max_dd_filter) &
-        (summary_df['mc_score'] >= mc_score_min) &
-        (summary_df['pnl_percent'] * 100 >= min_pnl) &
-        (summary_df['calmar_ratio'] >= min_calmar)
+    filtered_df = _filter_summary(
+        summary_df, benchmark_columns, f"No strategies for {symbol} met the required criteria."
     )
 
-    # Dynamic benchmark filtering (legacy keys apply to first 2 benchmarks)
-    benchmark_filter_msgs = []
-    for idx, result_key in enumerate(benchmark_columns["result_keys"]):
-        if idx == 0:
-            min_perf = CONFIG.get("min_performance_vs_spy", -9999.0)
-            label = list(benchmark_returns.keys())[0]
-        elif idx == 1:
-            min_perf = CONFIG.get("min_performance_vs_qqq", -9999.0)
-            label = list(benchmark_returns.keys())[1]
-        else:
-            min_perf = -9999.0
-            label = list(benchmark_returns.keys())[idx]
-
-        if result_key in summary_df.columns:
-            filter_mask &= (summary_df[result_key] * 100 >= min_perf)
-            benchmark_filter_msgs.append(f"vs {label} >= {min_perf:.2f}%")
-
-    filtered_df = summary_df[filter_mask].copy()
-
-    if filtered_df.empty:
-        print(f"\nNo strategies for {symbol} met the required criteria.")
-        filter_msg = (f"(Filters: Max DD < {max_dd_filter:.0%}, Min MC Score >= {mc_score_min}, "
-                      f"Min P&L >= {min_pnl:.2f}%, Min Calmar >= {min_calmar:.2f}")
-        if benchmark_filter_msgs:
-            filter_msg += ", " + ", ".join(benchmark_filter_msgs)
-        filter_msg += ")"
-        print(filter_msg)
-    else:
+    if not filtered_df.empty:
         # Formatting logic (dynamic benchmark columns)
         format_map = [
             ('pnl_percent', "{:.2%}"), ('max_drawdown', "{:.2%}"), ('win_rate', "{:.2%}"),
@@ -371,55 +381,13 @@ def generate_final_summary(all_results, benchmark_returns):
         return
 
     summary_df = pd.DataFrame(all_results)
-    mc_score_min = CONFIG.get("mc_score_min_to_show_in_summary", -999)
-    min_pnl = CONFIG.get("min_pandl_to_show_in_summary", -999.0)
-    min_calmar = CONFIG.get("min_calmar_to_show_in_summary", -999.0)
-    # Shared default (allow up to 100% DD), matching the other three summary
-    # functions. max_drawdown is a positive magnitude, so the old -9999.0 default
-    # made `max_drawdown <= max_dd_filter` unsatisfiable and dropped every
-    # strategy whenever the key was absent from the config (issue #319).
-    max_dd_filter = CONFIG.get("max_acceptable_drawdown", _DEFAULT_MAX_ACCEPTABLE_DD)
-    min_trades = CONFIG.get("min_trades_for_mc", 15)
-
-    # Build filter mask
-    filter_mask = (
-        (summary_df['Trades'] >= min_trades) &
-        (summary_df['max_drawdown'] <= max_dd_filter) &
-        (summary_df['mc_score'] >= mc_score_min) &
-        (summary_df['pnl_percent'] * 100 >= min_pnl) &
-        (summary_df['calmar_ratio'] >= min_calmar)
+    filtered_df = _filter_summary(
+        summary_df, benchmark_columns, "No strategies met the final criteria.",
+        min_trades=CONFIG.get("min_trades_for_mc", 15),
     )
-
-    # Dynamic benchmark filtering
-    benchmark_filter_msgs = []
-    for idx, result_key in enumerate(benchmark_columns["result_keys"]):
-        if idx == 0:
-            min_perf = CONFIG.get("min_performance_vs_spy", -9999.0)
-            label = list(benchmark_returns.keys())[0]
-        elif idx == 1:
-            min_perf = CONFIG.get("min_performance_vs_qqq", -9999.0)
-            label = list(benchmark_returns.keys())[1]
-        else:
-            min_perf = -9999.0
-            label = list(benchmark_returns.keys())[idx]
-
-        if result_key in summary_df.columns:
-            filter_mask &= (summary_df[result_key] * 100 >= min_perf)
-            benchmark_filter_msgs.append(f"vs {label} >= {min_perf:.2f}%")
-
-    filtered_df = summary_df[filter_mask].copy()
-
     if filtered_df.empty:
-        print("\nNo strategies met the final criteria.")
-        filter_msg = (f"(Filters: Min Trades >= {min_trades}, Max DD < {max_dd_filter:.0%}, "
-                      f"Min MC Score >= {mc_score_min}, Min P&L >= {min_pnl:.2f}%, "
-                      f"Min Calmar >= {min_calmar:.2f}")
-        if benchmark_filter_msgs:
-            filter_msg += ", " + ", ".join(benchmark_filter_msgs)
-        filter_msg += ")"
-        print(filter_msg)
         return
-        
+
     final_df = filtered_df.sort_values(by='mc_score', ascending=False).head(5).reset_index(drop=True)
 
     # Formatting logic (dynamic benchmark columns)
@@ -541,58 +509,17 @@ def _generate_per_portfolio_summary(portfolio_results, portfolio_name, benchmark
     summary_df = pd.DataFrame(portfolio_results).copy()
 
     # --- Step 2: Create a separate, FILTERED DataFrame for DISPLAY purposes only ---
-    # Legacy config keys (min_performance_vs_spy, min_performance_vs_qqq) are still supported for backward compatibility
-    # They apply to the first two benchmarks if present
-    max_dd_filter = CONFIG.get("max_acceptable_drawdown", _DEFAULT_MAX_ACCEPTABLE_DD)
-    mc_score_min = CONFIG.get("mc_score_min_to_show_in_summary", -999)
-    min_pnl = CONFIG.get("min_pandl_to_show_in_summary", -999.0)
-    min_calmar = CONFIG.get("min_calmar_to_show_in_summary", -999.0)
-
-    # Build filter conditions
-    filter_mask = (
-        (summary_df['Trades'] > 0) &
-        (summary_df['max_drawdown'] <= max_dd_filter) &
-        (summary_df['mc_score'] >= mc_score_min) &
-        (summary_df['pnl_percent'] * 100 >= min_pnl) &
-        (summary_df['calmar_ratio'] >= min_calmar)
+    display_df = _filter_summary(
+        summary_df, benchmark_columns,
+        f"No strategies for {portfolio_name} met the required display criteria.",
+        min_trades=1,
     )
-
-    # Dynamic benchmark filtering (legacy keys apply to first 2 benchmarks)
-    benchmark_filter_msgs = []
-    for idx, result_key in enumerate(benchmark_columns["result_keys"]):
-        if idx == 0:
-            # First benchmark: check min_performance_vs_spy for backward compatibility
-            min_perf = CONFIG.get("min_performance_vs_spy", -9999.0)
-            label = list(benchmark_returns.keys())[0]
-        elif idx == 1:
-            # Second benchmark: check min_performance_vs_qqq for backward compatibility
-            min_perf = CONFIG.get("min_performance_vs_qqq", -9999.0)
-            label = list(benchmark_returns.keys())[1]
-        else:
-            # Additional benchmarks: no legacy config key, default to -9999.0
-            min_perf = -9999.0
-            label = list(benchmark_returns.keys())[idx]
-
-        if result_key in summary_df.columns:
-            filter_mask &= (summary_df[result_key] * 100 >= min_perf)
-            benchmark_filter_msgs.append(f"vs {label} >= {min_perf:.2f}%")
-
-    display_df = summary_df[filter_mask].copy()
 
     # Capture the set of strategy names that passed the display filter for use in Step 4b.
     passed_display_filter = set(display_df['Strategy'].tolist())
 
     # --- Step 3: Use the filtered display_df to show the summary table ---
-    if display_df.empty:
-        print(f"\nNo strategies for {portfolio_name} met the required display criteria.")
-        filter_msg = (f"(Filters: Min Trades > 0, Max DD < {max_dd_filter:.0%}, "
-                      f"Min MC Score >= {mc_score_min}, Min P&L >= {min_pnl:.2f}%, "
-                      f"Min Calmar >= {min_calmar:.2f}")
-        if benchmark_filter_msgs:
-            filter_msg += ", " + ", ".join(benchmark_filter_msgs)
-        filter_msg += ")"
-        print(filter_msg)
-    else:
+    if not display_df.empty:
         # --- Avg. Corr column (from pre-computed correlation matrix) ---
         if corr_matrix is not None and not corr_matrix.empty:
             avg_corrs = compute_avg_correlations(corr_matrix)
@@ -796,11 +723,6 @@ def generate_portfolio_summary_report(all_results, benchmark_returns, duration_s
     print("Overall Top Portfolio Strategies".center(80))
     print("=" * 80)
 
-    mc_score_min = CONFIG.get("mc_score_min_to_show_in_summary", -999)
-    min_pnl = CONFIG.get("min_pandl_to_show_in_summary", -999.0)
-    min_calmar = CONFIG.get("min_calmar_to_show_in_summary", -999.0)
-    max_dd_filter = CONFIG.get("max_acceptable_drawdown", _DEFAULT_MAX_ACCEPTABLE_DD)
-
     if duration_seconds is not None:
         print(f"Total Backtest Runtime: {format_duration(duration_seconds)}".center(80))
         print("=" * 80)
@@ -812,31 +734,10 @@ def generate_portfolio_summary_report(all_results, benchmark_returns, duration_s
 
     summary_df = pd.DataFrame(all_results)
 
-    # Build filter mask
-    filter_mask = (
-        (summary_df['Trades'] > 0) &
-        (summary_df['mc_score'] >= mc_score_min) &
-        (summary_df['pnl_percent'] * 100 >= min_pnl) &
-        (summary_df['calmar_ratio'] >= min_calmar) &
-        (summary_df['max_drawdown'] <= max_dd_filter)
+    filtered_df = _filter_summary(
+        summary_df, benchmark_columns, "No strategies met the final filtering criteria.", min_trades=1
     )
-
-    # Dynamic benchmark filtering
-    for idx, result_key in enumerate(benchmark_columns["result_keys"]):
-        if idx == 0:
-            min_perf = CONFIG.get("min_performance_vs_spy", -9999.0)
-        elif idx == 1:
-            min_perf = CONFIG.get("min_performance_vs_qqq", -9999.0)
-        else:
-            min_perf = -9999.0
-
-        if result_key in summary_df.columns:
-            filter_mask &= (summary_df[result_key] * 100 >= min_perf)
-
-    filtered_df = summary_df[filter_mask].copy()
-
     if filtered_df.empty:
-        print("\nNo strategies met the final filtering criteria.")
         return
 
     # Sort by numeric mc_score BEFORE the formatting loop converts it to a string.

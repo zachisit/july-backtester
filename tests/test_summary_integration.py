@@ -270,6 +270,76 @@ class TestSummaryFunctionIntegration:
 class TestFilteringWithMultipleBenchmarks:
     """Test that filtering correctly applies to multiple benchmarks."""
 
+    @pytest.fixture
+    def summary_csv(self, monkeypatch, tmp_path):
+        from config import CONFIG
+
+        monkeypatch.chdir(tmp_path)
+        for key in ("min_performance_vs_spy", "min_performance_vs_qqq",
+                    "min_pandl_to_show_in_summary", "mc_score_min_to_show_in_summary"):
+            monkeypatch.setitem(CONFIG, key, -9999)
+        monkeypatch.setitem(CONFIG, "max_acceptable_drawdown", 1.0)
+        monkeypatch.setitem(CONFIG, "min_calmar_to_show_in_summary", 0.0)
+        monkeypatch.setitem(CONFIG, "min_trades_for_mc", 1)
+        monkeypatch.setitem(CONFIG, "save_individual_trades", False)
+        monkeypatch.setitem(CONFIG, "upload_to_s3", False)
+        return tmp_path / "output" / "runs" / "long" / "overall_portfolio_summary.csv"
+
+    @pytest.mark.parametrize("column,value", [
+        ("vs_spy_benchmark", -443.38),
+        ("vs_qqq_benchmark", -200.0),
+        ("vs_xlf_benchmark", -123.45),
+        ("pnl_percent", -101.0),
+        ("mc_score", -10000),
+    ])
+    def test_show_all_writes_overall_csv_beyond_sentinel(self, summary_csv, column, value):
+        benchmarks = {"SPY": 443.5, "QQQ": 200.0, "XLF": 123.45}
+        result = _make_result(vs_benchmarks=dict.fromkeys(benchmarks, 0.0))
+        result[column] = value
+        generate_portfolio_summary_report([result], benchmarks, run_id="long")
+        assert summary_csv.is_file()
+        saved = pd.read_csv(summary_csv)
+        assert saved["Strategy"].tolist() == ["TestStrategy"]
+        if column == "vs_spy_benchmark":
+            assert saved["vs. SPY (B&H)"].tolist() == ["-44338.00%"]
+
+    def test_long_benchmark_gap_survives_all_display_tables(self, summary_csv, capsys):
+        result = _make_result(vs_benchmarks={"Market": -443.38})
+        benchmarks = {"Market": 443.5}
+        generate_single_asset_summary_report([result], benchmarks, "AAPL", ".", "long")
+        assert "-44338.00%" in capsys.readouterr().out
+        generate_final_summary([result], benchmarks)
+        assert "-44338.00%" in capsys.readouterr().out
+        generate_per_portfolio_summary([result], "Example", benchmarks, "long")
+        assert "-44338.00%" in capsys.readouterr().out
+
+    def test_explicit_minima_are_inclusive_even_below_sentinel(self, summary_csv, monkeypatch, capsys):
+        from config import CONFIG
+
+        monkeypatch.setitem(CONFIG, "min_performance_vs_qqq", -20000)
+        monkeypatch.setitem(CONFIG, "min_pandl_to_show_in_summary", 5)
+        monkeypatch.setitem(CONFIG, "mc_score_min_to_show_in_summary", 75)
+        passing = _make_result("Boundary", pnl_percent=0.05, vs_benchmarks={"Index": -200.0})
+        failing = _make_result("Below", vs_benchmarks={"Index": -201.0})
+        generate_portfolio_summary_report([passing, failing], {"A": 0.0, "Index": 200.0}, run_id="long")
+        assert pd.read_csv(summary_csv)["Strategy"].tolist() == ["Boundary"]
+        assert "Below" not in capsys.readouterr().out
+
+    def test_empty_summary_explains_each_exclusion(self, summary_csv, monkeypatch, capsys):
+        from config import CONFIG
+
+        monkeypatch.setitem(CONFIG, "min_performance_vs_spy", 0)
+        monkeypatch.setitem(CONFIG, "min_pandl_to_show_in_summary", 5)
+        monkeypatch.setitem(CONFIG, "mc_score_min_to_show_in_summary", 70)
+        lagging = _make_result("Lagging", vs_benchmarks={"Market": -0.02})
+        low = _make_result("Low", pnl_percent=0.04, vs_benchmarks={"Market": 0.0})
+        low["mc_score"] = 69
+        generate_portfolio_summary_report([lagging, low], {"Market": 0.2}, run_id="long")
+        lines = capsys.readouterr().out.splitlines()
+        assert any("Lagging" in line and "Market" in line and "P&L" not in line for line in lines)
+        assert any("Low" in line and "MC" in line and "P&L" in line and "Market" not in line for line in lines)
+        assert not summary_csv.exists()
+
     def test_first_benchmark_respects_min_performance_vs_spy(self, monkeypatch):
         """First benchmark respects min_performance_vs_spy config key."""
         import config as _config_module
