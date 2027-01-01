@@ -348,6 +348,12 @@ def generate_strategy_verdict_summary(verdict: dict | None) -> tuple[str, str]:
         score_part = f"  (score: {mc_s})" if mc_s is not None else ""
         lines.append(f"{'Monte Carlo Verdict:':<45} {mc_v}{score_part}")
 
+    from helpers.verdict_format import format_tail_drawdown
+    tail = format_tail_drawdown(verdict)
+    if tail:
+        lines.append(f"{'Monte Carlo Tail Drawdown:':<45} {tail}")
+
+    # Written by runs from before #768 only.
     mc_note = verdict.get("mc_sampling_note")
     if mc_note:
         lines.append(f"{'  MC note:':<45} {mc_note}")

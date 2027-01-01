@@ -18,7 +18,7 @@ from helpers.llm_verdict import generate_llm_verdict
 from helpers.sensitivity import build_param_grid, is_sweep_enabled, label_for_params
 from helpers.correlation import run_correlation_analysis, DEFAULT_THRESHOLD
 from helpers.monte_carlo import run_monte_carlo_simulation, analyze_mc_results
-from helpers.mc_scoring import analyze_mc_results_v2
+from helpers.mc_scoring import TAIL_BLOCK_DAYS, analyze_mc_results_v2, simulate_daily_drawdowns
 from helpers.result_status import make_stub_result, split_results, STATUS_NO_TRADES, STATUS_ERROR
 from tqdm import tqdm
 from multiprocessing import Pool, cpu_count
@@ -610,12 +610,13 @@ def run_single_simulation(args):
                     # prior state afterwards (no fixed state leaks into other code paths).
                     # None = legacy unseeded behaviour, untouched.
                     _rseed = CONFIG.get("random_seed")
-                    _boot_rng = None
+                    _boot_rng = _tail_rng = None
                     _np_state = None
                     if _rseed is not None:
                         _np_state = np.random.get_state()
                         np.random.seed(derive_seed(_rseed, portfolio_name, strat_name, "mc"))
                         _boot_rng = np.random.default_rng(derive_seed(_rseed, portfolio_name, strat_name, "boot"))
+                        _tail_rng = np.random.default_rng(derive_seed(_rseed, portfolio_name, strat_name, "tail"))
                     try:
                         CONFIG["mc_sampling"] = _eff_sampling
                         mc_sim_results = run_monte_carlo_simulation(
@@ -627,9 +628,18 @@ def run_single_simulation(args):
                         if _np_state is not None:
                             np.random.set_state(_np_state)
                     legacy = analyze_mc_results(result, mc_sim_results)
+                    # Fixed-contract profits don't scale with the account, so those
+                    # runs keep the closed-trade (dollar) drawdowns (#768).
+                    _daily_dd = None
+                    if CONFIG.get("position_sizing_method") != "fixed_contracts":
+                        _daily_dd = simulate_daily_drawdowns(
+                            result['portfolio_timeline'], result['initial_capital'],
+                            CONFIG["num_mc_simulations"], rng=_tail_rng,
+                            block_days=CONFIG.get("mc_tail_block_days") or TAIL_BLOCK_DAYS)
                     result.update(analyze_mc_results_v2(
                         result, mc_sim_results, _mc_pnl, rng=_boot_rng,
-                        sampling=_eff_sampling, block_size=CONFIG.get("mc_block_size")))
+                        sampling=_eff_sampling, block_size=CONFIG.get("mc_block_size"),
+                        daily_drawdowns=_daily_dd))
                     result["mc_score_legacy"] = legacy["mc_score"]
                     result["mc_verdict_legacy"] = legacy["mc_verdict"]
                 else:
@@ -710,7 +720,7 @@ def run_single_simulation(args):
             # class (or an explicit config["smoothness_profile"]) so concentrated /
             # futures strategies are judged against the right baseline, not equities. ---
             from helpers.llm_verdict import compute_smoothness as _compute_smoothness
-            from helpers.smoothness_profiles import resolve_profile_name, mc_sampling_caveat
+            from helpers.smoothness_profiles import resolve_profile_name
             _profile = resolve_profile_name(list(portfolio_data.keys()), CONFIG)
             result["smoothness_profile"] = _profile
             _smooth = _compute_smoothness(result.get("portfolio_timeline"), _profile)
@@ -720,15 +730,6 @@ def run_single_simulation(args):
             else:
                 result["smooth_verdict"] = "N/A"
                 result["smooth_notes"] = []
-
-            # Fold in the MC "DD Understated" caveat (reporting-layer only; no change
-            # to monte_carlo.py or the MC score).
-            _mc_note = mc_sampling_caveat(
-                result.get("mc_verdict"), _profile,
-                result.get("mc_sampling_effective", CONFIG.get("mc_sampling", "iid"))
-            )
-            if _mc_note:
-                result["mc_sampling_note"] = _mc_note
 
             return result
             

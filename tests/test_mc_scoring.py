@@ -70,14 +70,14 @@ class TestDrawdownRealism:
                                       mc, pnl, rng=np.random.default_rng(0))
         assert base == other
 
-    def test_dd_understated_flag_uses_closed_trade_dd(self):
-        # Monotonic wins: historical closed DD = 0 < MC median (shuffles of
-        # identical-sign... use mixed pnl in lucky order: losses last-to-first)
-        pnl = [500] * 20 + [-400] * 5 + [500] * 20  # lucky ordering
-        mc = {"final_equities": np.full(10, 1.0), "max_drawdowns": np.full(10, 0.05)}
-        res = analyze_mc_results_v2({"initial_capital": 100_000.0}, mc, pnl)
+    def test_rank_uses_closed_trade_dd_without_daily_drawdowns(self):
+        pnl = [500] * 20 + [-400] * 5 + [500] * 20
         hist = closed_trade_drawdown(pnl, 100_000.0)
-        assert ("DD Understated" in res["mc_verdict"]) == (hist < 0.05)
+        mc = {"final_equities": np.full(4, 1.0),
+              "max_drawdowns": np.array([hist / 2, hist, hist * 2, hist * 3])}
+        res = analyze_mc_results_v2({"initial_capital": 100_000.0}, mc, pnl)
+        assert res["mc_dd_rank"] == 0.5
+        assert res["mc_tail_method"] == "closed trades"
 
 
 class TestCompat:
@@ -88,4 +88,4 @@ class TestCompat:
         for seed in range(20):
             pnl = np.random.default_rng(seed).normal(0, 1000, 50)
             s = analyze_mc_results_v2({"initial_capital": 100_000.0}, _mc(pnl), list(pnl))["mc_score"]
-            assert -4 <= s <= 5
+            assert -3 <= s <= 4

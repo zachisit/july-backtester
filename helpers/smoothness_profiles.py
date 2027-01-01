@@ -144,45 +144,17 @@ def _asset_classes(symbols: Iterable[str] | None, config: Mapping) -> list[str]:
     return out
 
 
-def mc_sampling_caveat(mc_verdict, profile_name: str, mc_sampling: str):
-    """Context note folding the MC "DD Understated" flag into asset-class awareness.
-
-    "DD Understated" fires when the historical drawdown got a luckier trade
-    ordering than random i.i.d. reshuffling typically produces. For a
-    concentrated, regime-dependent strategy that check is legitimate, but i.i.d.
-    resampling destroys the win/loss streak clustering such strategies live on —
-    ``config["mc_sampling"] = "block"`` (block-bootstrap) is the intended tool
-    for exactly this case (see CLAUDE.md, SECTION 18).
-
-    Returns a one-line caveat when a non-equity profile got a "DD Understated"
-    verdict under i.i.d. sampling, else ``None``. Reporting-layer only — it never
-    changes the MC score or touches :mod:`helpers.monte_carlo`.
-    """
-    if profile_name == EQUITY:
-        return None
-    if not mc_verdict or "DD Understated" not in str(mc_verdict):
-        return None
-    if str(mc_sampling or "iid").lower() != "iid":
-        return None
-    return (
-        "DD Understated came from i.i.d. resampling on a concentrated/"
-        "regime-dependent strategy — set mc_sampling='block' (block-bootstrap "
-        "preserves streak clustering) before treating this as a red flag."
-    )
-
-
 def resolve_mc_sampling(mc_sampling, profile_name: str):
     """Resolve the effective Monte-Carlo resampling method for a run.
 
     ``"auto"`` ties the method to the asset-class smoothness profile: a
     ``concentrated_futures`` strategy uses ``"block"`` (block-bootstrap
     preserves the win/loss streak clustering a single-instrument,
-    regime-dependent strategy lives on, so the MC "DD-Understated" verdict is
-    judged on the appropriate resampling rather than i.i.d. — which structurally
-    trips that verdict for this strategy class); any other profile uses
-    ``"iid"``. An explicit ``"iid"`` / ``"block"`` (or any non-``"auto"`` value)
-    is returned unchanged, so the default (``"iid"``) run is byte-for-byte
-    unaffected.
+    regime-dependent strategy lives on, so the edge test is judged on the
+    appropriate resampling rather than i.i.d.); any other profile uses
+    ``"iid"``. The tail-risk test has its own setting, ``mc_tail_block_days``.
+    An explicit ``"iid"`` / ``"block"`` (or any non-``"auto"`` value) is returned
+    unchanged, so the default (``"iid"``) run is byte-for-byte unaffected.
     """
     sampling = mc_sampling or "iid"  # normalise None/empty -> iid
     if str(sampling).lower() == "auto":
