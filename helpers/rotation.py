@@ -405,14 +405,19 @@ def _normalise_ranking(raw) -> list:
 
     Accepts either an already-ordered ``list``/``tuple`` (best first) or a
     ``dict``/``pd.Series`` of ``symbol -> score`` (sorted descending here).
-    ``None`` / empty -> ``[]``.
+    ``None`` / empty -> ``[]``. A symbol whose score is missing (NaN,
+    ``pd.NA``, ``None``) is left out of the ranking.
     """
     if raw is None:
         return []
-    if isinstance(raw, dict):
-        return [k for k, _ in sorted(raw.items(), key=lambda kv: kv[1], reverse=True)]
-    if isinstance(raw, pd.Series):
-        return list(raw.sort_values(ascending=False).index)
+    if isinstance(raw, (dict, pd.Series)):
+        scored = {k: v for k, v in raw.items() if not pd.isna(v)}
+        if len(scored) < len(raw):
+            logger.warning("[WARNING] rotation ranking: dropped %d symbol(s) with a missing score: %s",
+                           len(raw) - len(scored), [k for k in raw.keys() if k not in scored])
+        if isinstance(raw, pd.Series):
+            return list(raw.dropna().sort_values(ascending=False).index)
+        return sorted(scored, key=scored.get, reverse=True)
     return list(raw)
 
 
