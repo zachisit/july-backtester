@@ -143,7 +143,8 @@ class UnifiedMarketDataProvider:
         for c in cands:
             for h in glob.glob(os.path.join(self.merged_dir, f"{c}-*.parquet")):
                 stem = os.path.splitext(os.path.basename(h))[0]
-                if _SUFFIX_RE.search(stem) and h not in seen:
+                # ALL-B-201512 belongs to ALL-B. Only the date may follow the symbol.
+                if _SUFFIX_RE.fullmatch(stem, len(c)) and h not in seen:
                     out.append((h, True)); seen.add(h)
         return out
 

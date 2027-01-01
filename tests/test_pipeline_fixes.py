@@ -62,6 +62,16 @@ class TestRawPriceApi:
 
 
 class TestResolution:
+    @pytest.mark.parametrize("own_history", [False, True])
+    def test_dated_share_class_does_not_supply_parent_prices(self, tmp_path, own_history):
+        if own_history:
+            _write_merged(tmp_path, "ALL-199912", last_close=7.0, start="1999-01-01")
+        _write_merged(tmp_path, "ALL-B-201512", last_close=42.0, start="2015-01-01")
+        provider = UnifiedMarketDataProvider(merged_dir=str(tmp_path))
+
+        assert provider.get_price_data("ALL", "2015-01-01", "2015-01-31") is None
+        assert provider.get_price_data("ALL-B")["Close"].iloc[-1] == 42.0
+
     def test_date_suffixed_delisted_resolves(self, tmp_path):
         _write_merged(tmp_path, "AABA-201910", last_close=70.0)
         p = UnifiedMarketDataProvider(merged_dir=str(tmp_path))

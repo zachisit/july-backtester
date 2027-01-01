@@ -528,6 +528,8 @@ Under `data_provider = "parquet"`, an index-prefixed request (`I:VIX`, `$I:VIX`,
 
 In `services/parquet_service.py`, `_dated_parquet_files(listing, safe)` is the one rule for what counts as a ticker's delisted history: `<TICKER>-` plus exactly six digits plus `.parquet`, any case (the same six-digit suffix `rule_based_universe` and `pit_universe` read). The fallback lookup, the masked-history warning and the `_multi_` ambiguity message all use it. Before, any `<TICKER>-*.parquet` counted, so a request for `ALL` loaded the preferred share `ALL-B` when no `ALL` file existed, and an unrelated `ALTR-B` next to a single `ALTR-201512` turned a loadable security into an "ambiguous" refusal. **Results-changing:** parquet runs that requested such a ticker loaded another security's prices or dropped a valid one (listed in HISTORY). Exact-file precedence, share-class aliases and the refusal to merge several dated securities are unchanged. Tests: `tests/test_parquet_security_identity.py`.
 
+The merged provider applies the same six-digit suffix rule to each candidate symbol before comparing date ranges. For example, `ALL-B-201512.parquet` belongs to `ALL-B` even if it covers a requested window that `ALL-199912.parquet` does not. See `TestResolution` in `tests/test_pipeline_fixes.py` (#635).
+
 ### Wiring
 
 Both providers are wired in `services/__init__.py` (`get_data_service` factory — the one actually used by `main.py`) and `services/services.py` (the caching wrapper, not currently called by main but kept consistent). New `elif provider == "yahoo"` and `elif provider == "csv"` branches import from the new modules via lazy local imports.
