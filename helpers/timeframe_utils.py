@@ -1,5 +1,8 @@
 # helpers/timeframe_utils.py
 
+import re
+
+
 def get_bars_for_period(period_str: str, timeframe: str, multiplier: int = 1) -> int:
     """
     Translates a time period string (e.g., '200d', '50h') into the number of bars
@@ -16,7 +19,8 @@ def get_bars_for_period(period_str: str, timeframe: str, multiplier: int = 1) ->
         int: The calculated number of bars for the indicator.
     
     Raises:
-        ValueError: If units are incompatible or the timeframe is unsupported.
+        ValueError: If period_str is not a whole number followed by a unit, the
+                    units are incompatible, or the timeframe is unsupported.
     """
     # Standard NYSE/NASDAQ trading day has 6.5 hours (9:30 AM - 4:00 PM ET).
     HOURS_PER_DAY = 6.5
@@ -24,9 +28,12 @@ def get_bars_for_period(period_str: str, timeframe: str, multiplier: int = 1) ->
 
     try:
         # Parse the period string (e.g., '200d' -> 200, 'd')
-        value = int("".join(filter(str.isdigit, period_str)))
-        unit = "".join(filter(str.isalpha, period_str)).lower()
-    except (ValueError, TypeError):
+        # The whole string must be one number and one unit. Picking out the digit
+        # characters read "0.5d" as 5 days and "-5d" as 5 (issue #815).
+        number, unit = re.fullmatch(r"\s*(\d+)\s*([a-zA-Z]+)\s*", period_str).groups()
+        value = int(number)
+        unit = unit.lower()
+    except (AttributeError, TypeError):  # no match, or not a string
         raise ValueError(f"Invalid period_str format: '{period_str}'. Expected format like '200d', '14d'.")
 
     if timeframe == 'D':

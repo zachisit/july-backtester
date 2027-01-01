@@ -234,6 +234,22 @@ class TestGetBarsForPeriod:
         with pytest.raises(ValueError, match="Unsupported timeframe"):
             get_bars_for_period("200d", "Y", 1)
 
+    @pytest.mark.parametrize("period, timeframe, multiplier", [
+        ("0.5d", "H", 1),
+        ("1.5d", "D", 1),
+        ("2.5h", "MIN", 5),
+        ("-5d", "D", 1),
+    ])
+    def test_decimal_or_signed_period_raises(self, period, timeframe, multiplier):
+        """These used to be read as a different number (0.5d -> 5, -5d -> 5)."""
+        with pytest.raises(ValueError, match=f"Invalid period_str format: '{period}'"):
+            get_bars_for_period(period, timeframe, multiplier)
+
+    @pytest.mark.parametrize("period", ["20d", "20D", " 20d ", "20 d"])
+    def test_whole_number_spellings_still_parse(self, period):
+        """Case and surrounding or separating spaces are still accepted."""
+        assert get_bars_for_period(period, "D", 1) == 20
+
 
 # ---------------------------------------------------------------------------
 # TestIntegrationBarsPerYearWithBarsForPeriod

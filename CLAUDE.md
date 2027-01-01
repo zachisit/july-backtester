@@ -965,7 +965,7 @@ A separate, explicit path for fully funded **multi-asset baskets** (several prod
 - **Tests:** `tests/test_target_weight_portfolio.py` (funding/settlement/costs/band/causality/scale, signal states and causality, registry isolation, runner refusals, report dispatch; a `slow` end-to-end `main.py` → `report.py` test). Other test modules clear `_REGISTRY`, so those tests reload the plugin module when needed.
 
 ## Common Pitfalls
-- `get_bars_for_period('14d', TIMEFRAME, MULTIPLIER)` — always use this for indicator periods, not raw integers, so strategies work across timeframes
+- `get_bars_for_period('14d', TIMEFRAME, MULTIPLIER)` — always use this for indicator periods, not raw integers, so strategies work across timeframes. The period must be a whole number and a unit: decimals (`"0.5d"`), negative numbers and compound periods raise `ValueError`
 - Stop-loss config is a dict `{"type": "none"}` or `{"type": "percentage", "value": 0.05}` — not a float
 - `apply_stop_loss(df, stop_config)` takes the dict, not a percentage float
 - Norgate portfolios use `"norgate:WatchlistName"` string prefix; JSON files use `"filename.json"`; inline lists use a Python list
