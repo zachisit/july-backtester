@@ -74,7 +74,7 @@ def cast_value(s: str) -> Any:
 
 
 class OverrideError(ValueError):
-    """A ``--set KEY=VALUE`` value could not be parsed for a structured key."""
+    """A ``--set KEY=VALUE`` value is malformed, or has the wrong type for its key."""
 
 
 #: --set keys whose value is JSON, with the required top-level type and an example (#487).
@@ -98,6 +98,53 @@ def _parse_json_override(key: str, raw: str):
     if not isinstance(value, kind):
         raise OverrideError(f"--set {key}=... must be a JSON {what}, e.g. --set '{key}={example}'; "
                             f"got {raw.strip()!r}")
+    return value
+
+
+#: Keys for which the word "none" is a setting of its own, not "off" (#813).
+_NONE_IS_TEXT_KEYS = {"price_adjustment", "universe_rebase"}
+
+#: Keys that take a plain string as well as the type of their default (#813).
+_TEXT_ALLOWED_KEYS = {"strategies"}  # "all" or a list of names
+
+
+def _parse_set_value(key: str, raw: str, current: Any) -> Any:
+    """Convert a ``--set`` value, using the key's configured value as the type to expect (#813).
+
+    ``none``/``null`` become ``None`` and a value starting with ``[`` or ``{`` is read as JSON;
+    the rest goes through :func:`cast_value`. A key that holds a string keeps its text, so
+    ``price_adjustment=none`` still means the setting "none". Raises :class:`OverrideError` for
+    malformed JSON, and for a value of the wrong type when the key holds a list, dict or number.
+    """
+    import json
+    text_key = key in _NONE_IS_TEXT_KEYS or (isinstance(current, str) and key not in _TEXT_ALLOWED_KEYS)
+    if text_key:
+        return cast_value(raw)
+
+    if raw.lower() in ("none", "null"):
+        value = None
+    elif raw.startswith(("[", "{")):
+        try:
+            value = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise OverrideError(f"--set {key}=... is not valid JSON ({exc.msg} at column {exc.colno}); "
+                                f"text inside it needs double quotes. Got {raw!r}") from exc
+    else:
+        value = cast_value(raw)
+
+    if isinstance(value, str) and key in _TEXT_ALLOWED_KEYS:
+        return value
+    if isinstance(current, dict):
+        ok, what = isinstance(value, dict), 'a JSON object, e.g. {"name": 1}'
+    elif isinstance(current, list):
+        ok, what = isinstance(value, list), "a JSON array, e.g. [1, 2]"
+    elif isinstance(current, (int, float)) and not isinstance(current, bool):
+        ok = value is None or (isinstance(value, (int, float)) and not isinstance(value, bool))
+        what = "a number or none"
+    else:
+        return value
+    if not ok:
+        raise OverrideError(f"--set {key}=... must be {what}; got {raw!r}")
     return value
 
 
@@ -370,6 +417,7 @@ def resolve_verbose(args: argparse.Namespace, config_dict: dict) -> bool:
 
 def apply_overrides(config_dict: dict, args: argparse.Namespace) -> dict:
     """Apply parsed CLI args to config_dict in-place. Returns config_dict."""
+    configured = dict(config_dict)  # before any override: the types --set checks against
 
     # 1. Direct 1:1 keys — only apply when explicitly set (not None)
     for key in _DIRECT_KEYS:
@@ -416,7 +464,7 @@ def apply_overrides(config_dict: dict, args: argparse.Namespace) -> dict:
         if k.strip() in _JSON_SET_KEYS:
             config_dict[k.strip()] = _parse_json_override(k.strip(), v)
         else:
-            config_dict[k.strip()] = cast_value(v.strip())
+            config_dict[k.strip()] = _parse_set_value(k.strip(), v.strip(), configured.get(k.strip()))
 
     return config_dict
 
@@ -787,7 +835,7 @@ _SECTIONS: list[tuple[str, str, list[dict]]] = [
             "config_key": "(any)",
             "desc": (
                 "Override any config key not covered by a named flag.\n"
-                "      Value is auto-cast: int, float, true/false, or string.\n"
+                "      Value is auto-cast: int, float, true/false, none, JSON list/object, or string.\n"
                 "      Repeatable."
             ),
             "options": None,

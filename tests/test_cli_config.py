@@ -13,6 +13,7 @@ import pytest
 
 from helpers.cli_config import (
     VALID_CATEGORIES,
+    OverrideError,
     apply_overrides,
     build_parser,
     cast_value,
@@ -269,6 +270,55 @@ class TestApplyOverrides:
         apply_overrides(cfg, _parse(["--set", "mc_sampling=block", "--set", "min_trades_for_mc=30"]))
         assert cfg["mc_sampling"] == "block"
         assert cfg["min_trades_for_mc"] == 30
+
+    # --- none / JSON / type check (#813) ---
+
+    @pytest.mark.parametrize("item, expected", [
+        ("wfa_folds=None", None),
+        ("mc_block_size=null", None),
+        ("max_new_positions_per_bar=none", None),
+        ("wfa_split_ratio=none", None),
+        ('time_stop={"sessions": 3, "mode": "close"}', {"sessions": 3, "mode": "close"}),
+        ('comparison_tickers=[{"symbol": "SPY", "role": "both"}]', [{"symbol": "SPY", "role": "both"}]),
+        ('strategies=["SMA Crossover (20d/50d)"]', ["SMA Crossover (20d/50d)"]),
+        ("strategies=all", "all"),
+        ("roc_thresholds=[0.0, 1.0]", [0.0, 1.0]),
+        ('instruments={"default_asset_class": "futures"}', {"default_asset_class": "futures"}),
+        ("universe_exclude_symbols=[\"AAA\"]", ["AAA"]),
+        ("max_pct_adv=1", 1),
+        # "none" is a valid price_adjustment / universe_rebase, and text keys keep their text
+        ("price_adjustment=none", "none"),
+        ("universe_rebase=none", "none"),
+        ("csv_data_dir=[bars]", "[bars]"),
+    ])
+    def test_set_uses_the_type_of_the_shipped_default(self, item, expected):
+        from config import CONFIG
+        cfg = apply_overrides(dict(CONFIG), _parse(["--set", item]))
+        value = cfg[item.split("=")[0]]
+        assert value == expected and type(value) is type(expected)
+
+    def test_set_none_and_json_without_a_configured_value(self):
+        cfg = apply_overrides({}, _parse(["--set", "wfa_folds=None", "--set", "roc_thresholds=[0.0, 1.0]"]))
+        assert cfg == {"wfa_folds": None, "roc_thresholds": [0.0, 1.0]}
+
+    @pytest.mark.parametrize("item", [
+        "time_stop={'sessions': 3}",       # Python quotes, not JSON
+        "roc_thresholds=[0.0, 1.0",        # cut off
+        "comparison_tickers=SPY",
+        "roc_thresholds=0.5",
+        "instruments=[1]",
+        "rotation=none",
+        "wfa_split_ratio=abc",
+        "initial_capital=true",
+    ])
+    def test_set_refuses_malformed_json_and_wrong_types(self, item):
+        from config import CONFIG
+        with pytest.raises(OverrideError, match=item.split("=")[0]):
+            apply_overrides(dict(CONFIG), _parse(["--set", item]))
+
+    def test_set_strategies_all_over_a_configured_list(self):
+        cfg = apply_overrides(_cfg(strategies=["A"]), _parse(["--set", "strategies=all"]))
+        assert cfg["strategies"] == "all"
 
     def test_no_override_when_flag_not_given(self):
         """Flags not passed must not overwrite existing config values."""
