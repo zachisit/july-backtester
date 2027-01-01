@@ -228,20 +228,20 @@ Extra columns (e.g. `VWAP`, `Turnover`) are silently ignored. The date column ma
 
 **Nasdaq-format CSVs are natively supported.** Files downloaded directly from [nasdaq.com](https://www.nasdaq.com/market-activity/stocks/) use `Close/Last` as the price column header and prefix all price values with `$` (e.g. `$264.72`). Both are handled automatically: `Close/Last` is remapped to `Close`, and `$` signs and `,` thousands separators are stripped before numeric conversion. Rows can be in either date order. No pre-processing of the file is required.
 
-**Mandatory benchmark files:** The backtester fetches four symbols at startup — before any portfolio simulation begins — to calculate SPY/QQQ buy-and-hold baselines, VIX regime filters, and TNX data used by certain strategies. These files must be present in your `csv_data_dir` regardless of which portfolio or single ticker you are testing. Missing any one of them causes an immediate fatal crash at startup.
+**Benchmark files:** The backtester fetches four symbols at startup — before any portfolio simulation begins — to calculate SPY/QQQ buy-and-hold baselines, VIX regime filters, and TNX data used by certain strategies. Put them in your `csv_data_dir` whichever portfolio or single ticker you are testing. A missing file does not stop the run: it logs a warning, a missing SPY or QQQ file leaves that buy-and-hold comparison empty, and strategies that depend on a missing symbol (such as VIX or TNX) are skipped.
 
-| Required file | Symbol | Purpose |
+| File | Symbol | Purpose |
 | ------------- | ------ | ------- |
 | `SPY.csv` | `SPY` | SPY buy-and-hold benchmark + regime reference |
 | `QQQ.csv` | `QQQ` | QQQ buy-and-hold benchmark |
 | `I_VIX.csv` | `I:VIX` | VIX regime filter (strategies that use `vix` dependency) |
 | `I_TNX.csv` | `I:TNX` | 10-Year Treasury Yield (strategies that use `tnx` dependency) |
 
-**Minimum data requirements (crucial for CSVs):** When supplying your own CSV files there are two hard limits that will cause a symbol to be silently skipped if not met.
+**Minimum data requirements (crucial for CSVs):** When supplying your own CSV files there are two limits to know about.
 
-- **250-bar minimum.** The backtester has a built-in safety check that automatically skips any symbol whose CSV contains fewer than 250 bars (roughly one calendar year of daily data). No error is raised — the symbol simply produces no results. If you notice a symbol missing from your output, a CSV that is too short is the most likely cause.
+- **200-bar minimum.** The backtester skips any symbol with fewer than `min_bars_required` bars (default 200, roughly nine and a half months of daily data) between `start_date` and `end_date`. No error is raised, but the log names each skipped symbol and its bar count: `Skipped 1 symbol(s) with fewer than 200 bars (...): XYZ (190 bars)`. If a symbol is missing from your output, look for that line first.
 
-- **Indicator warm-up.** Even if a CSV passes the 250-bar check, long-lookback strategies need additional bars just to calculate their first signal. The default 50d/200d SMA Crossover strategy, for example, cannot fire a single trade until at least 200 daily bars have accumulated. A CSV that covers only a few months will pass the minimum check but still produce zero trades because the moving average never finishes warming up.
+- **Indicator warm-up.** Even if a CSV passes the 200-bar check, long-lookback strategies need additional bars just to calculate their first signal. The default 50d/200d SMA Crossover strategy, for example, cannot fire a single trade until at least 200 daily bars have accumulated. A CSV with only a few more than 200 bars will pass the minimum check but can still produce zero trades, because the moving average has barely finished warming up.
 
 **Recommendation:** When downloading historical data from Nasdaq, Yahoo Finance, or any other source, always request **at least 3–5 years of daily bars**. This gives every default strategy enough runway to warm up its indicators and execute a meaningful number of simulated trades.
 
@@ -439,7 +439,7 @@ There are three independent cost controls:
 | Position size cap | `max_pct_adv` | Prevents unrealistically large orders by capping shares at X% of ADV — does **not** change cost |
 | Market impact | `volume_impact_coeff` | Square-root price impact: `coeff x sqrt(shares / adv_20)`. Larger orders relative to ADV incur more slippage. `0.0` = disabled (default). `0.1` = mild (institutional). `0.5` = aggressive (small-cap). |
 
-The market impact formula — a square-root model widely used in academic market microstructure — recognises that consuming 5% of ADV moves the price more than consuming 0.1% of ADV. Example at `coeff=0.1`: 1% ADV order → +1 bp impact; 5% ADV order → +2.2 bp impact.
+The market impact formula — a square-root model widely used in academic market microstructure — recognises that consuming 5% of ADV moves the price more than consuming 0.1% of ADV. Example at `coeff=0.1`: 1% ADV order → +100 bp (1%) impact; 5% ADV order → +224 bp (2.24%) impact.
 
 ### Output Filters
 
