@@ -41,7 +41,7 @@ Public API
 ----------
 run_rotation(data, rank_fn, config, *, regime_gate=None, params=None,
              entry_gate=None) -> dict | None
-run_rotation_from_config(data, config) -> dict | None   (honors rotation.enabled)
+run_rotation_from_config(data, config, fetcher=None) -> dict | None   (honors rotation.enabled)
 build_rebalance_dates(data, rebalance_days, schedule=None) -> list[pd.Timestamp]
 WEIGHTING_SCHEMES -> dict[str, Callable]     (pluggable weighting registry)
 
