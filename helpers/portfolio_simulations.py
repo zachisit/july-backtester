@@ -1913,6 +1913,10 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
 
         # --- BORROW COST DEBIT (shorts held overnight) ---
         for symbol, spos in list(short_positions.items()):
+            # The rate is per bar of the shorted symbol: a date that only other
+            # symbols trade on is not one of its bars.
+            if date not in portfolio_data[symbol].index:
+                continue
             cost = _inst.borrow_cost_per_bar(instruments[symbol], spos['notional'], htb_rate_per_bar)
             if cost:
                 cash -= cost
