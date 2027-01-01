@@ -325,6 +325,54 @@ class TestPdfGeneration:
         size = os.path.getsize(out_pdf)
         assert size > 10_000, f"PDF is suspiciously small: {size} bytes"
 
+    @pytest.fixture
+    def render_path_fixture(self, monkeypatch):
+        """Use one small real figure; keep the PDF writer and filesystem unchanged."""
+        from trade_analyzer import _pdf_pages
+
+        def cover(*args, **kwargs):
+            fig = plt.figure(figsize=(4, 3))
+            fig.text(0.5, 0.5, 'PDF output path test', ha='center')
+            return fig
+
+        monkeypatch.setattr(_pdf_pages, 'build_cover_page', cover)
+        for name in (
+            'build_executive_summary_page', 'build_risk_return_page',
+            'build_drawdowns_page', 'build_trade_analysis_page',
+            'build_top_bottom_trades_page',
+        ):
+            monkeypatch.setattr(_pdf_pages, name, lambda *a, **kw: None)
+        for name in ('plot_equity_and_drawdown', 'plot_benchmark_comparison'):
+            monkeypatch.setattr(_pdf_pages._plotting, name, lambda *a, **kw: None)
+        return _pdf_pages.generate_tearsheet_pdf
+
+    @pytest.mark.parametrize("path_kind", ["nested", "bare"])
+    def test_report_output_path(self, tmp_path, monkeypatch, render_path_fixture, path_kind):
+        if path_kind == "nested":
+            parent = tmp_path / 'new' / 'nested'
+            assert not parent.exists()
+            out_pdf = str(parent / 'test_report.pdf')
+        else:
+            monkeypatch.chdir(tmp_path)
+            out_pdf = 'test_report.pdf'
+
+        assert render_path_fixture({'name': 'Path test'}, out_pdf) == out_pdf
+
+        content = Path(out_pdf).read_bytes()
+        assert content.startswith(b"%PDF-")
+        assert content.rstrip().endswith(b"%%EOF")
+
+    def test_report_rejects_a_file_as_the_parent_directory(self, tmp_path, render_path_fixture):
+        parent = tmp_path / 'not_a_directory'
+        parent.write_text('keep me', encoding='utf-8')
+        out_pdf = parent / 'test_report.pdf'
+
+        with pytest.raises(FileExistsError):
+            render_path_fixture({'name': 'Path test'}, str(out_pdf))
+
+        assert parent.read_text(encoding='utf-8') == 'keep me'
+        assert not out_pdf.exists()
+
     def test_pdf_page_count_within_target(self, tmp_path):
         """Tearsheet should have ≤ 14 pages."""
         from trade_analyzer._pdf_pages import generate_tearsheet_pdf

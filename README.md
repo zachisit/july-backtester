@@ -427,6 +427,8 @@ graph TD
 
 `python report.py <csv>` produces the v3 layout; add `--layout classic` for the deep-dive. See [`docs/tearsheet_samples/`](docs/tearsheet_samples/) for side-by-side samples of both.
 
+Direct callers of `trade_analyzer._pdf_pages.generate_tearsheet_pdf` can also pass a bare PDF filename or a nested output path. Missing parent directories are created, and directory creation errors are reported to the caller.
+
 ---
 
 ## LLM Verdict
