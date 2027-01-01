@@ -174,6 +174,22 @@ class TestHelpers:
         assert dates[-1] == all_dates[-1]
         assert dates[1] == all_dates[21]
 
+    def test_two_argument_build_rebalance_dates_override_still_runs(self, monkeypatch):
+        data = _linear_universe(n_days=80)
+        dates = [data["STRONG"].index[10], data["STRONG"].index[40], data["STRONG"].index[-2]]
+        calls = []
+
+        def legacy(data, rebalance_days):
+            calls.append(rebalance_days)
+            return dates
+
+        monkeypatch.setattr(rotation, "build_rebalance_dates", legacy)
+        with pytest.warns(DeprecationWarning, match="rebalance_schedule"):
+            res = rotation.run_rotation(data, _momentum_rank(), _base_config())
+        assert calls == [21]
+        assert res is not None
+        assert any(t["Symbol"] == "STRONG" for t in res["trade_log"])
+
     def test_normalise_ranking_dict_sorts_desc(self):
         out = rotation._normalise_ranking({"A": 0.1, "B": 0.9, "C": 0.5})
         assert out == ["B", "C", "A"]

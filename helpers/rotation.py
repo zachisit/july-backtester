@@ -60,7 +60,9 @@ already declares. Full Pool wiring is a tracked follow-up.
 
 from __future__ import annotations
 
+import inspect
 import logging
+import warnings
 from typing import Callable
 
 import numpy as np
@@ -476,6 +478,27 @@ def _carry_forward_close(df: pd.DataFrame, date) -> float:
 # ---------------------------------------------------------------------------
 # Core rotation loop
 # ---------------------------------------------------------------------------
+def _call_build_rebalance_dates(data: dict, rebalance_days: int, rebalance_schedule):
+    """Call the module-level rebalance-date hook, tolerating two-argument overrides.
+
+    Before #491 the hook took ``(data, rebalance_days)``, and external drivers
+    replaced ``rotation.build_rebalance_dates`` with a two-argument callable.
+    Such overrides still run; a DeprecationWarning points to
+    ``rotation.rebalance_schedule`` (issue #622).
+    """
+    fn = build_rebalance_dates
+    try:
+        inspect.signature(fn).bind(data, rebalance_days, rebalance_schedule)
+    except (TypeError, ValueError):
+        msg = ("Overriding rotation.build_rebalance_dates with a two-argument callable is "
+               "deprecated; supply decision dates with rotation.rebalance_schedule=[...] instead.")
+        if rebalance_schedule is not None:
+            msg += " The configured rotation.rebalance_schedule is ignored by this override."
+        warnings.warn(msg, DeprecationWarning, stacklevel=2)
+        return fn(data, rebalance_days)
+    return fn(data, rebalance_days, rebalance_schedule)
+
+
 def run_rotation(
     data: dict,
     rank_fn: Callable,
@@ -711,7 +734,7 @@ def run_rotation(
     for msg in validate_rotation_config(config.get("rotation") or {}):
         logger.warning("[WARNING] %s", msg.removeprefix("WARNING: "))
 
-    rebalance_dates = build_rebalance_dates(data, rebalance_days, rebalance_schedule)
+    rebalance_dates = _call_build_rebalance_dates(data, rebalance_days, rebalance_schedule)
     if rebalance_schedule is not None:
         # Checked before the empty-list return so that a schedule whose dates all fall
         # before the first bar (build_rebalance_dates -> []) gets the same warning as an
