@@ -982,7 +982,9 @@ def main():
     # fetch outcome once they are fetched.
     _extra_requests = _extra_symbol_requests_for_run(CONFIG)
     if _extra_requests:
-        _write_config_snapshot(_extra_snapshot_record(_extra_requests, config=CONFIG))
+        # Target-weight runs fetch these through their own runner, from another start.
+        _write_config_snapshot(_extra_snapshot_record(
+            _extra_requests, config=None if CONFIG.get("portfolio_strategy") else CONFIG))
 
     # --- TARGET-WEIGHT PORTFOLIO MODE (#487) ---
     # An explicit, separate path: a fully funded multi-asset basket with its own

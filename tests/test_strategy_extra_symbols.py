@@ -179,6 +179,15 @@ class TestHelpers:
         dfs, failed = xs.fetch_extra_symbols({"A": {"efa": "EFA"}}, cfg, fetcher)
         assert dfs == {} and failed == ["EFA"]
 
+    @pytest.mark.parametrize("reused", [False, True])
+    def test_symbol_with_no_bar_in_the_window_is_failed(self, reused):
+        stale = _frame("2020-01-01", "2020-12-31")  # warm-up bars only
+        cfg = {"data_provider": "yahoo", "start_date": START, "end_date": END}
+        dfs, failed = xs.fetch_extra_symbols(
+            {"A": {"efa": "EFA"}}, cfg, lambda *a: stale,
+            already_fetched={"EFA": stale} if reused else None)
+        assert dfs == {} and failed == ["EFA"]
+
     def test_failed_fetch_warning_names_strategy_key_and_consequence(self):
         msg = xs.failed_fetch_warning("EFA", {"Toy": {"efa": "EFA"}, "Other": {"gld": "GLD"}})
         assert "'EFA'" in msg and "'Toy' (efa_df)" in msg
@@ -283,6 +292,20 @@ class TestWorkerInjection:
             pd.testing.assert_frame_equal(raw, original, obj=f"{name}'s efa_raw_df on {symbol}")
         pd.testing.assert_frame_equal(efa, original, obj="the worker's EFA frame")
 
+    def test_sweep_variant_gets_its_base_strategys_symbols(self):
+        seen = []
+        data = {"AAA": _frame(START, END)}
+        naming = {"strat_name": "Toy [x=2]", "base_strategy": "Toy",
+                  "param_label": "x=2", "stop_label": ""}
+        main_mod.init_worker({}, {}, {}, data, extra_symbol_map_dict={"Toy": {"efa": "EFA"}},
+                             extra_symbol_dfs_dict={"EFA": _frame(START, END)})
+        try:
+            main_mod.run_single_simulation(("P", "Toy [x=2]", _probe(seen), [], {"type": "none"},
+                                            {}, None, None, None, naming))
+        finally:
+            main_mod.init_worker({}, {}, {}, None)
+        assert "efa_df" in seen[0]
+
     def test_not_leaked_to_another_strategy(self):
         data = {"AAA": _frame(START, END)}
         seen = []
@@ -359,9 +382,9 @@ def _plain(df, **kw):
 
 @pytest.fixture
 def run_main(monkeypatch, tmp_path):
-    def _run(selected, fail=(), comparison=None):
+    def _run(selected, fail=(), comparison=None, args=(), extra=None):
         monkeypatch.chdir(tmp_path)
-        monkeypatch.setattr(sys, "argv", ["main.py"])
+        monkeypatch.setattr(sys, "argv", ["main.py", *args])
         calls = []
 
         def fetcher(symbol, start, end, config):
@@ -373,6 +396,7 @@ def run_main(monkeypatch, tmp_path):
         register_strategy(name="Toy Extra 569", extra_symbols={"efa": "EFA"})(_toy_with_extra)
         register_strategy(name="Toy Other Extra 569", extra_symbols={"gld": "GLD"})(_plain)
         register_strategy(name="Toy Plain 569")(_plain)
+        register_strategy(name="Toy Spy Extra 605", extra_symbols={"spyx": "SPY"})(_plain)
 
         cmp = comparison if comparison is not None else [{"symbol": "SPY", "role": "both"}]
         patched = copy.deepcopy(CONFIG)
@@ -384,6 +408,7 @@ def run_main(monkeypatch, tmp_path):
             "stop_loss_configs": [{"type": "none"}], "pit_warmup_days": 31,
             "include_delisted": False, "save_individual_trades": False,
             "strategies": list(selected),
+            **(extra or {}),
         })
         monkeypatch.setattr(main_mod, "CONFIG", patched)
         # get_active_strategies() reads the selection from config.CONFIG.
@@ -392,7 +417,10 @@ def run_main(monkeypatch, tmp_path):
         monkeypatch.setattr(cc, "apply_overrides", lambda c, a: c)
         monkeypatch.setattr(main_mod, "get_data_service", lambda: fetcher)
         monkeypatch.setattr(main_mod, "Pool", _FakePool)
-        main_mod.main()
+        try:
+            main_mod.main()
+        except SystemExit as exit_:  # --dry-run
+            assert exit_.code == 0
         runs = os.path.join(tmp_path, "output", "runs")
         run_dir = os.path.join(runs, os.listdir(runs)[0])
         with open(os.path.join(run_dir, "config_snapshot.json"), encoding="utf-8") as f:
@@ -437,12 +465,30 @@ class TestMainEndToEnd:
         assert rec["requested"] == {"Toy Extra 569": {"efa": "EFA"}}
         assert set(rec["fetched"]) == {"EFA"} and rec["failed"] == []
         assert rec["fetch"]["provider"] == "yahoo"
+        assert rec["fetch"]["start"] == "2020-12-01"
         # Worker side: only the declaring strategy receives efa_df, and it trades.
         results = _replay(patched)
         assert _LONG_DAYS.get("seen") == ["AAA"]
         by_name = {r["Strategy"]: r for r in results if r}
         toy = next(v for k, v in by_name.items() if k.startswith("Toy Extra 569"))
         assert toy["Trades"] >= 1
+
+    def test_dependency_is_not_downloaded_again_as_an_extra(self, run_main):
+        calls, _, _, _ = run_main(["Toy Spy Extra 605"])
+        assert [c[0] for c in calls].count("SPY") == 1
+
+    def test_dry_run_snapshot_records_the_request(self, run_main):
+        calls, snap, _, _ = run_main(["Toy Extra 569"], args=["--dry-run"])
+        assert calls == []
+        assert snap[xs.SNAPSHOT_KEY]["requested"] == {"Toy Extra 569": {"efa": "EFA"}}
+        assert snap[xs.SNAPSHOT_KEY]["fetch"]["start"] == "2020-12-01"
+
+    def test_target_weight_snapshot_names_no_fetch_start(self, run_main):
+        register_target_weight(name="X605 tw", symbols=["AAA"], cash_symbol="CASH",
+                               extra_symbols={"efa": "EFA"})(_plain)
+        _, snap, _, _ = run_main(["Toy Plain 569"], args=["--dry-run"],
+                                 extra={"portfolio_strategy": "X605 tw"})
+        assert snap[xs.SNAPSHOT_KEY] == {"requested": {"X605 tw": {"efa": "EFA"}}}
 
     def test_failed_fetch_warns_and_records(self, run_main, caplog):
         caplog.set_level(logging.WARNING)

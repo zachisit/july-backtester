@@ -175,23 +175,25 @@ def fetch_extra_symbols(requests: dict, config: dict, fetcher: Callable,
     series is not downloaded twice.
 
     Returns ``(dfs, failed)``: ``{symbol: DataFrame}`` and a sorted list of
-    symbols that returned no data (or raised).
+    symbols that returned no data (or raised), or no bar on or after
+    ``start_date``: warm-up bars alone would be forward-filled over the window.
     """
     symbols = sorted({s for extras in requests.values() for s in extras.values()})
     provider = config.get("data_provider", "polygon")
     start = warmup_fetch_start(config["start_date"], config)
+    first_day = pd.Timestamp(config["start_date"]).date()
     dfs, failed = {}, []
     for sym in symbols:
         if already_fetched and sym in already_fetched:
-            dfs[sym] = already_fetched[sym]
-            continue
-        try:
-            df = fetcher(fetch_spelling(sym, provider), start, config.get("end_date"), config)
-        except Exception as exc:  # a broken symbol must not abort the run; reported as failed
-            if _is_provider_refusal(exc, provider):
-                raise  # cost cap / price basis / symbol spec: the user must fix it (#609)
-            df = None
-        if df is not None and not df.empty:
+            df = already_fetched[sym]
+        else:
+            try:
+                df = fetcher(fetch_spelling(sym, provider), start, config.get("end_date"), config)
+            except Exception as exc:  # a broken symbol must not abort the run; reported as failed
+                if _is_provider_refusal(exc, provider):
+                    raise  # cost cap / price basis / symbol spec: the user must fix it (#609)
+                df = None
+        if df is not None and not df.empty and df.index.max().date() >= first_day:
             dfs[sym] = df
         else:
             failed.append(sym)
@@ -204,7 +206,8 @@ def failed_fetch_warning(symbol: str, requests: dict) -> str:
              for key, sym in extras.items() if sym == symbol]
     who = ", ".join(f"'{n}' ({k}_df)" for n, k in users)
     return (
-        f"  -> Extra symbol '{symbol}' could not be fetched. It is declared via extra_symbols by "
+        f"  -> Extra symbol '{symbol}' could not be fetched, or has no bar on or after start_date. "
+        f"It is declared via extra_symbols by "
         f"{who}. Those strategies are SKIPPED for every symbol (zero trades) rather than run "
         "without their input — check for a silently-empty result before concluding the "
         "strategy has no edge."
