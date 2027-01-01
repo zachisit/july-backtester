@@ -196,6 +196,32 @@ class TestDateFormats:
         result = get_price_data("FMT", "2023-01-01", "2023-12-31", _config_for(tmp_path))
         assert result is not None and len(result) == 2
 
+    def test_daily_csv_spanning_daylight_saving_time(self, tmp_path):
+        """Daily bars keep their UTC dates when the file spans a clock change."""
+        _write_csv(tmp_path, "FMT", """
+            Date,Open,High,Low,Close,Volume
+            2024-03-08 00:00:00-05:00,100,105,95,102,500000
+            2024-03-11 00:00:00-04:00,102,107,101,104,300000
+        """)
+        result = get_price_data("FMT", "2024-03-08", "2024-03-11", _config_for(tmp_path))
+
+        expected = pd.DatetimeIndex(["2024-03-08", "2024-03-11"], tz="UTC", name="Datetime")
+        pd.testing.assert_index_equal(result.index, expected)
+
+    def test_hourly_csv_keeps_both_occurrences_of_the_repeated_hour(self, tmp_path):
+        """The two 01:00 bars at the end of daylight saving time are an hour apart."""
+        _write_csv(tmp_path, "FMT", """
+            Datetime,Open,High,Low,Close,Volume
+            2024-11-03 01:00:00-04:00,100,105,95,102,500000
+            2024-11-03 01:00:00-05:00,102,107,101,104,300000
+        """)
+        config = {**_config_for(tmp_path), "timeframe": "H"}
+        result = get_price_data("FMT", "2024-11-03", "2024-11-03", config)
+
+        expected = pd.date_range("2024-11-03 05:00", periods=2, freq="h", tz="UTC", name="Datetime")
+        pd.testing.assert_index_equal(result.index, expected)
+        assert result["Close"].tolist() == [102, 104]
+
 
 # ---------------------------------------------------------------------------
 # Edge cases
