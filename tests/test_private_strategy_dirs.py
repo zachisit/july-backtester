@@ -467,3 +467,20 @@ class TestPrivateReposSync:
         bad_git = next(i for i, ln in enumerate(lines) if "zz_no_such_origin" in ln)
         assert ok_label < ok_git < bad_label < bad_git, out.stdout
         assert lines[-1] == "failed: private_zz_bad", out.stdout
+
+
+@pytest.mark.parametrize("loader", [registry.get_rotation_strategies,
+                                    registry.get_target_weight_strategies])
+def test_portfolio_loaders_scan_extra_folders(tmp_path, monkeypatch, loader):
+    extra = tmp_path / "extra_strategies"
+    extra.mkdir()
+    monkeypatch.setenv(PRIVATE_DIRS_ENV, str(extra))
+    calls = []
+
+    def record(directory, private=False):
+        calls.append((directory, private))
+        return 0
+
+    monkeypatch.setattr(registry, "load_strategies", record)
+    loader(str(tmp_path))
+    assert (str(extra), True) in calls
