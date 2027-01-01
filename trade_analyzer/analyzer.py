@@ -32,6 +32,9 @@ def generate_trade_report(trades_df: pd.DataFrame, output_dir: str, report_name:
         report_name: Name for the report subfolder and output files.
         config_params: Optional dict of overrides for default_config values.
                        Keys should match the uppercase attribute names in default_config.
+                       ``BENCHMARK_CURVE`` (optional, #629): a pandas Series of
+                       benchmark prices indexed by date, used instead of the
+                       benchmark download (see ``_supplied_benchmark``).
     """
     if config_params is None:
         config_params = {}
@@ -491,9 +494,42 @@ def _session_closes(curve, curve_tz):
     return ny.groupby(ny.index.normalize()).last()
 
 
+def _supplied_benchmark(benchmark_curve):
+    """A caller's ``BENCHMARK_CURVE`` in the shape of a benchmark download (#629).
+
+    ``benchmark_curve`` is a pandas Series of benchmark prices indexed by date,
+    one per session, in any order and under any name: run_rotation's SPY
+    ``portfolio_timeline``, for example. Returns ``(frame, problem)``. ``frame``
+    is a new DataFrame with a ``Benchmark_Price`` column on tz-naive dates, like
+    ``data_handler.download_benchmark_data``'s: a tz-aware index is read at its
+    wall-time dates, as the equity curve is, and a time of day is dropped (a
+    close stamped 21:00 UTC is that date's close). Non-numeric and non-finite
+    prices are left out. ``problem`` says what is wrong with a curve that cannot
+    be used (not a Series, not indexed by date, no prices, two prices for one
+    date), and ``frame`` is then None. The caller's Series is not changed.
+    """
+    if not isinstance(benchmark_curve, pd.Series):
+        return None, f"must be a pandas Series of prices, not {type(benchmark_curve).__name__}"
+    index = benchmark_curve.index
+    if not isinstance(index, pd.DatetimeIndex):
+        return None, f"is not indexed by date (its index is {type(index).__name__})"
+    if index.tz is not None:
+        index = index.tz_localize(None)
+    prices = pd.to_numeric(pd.Series(benchmark_curve.to_numpy(), index=index.normalize()),
+                           errors='coerce')
+    prices = prices[np.isfinite(prices) & prices.index.notna()].sort_index()
+    if prices.empty:
+        return None, "has no prices"
+    repeated = prices.index[prices.index.duplicated()]
+    if len(repeated):
+        return None, (f"has more than one price for {repeated[0]:%Y-%m-%d} "
+                      f"(it needs one close per date)")
+    return prices.rename_axis('Date').to_frame('Benchmark_Price'), None
+
+
 def _benchmark_inputs(benchmark_ticker, daily_equity, daily_returns, headline_curve,
                       start_dt, end_dt, price_basis, curve_tz=None, periods_per_year=None,
-                      run_end=None, provider=None):
+                      run_end=None, provider=None, benchmark_curve=None):
     """Benchmark data and the series it is compared on.
 
     Returns ``(benchmark_df, benchmark_returns, strategy_returns, prices,
@@ -528,13 +564,27 @@ def _benchmark_inputs(benchmark_ticker, daily_equity, daily_returns, headline_cu
       did, ``_reached``), when it stops short of the curve's last bar (naming
       where the figures stop), and when there is no benchmark data or fewer
       than two of its closes line up with the curve, so the lines are N/A.
+    * ``benchmark_curve`` (the report config's ``BENCHMARK_CURVE``, #629): a
+      Series of benchmark prices used instead of the download
+      (``_supplied_benchmark``); nothing is downloaded, even when the curve
+      cannot be used. Its price basis is the caller's, so ``basis_label`` is
+      "as supplied" and a note says so in place of the price-basis notes.
+      None (default) downloads as before.
+    * A benchmark frame with a tz-aware index (a replaced download) is read at
+      its wall-time dates, on a copy, so the returned ``benchmark_df`` and
+      everything computed from it are tz-naive like the curve (#629).
     """
     notes = []
     empty = pd.Series(dtype=float)
 
     basis, basis_desc = price_basis if price_basis else (None, None)
     price_only = basis == "price_only"
-    if price_only:
+    supplied = benchmark_curve is not None
+    if supplied:
+        basis_label = "as supplied"
+        notes.append(f"{benchmark_ticker} is the supplied BENCHMARK_CURVE, not a download. Its "
+                     f"price basis is as supplied and is not checked against the run's.")
+    elif price_only:
         basis_label = "price only, no dividends"
         notes.append(f"WARNING: this run traded on price-only data ({basis_desc}). "
                      f"{benchmark_ticker} is compared on the same basis: split-adjusted "
@@ -574,13 +624,26 @@ def _benchmark_inputs(benchmark_ticker, daily_equity, daily_returns, headline_cu
                 bench_end = max(days[-1], min(bench_end, pd.Timestamp(run_end).normalize()))
     else:
         bench_start, bench_end = start_dt, end_dt
-    benchmark_df = data_handler.download_benchmark_data(
-        benchmark_ticker, bench_start, bench_end, price_only=price_only)
+    curve_problem = None
+    if supplied:
+        benchmark_df, curve_problem = _supplied_benchmark(benchmark_curve)
+    else:
+        benchmark_df = data_handler.download_benchmark_data(
+            benchmark_ticker, bench_start, bench_end, price_only=price_only)
+    # Wall-time dates, like the curve (_run_analysis). A replaced download can
+    # return tz-aware dates, which cannot be compared with the curve's (#629).
+    if (benchmark_df is not None and isinstance(benchmark_df.index, pd.DatetimeIndex)
+            and benchmark_df.index.tz is not None):
+        benchmark_df = benchmark_df.copy()
+        benchmark_df.index = benchmark_df.index.tz_localize(None)
 
     benchmark_returns, prices = empty, None
     px = (benchmark_df['Benchmark_Price'].dropna().sort_index()
           if benchmark_df is not None and not benchmark_df.empty else empty)
-    if days is None:
+    if curve_problem is not None:
+        notes.append(f"WARNING: the supplied BENCHMARK_CURVE {curve_problem}; "
+                     f"the {benchmark_ticker} comparison is N/A.")
+    elif days is None:
         if intraday:
             notes.append(f"WARNING: no bar of the intraday equity curve opens before a New York "
                          f"session close; the {benchmark_ticker} comparison is N/A.")
@@ -792,7 +855,8 @@ def _run_analysis(trades_df_raw: pd.DataFrame, output_dir: str, report_name: str
             start_dt, end_dt, config_params.get('BENCHMARK_PRICE_BASIS'),
             curve_tz=_curve_tz, periods_per_year=trading_days,
             run_end=config_params.get('RUN_END_DATE'),
-            provider=config_params.get('RUN_DATA_PROVIDER'))
+            provider=config_params.get('RUN_DATA_PROVIDER'),
+            benchmark_curve=config_params.get('BENCHMARK_CURVE'))
 
         print("\n--- Generating Report Sections ---")
         title, summary = report_generator.generate_overall_metrics_summary(
