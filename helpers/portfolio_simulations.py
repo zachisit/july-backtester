@@ -839,6 +839,29 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
     # the calendar day; for an intraday (e.g. 45-min) bar it is that bar's own span.
     next_trading_dates = { symbol: df.index.to_series().shift(-1) for symbol, df in portfolio_data.items() }
 
+    # Symbols whose entry signal can fill on each date, resolved once. The entry
+    # loops run bars x symbols, and most of those bars carry no entry signal.
+    # Only unique dates of one type and plain numeric signals are matched in bulk.
+    # Anything else keeps every bar, so _is_entry_bar reads it or raises.
+    _entry_symbols = {1: {}, -2: {}}
+    for _sym, _df in portfolio_data.items():
+        _bars = _df.index
+        if _sym not in signals or not len(_bars):
+            continue
+        _sig = signals[_sym]
+        _bulk = (_bars.dtype == _sig.index.dtype and _bars.is_unique and _sig.index.is_unique
+                 and isinstance(_sig.dtype, np.dtype) and _sig.dtype.kind in "biuf")
+        for _val, _by_date in _entry_symbols.items():
+            _fills = _bars
+            if _bulk:
+                _mask = _sig == _val if _edge_masks is None else _edge_masks[_sym][_val]
+                _on = _bars.isin(_mask.index[_mask])
+                if execution_time == "open":
+                    _on = np.r_[False, _on[:-1]]  # fills on the bar after the signal
+                _fills = _bars[_on]
+            for _d in _fills[_fills >= all_dates[0]]:
+                _by_date.setdefault(_d, set()).add(_sym)
+
     def _close_long_now(symbol, pos, exit_date, raw_exit_price, exit_reason):
         """Close a long position immediately, logging it exactly like the main
         exit path (helpers.instruments slippage/commission, R-multiple, MAE/MFE).
@@ -2091,10 +2114,11 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
 
         # --- SHORT ENTRY (signal = -2, not already in any position) ---
         _priority = _priority_cfg
+        _enter_today = _entry_symbols[-2].get(date, ())
         if _priority == "signal_date":
             def _short_sig_key(item):
                 sym, _df = item
-                if date not in _df.index:
+                if sym not in _enter_today:
                     return (1, "", sym)
                 sd = prev_trading_dates[sym].get(date) if execution_time == "open" else date
                 if _is_entry_bar(signals, _edge_masks, sym, sd, -2):
@@ -2117,7 +2141,7 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
         else:
             _short_items = sorted(portfolio_data.items(), key=lambda x: x[0])
         for symbol, df in _short_items:
-            if date not in df.index:
+            if symbol not in _enter_today:
                 continue
             if symbol in positions or symbol in short_positions:
                 if _cand_log_on:
@@ -2842,10 +2866,11 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                     del short_positions[symbol]
 
         # --- POSITION ENTRY LOGIC ---
+        _enter_today = _entry_symbols[1].get(date, ())
         if _priority == "signal_date":
             def _long_sig_key(item):
                 sym, _df = item
-                if date not in _df.index:
+                if sym not in _enter_today:
                     return (1, "", sym)
                 sd = prev_trading_dates[sym].get(date) if execution_time == "open" else date
                 if _is_entry_bar(signals, _edge_masks, sym, sd, 1):
@@ -2865,9 +2890,8 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
         else:
             _entry_items = sorted(portfolio_data.items(), key=lambda x: x[0])
         for symbol, df in _entry_items:
-            # <-- NEW CHECK: If the current date doesn't exist for this stock,
-            # we cannot possibly enter a position.
-            if date not in df.index:
+            # No bar on this date, or no entry signal that fills on it.
+            if symbol not in _enter_today:
                 continue
 
             # Mirror the short-entry guard: never open a long while a short is
