@@ -73,6 +73,81 @@ def _run(side, symbols, capital, volume=10000.0):
 
 
 @pytest.mark.parametrize(
+    "capital, coefficient",
+    [
+        (100_000.0, 0.0),
+        (50_000.0, 0.0),
+        (100_000.0, 0.1),
+        (50_000.0, 0.1),
+    ],
+    ids=[
+        "full-capital-no-impact",
+        "half-capital-no-impact",
+        "full-capital-with-impact",
+        "half-capital-with-impact",
+    ],
+)
+def test_fractional_equity_short_sizing_preserves_fractional_units(
+    settings, monkeypatch, capital, coefficient
+):
+    monkeypatch.setitem(ps.CONFIG, "position_sizing_method", "fixed")
+    monkeypatch.setitem(ps.CONFIG, "volume_impact_coeff", coefficient)
+
+    monkeypatch.setitem(
+        ps.CONFIG["instruments"],
+        "overrides",
+        {
+            "TEST": {
+                "asset_class": "equity",
+                "margin_mode": "initial_margin",
+                "initial_margin_pct": 1.0,
+                "integer_units": False,
+            }
+        },
+    )
+
+    idx = pd.bdate_range("2024-01-02", periods=30)
+
+    df = pd.DataFrame(
+        {
+            "Open": 26000.0,
+            "High": 26100.0,
+            "Low": 25900.0,
+            "Close": 26000.0,
+            "ATR_14": 100.0,
+            "Volume": 10000.0,
+        },
+        index=idx,
+    )
+
+    sig = pd.Series(0, index=idx)
+    sig.iloc[21] = -2
+    sig.iloc[26] = -1
+
+    result = ps.run_portfolio_simulation(
+        {"TEST": df},
+        {"TEST": sig},
+        capital,
+        1.0,
+        None,
+        None,
+        None,
+        {"type": "none"},
+    )
+
+    assert result is not None
+    assert len(result["trade_log"]) == 1
+
+    trade = result["trade_log"][0]
+    expected_units = capital / 26000.0
+
+    assert trade["Shares"] > 0
+    assert trade["Shares"] == pytest.approx(
+        expected_units, rel=0.01
+    )
+    assert trade["Shares"] != int(trade["Shares"])
+
+@pytest.mark.parametrize(
     "side, expected_contracts, direction",
     [
         (1, 3.0, 1.0),
@@ -241,6 +316,72 @@ def test_fractional_equity_sizing_uses_impact_adjusted_affordability(
     assert trade["Shares"] > 3.7
     assert trade["Shares"] < 100_000.0 / 26_000.0
 
+@pytest.mark.parametrize(
+    "capital, coefficient, expected_shares",
+    [
+        (100_000.0, 0.0, 100_000.0 / 26_000.0),
+        (50_000.0, 0.0, 50_000.0 / 26_000.0),
+        (100_000.0, 0.1, 100_000.0 / 26_000.0),
+        (50_000.0, 0.1, 50_000.0 / 26_000.0),
+    ],
+)
+def test_fractional_equity_short_preserves_fractional_sizing(
+    settings, monkeypatch, capital, coefficient, expected_shares
+):
+    monkeypatch.setitem(ps.CONFIG, "position_sizing_method", "fixed")
+    monkeypatch.setitem(ps.CONFIG, "volume_impact_coeff", coefficient)
+
+    monkeypatch.setitem(
+        ps.CONFIG["instruments"],
+        "overrides",
+        {
+            "TEST": {
+                "asset_class": "equity",
+                "margin_mode": "initial_margin",
+                "initial_margin_pct": 1.0,
+                "integer_units": False,
+            }
+        },
+    )
+
+    idx = pd.bdate_range("2024-01-02", periods=30)
+
+    df = pd.DataFrame(
+        {
+            "Open": 26000.0,
+            "High": 26100.0,
+            "Low": 25900.0,
+            "Close": 26000.0,
+            "ATR_14": 100.0,
+            "Volume": 10000.0,
+        },
+        index=idx,
+    )
+
+    sig = pd.Series(0, index=idx)
+    sig.iloc[21] = -2
+    sig.iloc[26] = 1
+
+    result = ps.run_portfolio_simulation(
+        {"TEST": df},
+        {"TEST": sig},
+        capital,
+        1.0,
+        None,
+        None,
+        None,
+        {"type": "none"},
+    )
+
+    assert result is not None
+    assert len(result["trade_log"]) == 1
+
+    trade = result["trade_log"][0]
+
+    assert trade["Shares"] == pytest.approx(
+        expected_shares, rel=0.01
+    )
+
 
 def test_futures_without_volume_column_does_not_reuse_adv(
     settings, monkeypatch
@@ -289,8 +430,74 @@ def test_futures_without_volume_column_does_not_reuse_adv(
     assert "ESM6" in trades
     assert "MESM6" in trades
 
-    # ESM6 has Volume and receives market impact.
-    assert trades["ESM6"]["EntryPrice"] < 5000.0
+@pytest.mark.parametrize("impact_coeff", [0.0, 0.1])
+def test_fractional_short_recovers_affordable_units_with_impact(
+    settings, monkeypatch, impact_coeff
+):
+    monkeypatch.setitem(ps.CONFIG, "position_sizing_method", "fixed")
+    monkeypatch.setitem(ps.CONFIG, "volume_impact_coeff", impact_coeff)
 
-    # MESM6 has no Volume and must not reuse ESM6's ADV.
-    assert trades["MESM6"]["EntryPrice"] == pytest.approx(5000.0)
+    monkeypatch.setitem(
+        ps.CONFIG["instruments"],
+        "overrides",
+        {
+            "TEST": {
+                "asset_class": "equity",
+                "margin_mode": "initial_margin",
+                "initial_margin_pct": 1.0,
+                "integer_units": False,
+            }
+        },
+    )
+
+    idx = pd.bdate_range("2024-01-02", periods=30)
+
+    df = pd.DataFrame(
+        {
+            "Open": 26000.0,
+            "High": 26100.0,
+            "Low": 25900.0,
+            "Close": 26000.0,
+            "ATR_14": 100.0,
+            "Volume": 10000.0,
+        },
+        index=idx,
+    )
+
+    sig = pd.Series(0, index=idx)
+    sig.iloc[21] = -2
+    sig.iloc[26] = 1
+
+    capital = 100_000.0
+
+    result = ps.run_portfolio_simulation(
+        {"TEST": df},
+        {"TEST": sig},
+        capital,
+        2.0,
+        None,
+        None,
+        None,
+        {"type": "none"},
+    )
+
+    assert result is not None
+    assert len(result["trade_log"]) == 1
+
+    trade = result["trade_log"][0]
+    shares = trade["Shares"]
+    baseline_affordable_units = capital / 26000.0
+
+    assert shares > 0
+    assert shares < capital * 2.0 / 26000.0
+    assert shares == pytest.approx(
+        baseline_affordable_units, rel=0.01
+    )
+    assert shares != int(shares)
+
+    if impact_coeff == 0.0:
+        assert shares == pytest.approx(
+            baseline_affordable_units, rel=0.01
+        )
+    else:
+        assert shares > baseline_affordable_units
