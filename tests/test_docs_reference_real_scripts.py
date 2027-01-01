@@ -80,8 +80,8 @@ def test_the_check_would_actually_catch_a_missing_script(tmp_path):
     assert SCRIPT_REF.findall("import main.py") == []
     # A script under a nested `scripts/` dir is checked at its real path, not
     # truncated to a root-level `scripts/…` path that does not exist (#544).
-    assert SCRIPT_REF.findall("python3 .github/scripts/discord_release_body.py") == \
-        [".github/scripts/discord_release_body.py"]
+    assert SCRIPT_REF.findall("python3 .github/scripts/example_tool.py") == \
+        [".github/scripts/example_tool.py"]
     assert SCRIPT_REF.findall("see `pkg/sub/scripts/a.py`") == ["pkg/sub/scripts/a.py"]
     # Capturing the leading components must not turn `./scripts/x.py` into a
     # path that can never match `git ls-files`.
