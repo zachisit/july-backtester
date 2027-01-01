@@ -82,8 +82,8 @@ def _paginate(url: str, params: dict) -> list[dict]:
         resp.raise_for_status()
         data = resp.json()
         if data.get("status") == "ERROR":
-            logger.warning("Polygon futures API error: %s", data.get("error"))
-            break
+            logger.warning("Polygon futures API error on page %d: %s", pages, data.get("error"))
+            return []  # Earlier pages alone would look like a complete price history.
         rows.extend(data.get("results", []) or [])
         next_url = data.get("next_url")
         # GOTCHA: next_url drops the apiKey — must re-attach on every cursor follow.

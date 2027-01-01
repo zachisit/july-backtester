@@ -35,6 +35,9 @@ POLYGON_API_KEY=your_key_here
 DATABENTO_API_KEY=your_key_here   # only if you use data_provider = "databento" (see Databento below)
 ```
 
+If Polygon reports an error on any page of a futures download, the reader
+logs the failed page and discards the incomplete history for that contract.
+
 ### Keeping your own strategies out of this repo
 
 Strategies you don't want in this public repo load from two places, and you can use both. Full guide: [docs/external_strategies.md](docs/external_strategies.md).
