@@ -2470,67 +2470,153 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                     # A short sale fills lower. Stops stay anchored to the raw
                     # signal/fill price, so impact increases actual stop risk.
 
-                    # Free-margin clamp. The old branch applied this up front via
-                    # `alloc = min(total_equity * allocation_pct, _free)`; the
-                    # sizing methods do not all target a notional, so it is a
-                    # clamp here instead. Without it an over-large size falls to
-                    # the affordability check below and the trade is SKIPPED
-                    # rather than reduced, which is a different outcome.
-                    _s_per_contract_margin = _inst.margin_required(inst_se, 1, _s_entry_fill)
-                    if _s_per_contract_margin > 0:
-                        _s_max_by_margin = _free / _s_per_contract_margin
-                        if _s_max_by_margin < shares:
-                            _sizing_diag.record("clamped_by_cash", symbol)
-                        if _s_max_by_margin <= 0:
-                            _cand(symbol, "short", sig_date, False, "cash")
-                            continue
-                        shares = min(shares, _s_max_by_margin)
-                    shares = _inst.round_units(inst_se, shares)
-                    if shares < 1:
-                        _cand(symbol, "short", sig_date, False, "zero_size")
-                        continue
-                    # Registered for later entries' gates from the FINAL count
-                    # (#317), as the long path does.
-                    _s_margin = _inst.margin_required(inst_se, shares, _s_entry_fill)
-                    commission = _inst.commission(inst_se, shares)
-                    if _s_margin + commission > cash - reserved_margin - _late_held("F"):
-                        _sizing_diag.record("clamped_by_cash", symbol)
-                        # Shrink to the largest count whose margin + commission
-                        # fit -- the same step as the long's affordability
-                        # check -- rather than skip.
-                        # The clamp above sizes to free margin with no room for
-                        # commission, so once the non-fixed methods could reach
-                        # it every margin-bound short was dropped whenever
-                        # commission > 0 (vol_parity, $2.50/contract: LONG 1800,
-                        # SHORT none; adversarial QA round 3 on #392).
-                        _s_per = (_inst.margin_required(inst_se, 1, _s_entry_fill)
-                                  + _inst.commission(inst_se, 1))
-                        shares = (_inst.round_units(
-                            inst_se, (cash - reserved_margin - _late_held("F")) / _s_per)
-                            if _s_per > 0 else 0.0)
-                        _s_margin = _inst.margin_required(inst_se, shares, _s_entry_fill)
-                        commission = _inst.commission(inst_se, shares)
-                        # Float overshoot of floor(free/per): one fewer, as the
-                        # long does, rather than skip.
-                        if _s_margin + commission > cash - reserved_margin - _late_held("F") and shares >= 1:
-                            shares -= 1
-                            _s_margin = _inst.margin_required(inst_se, shares, _s_entry_fill)
-                            commission = _inst.commission(inst_se, shares)
-                        if shares < 1 or _s_margin + commission > cash - reserved_margin - _late_held("F"):
-                            _cand(symbol, "short", sig_date, False, "cash")
-                            continue
+                    # Free-margin and commission clamp, followed by
+                    # impact-aware futures short sizing. Keep the requested
+                    # count after the ADV cap so the final cash diagnostic is
+                    # recorded exactly once and only when cash reduced it.
+                    _s_requested_shares = int(_inst.round_units(inst_se, shares))
+                    _s_free = cash - reserved_margin - _late_held("F")
+                    _s_base_fill = _s_entry_fill
+                    _s_impact_coeff = CONFIG.get('volume_impact_coeff', 0.0)
+                    # Resolve ADV independently for this symbol. In particular,
+                    # a symbol without Volume must not inherit another symbol's
+                    # ADV from a previous iteration.
+                    _s_adv = (
+                        _daily_adv(df_se['Volume'], date, symbol)
+                        if 'Volume' in df_se.columns else np.nan
+                    )
+
+                    # Start with the largest pre-impact count whose margin and
+                    # commission fit. The impact-aware pass below can then
+                    # reduce it or recover contracts at their own impacted fill.
+                    _s_per = (
+                        _inst.margin_required(inst_se, 1, _s_base_fill)
+                        + _inst.commission(inst_se, 1)
+                    )
+                    if _s_per > 0:
+                        shares = min(
+                            _s_requested_shares,
+                            int(_inst.round_units(inst_se, _s_free / _s_per)),
+                        )
+                    else:
+                        shares = _s_requested_shares
+                    shares = int(_inst.round_units(inst_se, shares))
+
                     _s_entry_impact_bps = 0.0
                     _s_impact_add = 0.0
-                    _s_impact_coeff = CONFIG.get('volume_impact_coeff', 0.0)
-                    if _s_impact_coeff > 0 and 'Volume' in df_se.columns:
-                        _s_adv = _daily_adv(df_se['Volume'], date, symbol)
-                        if pd.notna(_s_adv) and _s_adv > 0:
-                            _s_impact_add = _s_impact_coeff * np.sqrt(shares / _s_adv)
-                            _s_entry_fill *= 1 - _s_impact_add
-                            _s_entry_impact_bps = round(_s_impact_add * 10000, 1)
+                    _s_margin = 0.0
+                    commission = 0.0
+
+                    if (_s_impact_coeff > 0
+                            and pd.notna(_s_adv)
+                            and _s_adv > 0):
+                        # First reduce the starting count until it is affordable
+                        # at its own impacted fill. A zero starting count is
+                        # valid here: the recovery loop below must still test
+                        # whether one contract fits at its lower impacted fill.
+                        while shares >= 1:
+                            _candidate_impact = (
+                                _s_impact_coeff * np.sqrt(shares / _s_adv)
+                            )
+                            _candidate_fill = (
+                                _s_base_fill * (1 - _candidate_impact)
+                            )
+                            _candidate_margin = _inst.margin_required(
+                                inst_se, shares, _candidate_fill
+                            )
+                            _candidate_commission = _inst.commission(
+                                inst_se, shares
+                            )
+                            if (np.isfinite(_candidate_fill)
+                                    and _candidate_fill > 0
+                                    and _candidate_margin + _candidate_commission
+                                    <= _s_free):
+                                break
+                            shares -= 1
+
+                        if shares >= 1:
+                            _s_impact_add = (
+                                _s_impact_coeff * np.sqrt(shares / _s_adv)
+                            )
+                            _s_entry_fill = (
+                                _s_base_fill * (1 - _s_impact_add)
+                            )
+                            _s_margin = _inst.margin_required(
+                                inst_se, shares, _s_entry_fill
+                            )
+                            commission = _inst.commission(inst_se, shares)
+                        else:
+                            # Zero contracts is the baseline for checking
+                            # whether the first impacted contract is affordable.
+                            shares = 0
+                            _s_entry_fill = _s_base_fill
+                            _s_margin = 0.0
+                            commission = 0.0
+
+                        # Recover contracts that fit at their own impacted fill.
+                        # Requiring strictly increasing margin prevents extreme
+                        # impact from making pathological oversized counts appear
+                        # affordable merely because their fill collapses.
+                        while shares < _s_requested_shares:
+                            _next_shares = shares + 1
+                            _next_impact = (
+                                _s_impact_coeff * np.sqrt(_next_shares / _s_adv)
+                            )
+                            _next_fill = _s_base_fill * (1 - _next_impact)
+                            if (not np.isfinite(_next_fill)
+                                    or _next_fill <= 0):
+                                break
+                            _next_margin = _inst.margin_required(
+                                inst_se, _next_shares, _next_fill
+                            )
+                            _next_commission = _inst.commission(
+                                inst_se, _next_shares
+                            )
+                            if _next_margin <= _s_margin:
+                                break
+                            if _next_margin + _next_commission > _s_free:
+                                break
+                            shares = _next_shares
+                            _s_entry_fill = _next_fill
+                            _s_margin = _next_margin
+                            commission = _next_commission
+                            _s_impact_add = _next_impact
+
+                        if shares >= 1:
+                            _s_entry_impact_bps = round(
+                                _s_impact_add * 10000, 1
+                            )
+                        else:
+                            _s_entry_fill = _s_base_fill
+                    else:
+                        if shares >= 1:
+                            _s_margin = _inst.margin_required(
+                                inst_se, shares, _s_base_fill
+                            )
+                            commission = _inst.commission(inst_se, shares)
+
+                    # One diagnostic for the final outcome, not one per clamp
+                    # or decrement. The requested count is already ADV-limited.
+                    if shares < _s_requested_shares:
+                        _sizing_diag.record("clamped_by_cash", symbol)
+
+                    if shares < 1:
+                        _cand(symbol, "short", sig_date, False, "cash")
+                        continue
                     if not np.isfinite(_s_entry_fill) or _s_entry_fill <= 0:
                         continue
-                    _s_margin = _inst.margin_required(inst_se, shares, _s_entry_fill)
+                    # Register margin from the FINAL count and impacted fill
+                    # for later entries' buying-power gates (#317).
+                    _s_margin = _inst.margin_required(
+                        inst_se, shares, _s_entry_fill
+                    )
+                    commission = _inst.commission(inst_se, shares)
+                    if _s_margin + commission > _s_free:
+                        # Defensive final guard for unusual instrument overrides.
+                        if shares >= _s_requested_shares:
+                            _sizing_diag.record("clamped_by_cash", symbol)
+                        _cand(symbol, "short", sig_date, False, "cash")
+                        continue
 
                     _fs_new_risk = _fs_risk(shares)
                     if not check_portfolio_heat({**positions, **short_positions, **_late_heat},
@@ -3325,7 +3411,24 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                             if not _cash_cut:
                                 _sizing_diag.record("clamped_by_cash", symbol)
                                 _cash_cut = True
-                            shares -= 1
+                            if inst.integer_units:
+                                shares -= 1
+                            else:
+                                # Fractional-unit instruments must not lose a
+                                # full unit when only a small fractional
+                                # reduction is needed. Recompute the affordable
+                                # count at this pass's impacted price; next loop
+                                # pass recalculates impact for that count.
+                                _fit = _free / (
+                                    _inst.margin_required(
+                                        inst, 1, _impacted_price
+                                    )
+                                    + _inst.commission(inst, 1)
+                                )
+                                shares = min(
+                                    np.nextafter(shares, 0.0),
+                                    max(shares - 1, _fit),
+                                )
                         else:
                             entry_impact_bps = 0.0
                     can_afford = shares >= 1 and (_margin + commission_cost) <= _free

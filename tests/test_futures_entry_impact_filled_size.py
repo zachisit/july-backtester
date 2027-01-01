@@ -1,4 +1,5 @@
-"""Regression tests for futures entry impact after margin-based sizing."""
+
+"""Regression tests for entry market impact and affordable position sizing."""
 
 import numpy as np
 import pandas as pd
@@ -35,6 +36,42 @@ def settings(monkeypatch):
         monkeypatch.setitem(ps.CONFIG, key, value)
 
 
+def _make_frame(volume=10000.0):
+    idx = pd.bdate_range("2024-01-02", periods=30)
+
+    data = {
+        "Open": 5000.0,
+        "High": 5001.0,
+        "Low": 4999.0,
+        "Close": 5000.0,
+        "ATR_14": 1.0,
+    }
+
+    if volume is not None:
+        data["Volume"] = volume
+
+    return pd.DataFrame(data, index=idx)
+
+
+def _run(side, symbols, capital, volume=10000.0):
+    df = _make_frame(volume)
+
+    sig = pd.Series(0, index=df.index)
+    sig.iloc[21] = side
+    sig.iloc[26] = -1
+
+    return ps.run_portfolio_simulation(
+        {s: df for s in symbols},
+        {s: sig for s in symbols},
+        capital,
+        1.0,
+        None,
+        None,
+        None,
+        {"type": "none"},
+    )
+
+
 @pytest.mark.parametrize(
     "side, expected_contracts, direction",
     [
@@ -46,18 +83,8 @@ def settings(monkeypatch):
 def test_futures_entry_impact_uses_margin_filled_contracts(
     settings, side, expected_contracts, direction
 ):
-    idx = pd.bdate_range("2024-01-02", periods=30)
-
-    df = pd.DataFrame({
-        "Open": 5000.0,
-        "High": 5001.0,
-        "Low": 4999.0,
-        "Close": 5000.0,
-        "ATR_14": 1.0,
-        "Volume": 10000.0,
-    }, index=idx)
-
-    sig = pd.Series(0, index=idx)
+    df = _make_frame()
+    sig = pd.Series(0, index=df.index)
     sig.iloc[21] = side
     sig.iloc[26] = -1
 
@@ -81,25 +108,62 @@ def test_futures_entry_impact_uses_margin_filled_contracts(
     assert trade["Shares"] == expected_contracts
     assert trade["EntryPrice"] == pytest.approx(expected_entry)
 
-def _run(side, symbols, capital):
-    idx = pd.bdate_range("2024-01-02", periods=30)
-    df = pd.DataFrame({
-        "Open": 5000.0, "High": 5001.0, "Low": 4999.0,
-        "Close": 5000.0, "Volume": 10000.0,
-    }, index=idx)
-    sig = pd.Series(0, index=idx)
-    sig.iloc[21], sig.iloc[26] = side, -1
-    return ps.run_portfolio_simulation(
-        {s: df for s in symbols}, {s: sig for s in symbols},
-        capital, 1.0, None, None, None, {"type": "none"}
-    )
-
 
 def test_impact_that_costs_a_contract_is_reported(settings, monkeypatch):
     monkeypatch.setitem(ps.CONFIG, "fixed_contracts_per_trade", 4)
+
     result = _run(1, ["ESM6"], 100_000.0)
+
     assert result["trade_log"][0]["Shares"] == 3.0
     assert result["sizing_diagnostics"] == {"clamped_by_cash": 1}
+
+
+@pytest.mark.parametrize(
+    "capital, wanted, commission, coefficient, expected_contracts, expected_price",
+    [
+        (99_900.0, 4, 0.0, 0.1, 4, 4990.00),
+        (24_999.0, 1, 0.0, 0.1, 1, 4995.00),
+        (100_000.0, 100, 2.50, 0.1, 4, 4990.00),
+        (100_000.0, 395, 0.0, 5.0, 4, 4500.00),
+        (7_500_000.0, 395, 0.0, 5.0, 300, 669.87),
+    ],
+    ids=[
+        "recover-four-contracts",
+        "recover-single-contract",
+        "commission-included",
+        "high-impact-small-capital",
+        "high-impact-large-capital",
+    ],
+)
+def test_short_sizing_recovers_contracts_at_own_impacted_fill(
+    settings,
+    monkeypatch,
+    capital,
+    wanted,
+    commission,
+    coefficient,
+    expected_contracts,
+    expected_price,
+):
+    monkeypatch.setitem(ps.CONFIG, "fixed_contracts_per_trade", wanted)
+    monkeypatch.setitem(ps.CONFIG, "volume_impact_coeff", coefficient)
+    monkeypatch.setitem(
+        ps.CONFIG["instruments"],
+        "futures_commission_per_contract",
+        commission,
+    )
+
+    result = _run(-2, ["ESM6"], capital)
+
+    assert result is not None
+    assert len(result["trade_log"]) == 1
+
+    trade = result["trade_log"][0]
+
+    assert trade["Shares"] == expected_contracts
+    assert trade["EntryPrice"] == pytest.approx(
+        expected_price, abs=0.02
+    )
 
 
 @pytest.mark.parametrize(
@@ -110,7 +174,123 @@ def test_next_entry_sees_the_margin_of_the_impacted_fill(
     settings, monkeypatch, side, capital, expected
 ):
     monkeypatch.setitem(ps.CONFIG, "volume_impact_coeff", 5.0)
+
     result = _run(side, ["ESM6", "MESM6"], capital)
-    assert {t["Symbol"]: t["Shares"] for t in result["trade_log"]} == {
-        "ESM6": 1.0, "MESM6": expected
+
+    assert {
+        t["Symbol"]: t["Shares"] for t in result["trade_log"]
+    } == {
+        "ESM6": 1.0,
+        "MESM6": expected,
     }
+
+
+def test_fractional_equity_sizing_uses_impact_adjusted_affordability(
+    settings, monkeypatch
+):
+    monkeypatch.setitem(ps.CONFIG, "position_sizing_method", "fixed")
+    monkeypatch.setitem(ps.CONFIG, "volume_impact_coeff", 0.1)
+
+    monkeypatch.setitem(
+        ps.CONFIG["instruments"],
+        "overrides",
+        {
+            "TEST": {
+                "asset_class": "equity",
+                "margin_mode": "initial_margin",
+                "initial_margin_pct": 1.0,
+                "integer_units": False,
+            }
+        },
+    )
+
+    idx = pd.bdate_range("2024-01-02", periods=30)
+
+    df = pd.DataFrame(
+        {
+            "Open": 26000.0,
+            "High": 26100.0,
+            "Low": 25900.0,
+            "Close": 26000.0,
+            "ATR_14": 100.0,
+            "Volume": 100.0,
+        },
+        index=idx,
+    )
+
+    sig = pd.Series(0, index=idx)
+    sig.iloc[21] = 1
+    sig.iloc[26] = -1
+
+    result = ps.run_portfolio_simulation(
+        {"TEST": df},
+        {"TEST": sig},
+        100_000.0,
+        1.0,
+        None,
+        None,
+        None,
+        {"type": "none"},
+    )
+
+    assert result is not None
+    assert len(result["trade_log"]) == 1
+
+    trade = result["trade_log"][0]
+
+    assert trade["Shares"] > 3.7
+    assert trade["Shares"] < 100_000.0 / 26_000.0
+
+
+def test_futures_without_volume_column_does_not_reuse_adv(
+    settings, monkeypatch
+):
+    monkeypatch.setitem(ps.CONFIG, "fixed_contracts_per_trade", 1)
+    monkeypatch.setitem(ps.CONFIG, "volume_impact_coeff", 0.1)
+
+    idx = pd.bdate_range("2024-01-02", periods=30)
+
+    first_df = _make_frame(volume=10000.0)
+    second_df = _make_frame(volume=None)
+
+    first_sig = pd.Series(0, index=idx)
+    second_sig = pd.Series(0, index=idx)
+
+    first_sig.iloc[21] = -2
+    second_sig.iloc[21] = -2
+
+    first_sig.iloc[26] = -1
+    second_sig.iloc[26] = -1
+
+    result = ps.run_portfolio_simulation(
+        {
+            "ESM6": first_df,
+            "MESM6": second_df,
+        },
+        {
+            "ESM6": first_sig,
+            "MESM6": second_sig,
+        },
+        100_000.0,
+        1.0,
+        None,
+        None,
+        None,
+        {"type": "none"},
+    )
+
+    assert result is not None
+
+    trades = {
+        trade["Symbol"]: trade
+        for trade in result["trade_log"]
+    }
+
+    assert "ESM6" in trades
+    assert "MESM6" in trades
+
+    # ESM6 has Volume and receives market impact.
+    assert trades["ESM6"]["EntryPrice"] < 5000.0
+
+    # MESM6 has no Volume and must not reuse ESM6's ADV.
+    assert trades["MESM6"]["EntryPrice"] == pytest.approx(5000.0)
