@@ -82,6 +82,19 @@ class TestV3Tearsheet:
         generate_tearsheet_v3(rd, out)
         assert os.path.getsize(out) > 10_000
 
+    def test_oos_split_is_labelled_as_backtest_not_live(self, tmp_path):
+        # The shaded part after the walk-forward split is backtest data (#684).
+        from trade_analyzer._pdf_v3 import generate_tearsheet_v3
+        pypdf = pytest.importorskip("pypdf")
+        rd = _report_data(_make_trades())
+        rd["wfa_split_date"] = "2020-06-01"
+        out = str(tmp_path / "v3_oos_label.pdf")
+        generate_tearsheet_v3(rd, out)
+        page2 = pypdf.PdfReader(out).pages[1].extract_text()
+        assert "In-Sample vs Out-of-Sample" in page2
+        assert "OOS (backtest)" in page2
+        assert "Live" not in page2
+
     def test_empty_trades_does_not_crash(self, tmp_path):
         from trade_analyzer._pdf_v3 import generate_tearsheet_v3
         rd = {
