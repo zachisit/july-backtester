@@ -175,6 +175,8 @@ Both failures are **silent**: `gh` exits 0 and prints a URL. Nothing tells you t
 
 **Caching:** `helpers/caching.py` stores Parquet files in `data_cache/` keyed by `{symbol}_{start}_{end}_{timeframe}_{multiplier}.parquet`. Polygon files end in `_tr` (`price_adjustment: "total_return"`) or `_raw` before `.parquet` (#558). TTL is 24h. Delete the folder to force a fresh fetch.
 
+**`price_adjustment` values (#303):** only `"total_return"` and `"none"` are valid. `validate_price_adjustment` stops the run at startup on anything else, and `polygon_service._wants_adjusted` raises rather than fall back to as-traded bars. Both use `corporate_actions.require_known_convention`.
+
 **API key resolution order** (in `helpers/aws_utils.py`): environment variable → `.env` file. No AWS Secrets Manager.
 
 **Data fetcher signature:** `fetcher(symbol, start_date, end_date, config) -> pd.DataFrame | None`. Columns must be `Open, High, Low, Close, Volume` with a `Datetime` index.

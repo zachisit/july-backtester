@@ -13,6 +13,9 @@ validate_config(config: dict) -> list[str]
 validate_stop_loss_configs(config: dict) -> list[str]
     Errors (not warnings) for stop_loss_configs the engine cannot run.
 
+validate_price_adjustment(config: dict) -> list[str]
+    Errors for a price_adjustment value no data service understands.
+
 validate_intraday_config(config: dict) -> list[str]
 validate_comparison_tickers(config: dict) -> list[str]
     Additional structural validators.
@@ -462,6 +465,24 @@ def config_flag(config: dict | None, key: str) -> bool:
         return bool(value)
     raise ValueError(f"config '{key}' must be True or False, got {value!r} "
                      f"({type(value).__name__})")
+
+
+def validate_price_adjustment(config: dict) -> list[str]:
+    """Errors for a ``price_adjustment`` that is not a known convention (#303).
+
+    The data services compare it with ``== "total_return"``, so a typo used to
+    fall through to as-traded prices without a word.
+    """
+    value = config.get("price_adjustment")
+    if value is None:
+        return []
+    from helpers.corporate_actions import require_known_convention
+    try:
+        require_known_convention(value)
+    except ValueError as exc:
+        logger.error(str(exc))
+        return [str(exc)]
+    return []
 
 
 def validate_boolean_flags(config: dict) -> list[str]:

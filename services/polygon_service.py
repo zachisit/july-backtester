@@ -12,6 +12,7 @@ from urllib3.util import Retry
 from datetime import datetime, timedelta
 from dotenv import load_dotenv
 from helpers.caching import get_cached_data, set_cached_data
+from helpers.corporate_actions import ADJUSTED_TO_TODAY, require_known_convention
 from helpers.redaction import install_urllib3_redaction, redact_api_key
 from helpers.ticker_normalizer import normalize_ticker
 
@@ -26,6 +27,17 @@ _BACKOFF_FACTOR = 1.0                  # sleeps 0, 2, 4, 8... s between retries 
 _DEFAULT_MAX_RETRIES = 5
 _mounted_retries = None
 
+
+def _wants_adjusted(config: dict, is_index: bool) -> bool:
+    """Whether to ask Polygon for adjusted bars.
+
+    An unrecognised ``price_adjustment`` raises instead of silently requesting
+    as-traded prices (#303). A missing key keeps requesting as-traded prices.
+    """
+    value = config.get("price_adjustment")
+    if value is None:
+        return False
+    return (not is_index) and require_known_convention(value) == ADJUSTED_TO_TODAY
 
 def _mount_retry_adapter(max_retries=_DEFAULT_MAX_RETRIES):
     """Mount a retrying adapter on SESSION (429/5xx, honours Retry-After). Idempotent per value."""
@@ -62,7 +74,7 @@ def get_previous_close_data(symbol, config):
 
     is_index = symbol.upper().startswith("I:")
     # Use "total_return" setting from config to determine 'adjusted' flag
-    is_adjusted = "false" if is_index else ("true" if config.get("price_adjustment") == "total_return" else "false")
+    is_adjusted = "true" if _wants_adjusted(config, is_index) else "false"
     
     url = f"{_BASE_URL}/v2/aggs/ticker/{symbol}/prev"
     params = {"apiKey": api_key, "adjusted": is_adjusted}
@@ -122,7 +134,7 @@ def get_price_data(symbol, start_date, end_date, config):
     # --- END: New Dynamic Timeframe Logic ---
 
     is_index = polygon_symbol.upper().startswith("I:")
-    _adjusted = (not is_index) and config.get("price_adjustment") == "total_return"
+    _adjusted = _wants_adjusted(config, is_index)
 
     basis = "tr" if _adjusted else "raw"  # adjusted and as-traded bars never share a file
     cached_df = get_cached_data(polygon_symbol, start_date, end_date, timespan, multiplier, basis)
@@ -134,7 +146,7 @@ def get_price_data(symbol, start_date, end_date, config):
         return cached_df
     _fetch_epoch = _time.time()
 
-    is_adjusted = "false" if is_index else ("true" if config.get("price_adjustment") == "total_return" else "false")
+    is_adjusted = "true" if _wants_adjusted(config, is_index) else "false"
 
     # The URL is now built dynamically using the timespan and multiplier.
     next_url = f"{_BASE_URL}/v2/aggs/ticker/{polygon_symbol}/range/{multiplier}/{timespan}/{start_date}/{end_date}"
@@ -220,7 +232,7 @@ def get_last_n_bars(symbol, n_bars, config):
     start_date = (datetime.utcnow() - timedelta(days=n_bars + 20)).strftime('%Y-%m-%d')
 
     is_index = symbol.upper().startswith("I:")
-    is_adjusted = "false" if is_index else ("true" if config.get("price_adjustment") == "total_return" else "false")
+    is_adjusted = "true" if _wants_adjusted(config, is_index) else "false"
 
     url = f"{_BASE_URL}/v2/aggs/ticker/{symbol}/range/1/day/{start_date}/{end_date}"
     params = {
