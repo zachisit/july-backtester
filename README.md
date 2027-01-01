@@ -639,8 +639,10 @@ Pass any of these to override `config.py` for a single run:
 
 **Escape hatch — any config key not covered above**
 ```
---set KEY=VALUE           Auto-cast to int/float/bool/str. Repeatable.
+--set KEY=VALUE           Auto-cast to int/float/bool/none/JSON list or object/str. Repeatable.
   e.g.  --set rolling_sharpe_window=252 --set htb_rate_annual=0.15
+        --set wfa_folds=none --set 'time_stop={"sessions": 3, "mode": "close"}'
+        A value of the wrong type for a list, object or number key stops the run.
 ```
 
 ### Guided help
