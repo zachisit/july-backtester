@@ -249,7 +249,7 @@ python report.py --all output/runs/<run_id>
 
 Funded baskets need total-return prices, because the cash sleeve's yield
 arrives as distributions. Use `yahoo`, `norgate`, or parquet/CSV files you have
-adjusted yourself. The default `polygon` provider is refused for these runs:
+adjusted yourself. The `polygon` provider is refused for these runs:
 its `adjusted=true` prices are split-only. Polygon's `I:VIX` history also
 starts in 2023.
 

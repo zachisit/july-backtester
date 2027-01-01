@@ -1,6 +1,7 @@
 """The backtester has no default data provider; each user picks one (#833)."""
 import ast
 import os
+import subprocess
 import sys
 from pathlib import Path
 from unittest.mock import patch
@@ -18,9 +19,21 @@ ROOT = Path(__file__).resolve().parent.parent
 NO_KEYS = {"POLYGON_API_KEY": "", "DATABENTO_API_KEY": ""}
 
 
-def test_shipped_config_names_no_provider():
-    """Read from the file: another test may have changed CONFIG in memory."""
-    tree = ast.parse((ROOT / "config.py").read_text(encoding="utf-8"))
+@pytest.fixture
+def shipped_config():
+    """The committed config.py: the working copy usually has the user's own provider in it."""
+    try:
+        result = subprocess.run(["git", "show", "HEAD:config.py"], cwd=ROOT, capture_output=True,
+                                text=True, encoding="utf-8", errors="replace", timeout=30)
+    except OSError:
+        pytest.skip("git is not installed")
+    if result.returncode:
+        pytest.skip(f"no committed config.py to read: {result.stderr.strip()}")
+    return result.stdout
+
+
+def test_shipped_config_names_no_provider(shipped_config):
+    tree = ast.parse(shipped_config)
     values = [ast.literal_eval(v) for d in ast.walk(tree) if isinstance(d, ast.Dict)
               for k, v in zip(d.keys, d.values)
               if isinstance(k, ast.Constant) and k.value == "data_provider"]
@@ -97,10 +110,10 @@ def test_wizard_asks_again_when_no_provider_is_typed(capsys):
     assert "Please enter one of: yahoo" in capsys.readouterr().out
 
 
-def test_wizard_fills_in_the_empty_provider(tmp_path):
+def test_wizard_fills_in_the_empty_provider(tmp_path, shipped_config):
     from helpers.init_wizard import _patch_existing_config
     path = tmp_path / "config.py"
-    path.write_text((ROOT / "config.py").read_text(encoding="utf-8"), encoding="utf-8")
+    path.write_text(shipped_config, encoding="utf-8")
     text, changes = _patch_existing_config(path, "yahoo", 100000.0, "2020-01-01", "single", ["SPY"])
     assert '"data_provider": "yahoo"' in text
     assert any(c.startswith("data_provider") for c in changes)

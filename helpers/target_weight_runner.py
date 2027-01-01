@@ -127,7 +127,7 @@ def price_basis(config: dict) -> tuple[str, str]:
         return PRICE_ONLY, ("Polygon adjusted=true prices are split-adjusted only; dividends are not "
                             "included, so distributions are excluded from NAV")
     if not provider:
-        return AS_SUPPLIED, "no data_provider is recorded, so the price basis is unknown"
+        return AS_SUPPLIED, "of unknown basis (no data_provider is recorded)"
     return AS_SUPPLIED, (f"prices as supplied by the {provider} files; the engine cannot verify whether "
                          f"they are total-return adjusted (distributions are included only if they are)")
 
