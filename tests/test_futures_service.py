@@ -148,6 +148,75 @@ def test_calendar_end_returns_final_day_bars(monkeypatch, timeframe, resolution,
     assert result["Close"].tolist() == [105]
 
 
+# (window_start, session_end_date, settlement). 11-26 is Thanksgiving.
+_SESSIONS = [
+    ("2026-11-25", "2026-11-27", 1), ("2026-11-29", "2026-11-30", 2),
+    ("2026-12-03", "2026-12-04", 3), ("2026-12-06", "2026-12-07", 7231.25),
+    ("2026-12-07", "2026-12-08", 5), ("2026-12-08", "2026-12-09", 6),
+    ("2026-12-09", "2026-12-10", 7053),
+]
+
+
+@pytest.fixture
+def session_api(monkeypatch):
+    """Polygon's 1session rows, newest first, honouring the request's bounds."""
+    monkeypatch.setenv("POLYGON_API_KEY", "k")
+
+    def ns(bound):
+        return int(bound) if bound.isdigit() else _ns(bound)
+
+    def get(url, *, params):
+        rows = [{"window_start": _ns(opened), "session_end_date": traded,
+                 "close": 0.5, "settlement_price": settled}
+                for opened, traded, settled in reversed(_SESSIONS)]
+        rows = [r for r in rows if r["window_start"] >= ns(params["window_start.gte"])]
+        if "window_start.lt" in params:
+            rows = [r for r in rows if r["window_start"] < ns(params["window_start.lt"])]
+        if "window_start.lte" in params:
+            rows = [r for r in rows if r["window_start"] <= ns(params["window_start.lte"])]
+        return _resp(rows)
+
+    monkeypatch.setattr(fs.requests, "get", get)
+
+
+class TestSessionTradeDates:
+    """#617: a daily bar was dated by the day its session opened."""
+
+    @pytest.mark.parametrize("start, end, expected", [
+        ("2026-12-07", "2026-12-09", ["2026-12-07", "2026-12-08", "2026-12-09"]),
+        ("2026-12-7", _ns("2026-12-09"), ["2026-12-07", "2026-12-08", "2026-12-09"]),
+        (_ns("2026-12-07"), "2026-12-07", ["2026-12-07"]),
+        ("2026-11-27", "2026-11-29", ["2026-11-27"]),       # opened two days earlier
+        ("2026-12-09", None, ["2026-12-09", "2026-12-10"]),
+        ("2026-12-05", "2026-12-06", None),                 # weekend: no session settles
+    ])
+    def test_bounds_and_index_use_the_trade_date(self, session_api, start, end, expected):
+        df = fs.get_price_data("ESZ6", start, end, _CFG)
+        if expected is None:
+            assert df is None
+            return
+        assert [str(d.date()) for d in df.index] == expected
+        settled = {traded: price for _, traded, price in _SESSIONS}
+        assert df["Close"].tolist() == [settled[d] for d in expected]
+
+    def test_row_without_a_trade_date_keeps_window_start(self, monkeypatch, caplog):
+        monkeypatch.setenv("POLYGON_API_KEY", "k")
+        rows = [{"window_start": _ns("2026-12-08"), "session_end_date": "2026-12-09", "close": 2},
+                {"window_start": _ns("2026-12-07"), "session_end_date": None, "close": 1}]
+        monkeypatch.setattr(fs.requests, "get", lambda *a, **k: _resp(rows))
+        df = fs.get_price_data("ESZ6", "2026-12-01", "2026-12-09", _CFG)
+        assert [str(d.date()) for d in df.index] == ["2026-12-07", "2026-12-09"]
+        assert "1 futures session bar(s) have no session_end_date" in caplog.text
+
+    def test_intraday_bars_keep_window_start(self, monkeypatch):
+        monkeypatch.setenv("POLYGON_API_KEY", "k")
+        rows = [{"window_start": _ns("2026-12-06 23:00"), "session_end_date": "2026-12-07", "close": 1}]
+        with patch.object(fs.requests, "get", return_value=_resp(rows)) as get:
+            df = fs.get_price_data("ESZ6", "2026-12-06", "2026-12-06", {"timeframe": "H"})
+        assert get.call_args.kwargs["params"]["window_start.gte"] == "2026-12-06"
+        assert df.index.tolist() == [pd.Timestamp("2026-12-06 23:00", tz="UTC")]
+
+
 class TestParsing:
     def test_nanosecond_epoch_and_settlement_price(self, monkeypatch):
         monkeypatch.setenv("POLYGON_API_KEY", "k")

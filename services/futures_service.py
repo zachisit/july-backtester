@@ -9,6 +9,8 @@ current Polygon plan; only ``/futures/v1/snapshot`` is 403-gated — we never ca
 
 Key gotchas replicated here:
   - ``window_start`` is a NANOSECOND epoch (19 digits) — parse with unit="ns".
+  - A ``1session`` bar's ``window_start`` is the day the session OPENS (Sunday for
+    Monday's session). ``session_end_date`` is its trade date, so daily bars use that.
   - Prefer ``settlement_price``; treat ``<= 0`` as absent (unsettled in-progress
     bar) and fall back to ``close``.
   - ``next_url`` cursors DROP the apiKey — re-attach it on every follow.
@@ -36,12 +38,14 @@ import requests
 
 from helpers.redaction import redact_api_key
 
-from ._date_range import exclusive_utc_end
+from ._date_range import exclusive_utc_end, on_or_before_end
 
 logger = logging.getLogger(__name__)
 
 _BASE = "https://api.polygon.io/futures/v1"
 _LIMIT = 1000
+# A session opens before its trade date: one day, or more over a weekend or holiday.
+_SESSION_LOOKBACK = pd.Timedelta(days=7)
 
 # Polygon futures resolution unit per config timeframe. The multiplier is applied
 # dynamically (e.g. MIN x5 -> "5min", H x4 -> "4hour") so intraday strategies on
@@ -92,7 +96,7 @@ def _paginate(url: str, params: dict) -> list[dict]:
     return rows
 
 
-def _bars_to_frame(rows: list[dict]) -> pd.DataFrame | None:
+def _bars_to_frame(rows: list[dict], sessions: bool = False) -> pd.DataFrame | None:
     if not rows:
         return None
     df = pd.DataFrame(rows)
@@ -100,6 +104,16 @@ def _bars_to_frame(rows: list[dict]) -> pd.DataFrame | None:
         return None
     # GOTCHA: window_start is a NANOSECOND epoch.
     df["Datetime"] = pd.to_datetime(df["window_start"], unit="ns", utc=True)
+    if sessions:
+        if "session_end_date" not in df.columns:
+            df["session_end_date"] = None
+        trade_date = pd.to_datetime(df["session_end_date"], errors="coerce", utc=True)
+        if trade_date.isna().any():
+            logger.warning("%d futures session bar(s) have no session_end_date; dated by the "
+                           "day the session opens.", trade_date.isna().sum())
+        df["Datetime"] = trade_date.fillna(df["Datetime"])
+        # Midnight, matching the other providers' daily bars.
+        df["Datetime"] = df["Datetime"].dt.normalize()
 
     # GOTCHA: prefer settlement_price; treat <= 0 as absent and fall back to close.
     if "settlement_price" in df.columns:
@@ -144,15 +158,23 @@ def _parse_bound(value):
     return stamp
 
 
+def _utc_day(bound):
+    """UTC midnight of a bound returned by :func:`_parse_bound`."""
+    if isinstance(bound, str):
+        bound = int(bound)  # nanoseconds
+    return exclusive_utc_end(bound) - pd.Timedelta(days=1)
+
+
 def get_price_data(symbol, start_date, end_date, config):
     """Fetch OHLCV bars for a single futures contract month from Polygon.
 
     ``symbol`` is a contract-month ticker (e.g. ``"ESM6"``). Returns a DataFrame
     with Open/High/Low/Close/Volume and a tz-aware DatetimeIndex, or ``None``.
+    Daily bars are dated by trade date, and both bounds apply to that date.
     """
     start = _cli_date(start_date)
     try:
-        _parse_bound(start)
+        first_day = _utc_day(_parse_bound(start))
     except (TypeError, ValueError, OverflowError) as exc:
         logger.warning("Invalid futures start date for '%s': %s", symbol, exc)
         return None
@@ -165,11 +187,19 @@ def get_price_data(symbol, start_date, end_date, config):
         "order": "asc",
         "limit": _LIMIT,
     }
+    sessions = params["resolution"] == "1session"
+    if sessions:
+        # The start date's own session opened earlier; extra rows are dropped below.
+        params["window_start.gte"] = (first_day - _SESSION_LOOKBACK).date().isoformat()
+    last_day = None
     end = _cli_date(end_date)
     if end is not None:
         try:
             bound = _parse_bound(end)
             cutoff = None if isinstance(bound, str) else exclusive_utc_end(bound)
+            if sessions:
+                # Converted here so the session filter below can't overflow.
+                last_day = pd.Timestamp(int(bound)) if isinstance(bound, str) else bound
         except (TypeError, ValueError, OverflowError) as exc:
             logger.warning("Invalid futures end date for '%s': %s", symbol, exc)
             return None
@@ -184,12 +214,11 @@ def get_price_data(symbol, start_date, end_date, config):
         logger.error("Polygon futures HTTP error for '%s': %s", symbol, redact_api_key(e))
         return None
 
-    df = _bars_to_frame(rows)
+    df = _bars_to_frame(rows, sessions)
+    if sessions and df is not None:
+        # The session that opens on the end date settles after it.
+        df = df[(df.index >= first_day) & on_or_before_end(df.index, last_day)]
     if df is None or df.empty:
         logger.debug("No futures data returned for '%s'.", symbol)
         return None
-
-    # Normalize daily bars to midnight, matching the other providers.
-    if str(config.get("timeframe", "D")).upper() == "D":
-        df.index = df.index.normalize()
     return df
