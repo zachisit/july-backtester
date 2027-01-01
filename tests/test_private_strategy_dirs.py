@@ -41,11 +41,15 @@ def _isolated(monkeypatch):
     ``private`` is already an importable name, so the shadowing guard would
     skip this file's temporary ``private`` folders (#588 review).
     """
+    # Earlier registry calls also add the parents of STRATEGY_PATHS folders.
+    # Discover them before masking the real environment and .env settings.
+    clones = os.path.join(ROOT, "custom_strategies")
+    parents = {os.path.normcase(clones)}
+    parents.update(os.path.normcase(os.path.dirname(p)) for p in private_strategy_dirs(clones))
     monkeypatch.setenv(PRIVATE_DIRS_ENV, "")
     path, modules = list(sys.path), set(sys.modules)
     reg = dict(registry._REGISTRY)
-    clones_parent = os.path.normcase(os.path.join(ROOT, "custom_strategies"))
-    sys.path[:] = [p for p in sys.path if os.path.normcase(p) != clones_parent]
+    sys.path[:] = [p for p in sys.path if os.path.normcase(os.path.abspath(p)) not in parents]
     for name in [m for m in sys.modules if m.startswith("private") and "." not in m]:
         monkeypatch.delitem(sys.modules, name)
     yield
