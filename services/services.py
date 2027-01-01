@@ -4,6 +4,7 @@ import logging
 from config import CONFIG
 # Import our new caching helpers
 from helpers.caching import get_cached_data, set_cached_data
+from helpers.data_provider import require_provider
 
 logger = logging.getLogger(__name__)
 
@@ -12,7 +13,7 @@ def get_data_service():
     Factory function that returns the appropriate data fetching function
     based on the config, wrapped with a caching layer.
     """
-    provider = CONFIG.get("data_provider", "polygon").lower()
+    provider = require_provider(CONFIG)
     
     # --- Step 1: Get the actual, original data fetching function ---
     original_fetcher = None

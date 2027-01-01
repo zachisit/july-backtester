@@ -79,45 +79,45 @@ class TestU1SummaryContent:
     """U1: the RUN SUMMARY box is present and contains the required labels."""
 
     def test_run_summary_header_present(self):
-        result = _run_main("--dry-run")
+        result = _run_main("--dry-run", "--provider", "polygon")
         assert "RUN SUMMARY" in result.stderr
 
     def test_box_delimiters_present(self):
         """The box is drawn with lines of '=' characters."""
-        result = _run_main("--dry-run")
+        result = _run_main("--dry-run", "--provider", "polygon")
         eq_lines = [l for l in result.stderr.splitlines() if "=" * 10 in l]
         assert len(eq_lines) >= 2
 
     def test_run_id_label_present(self):
-        result = _run_main("--dry-run")
+        result = _run_main("--dry-run", "--provider", "polygon")
         assert "Run ID" in result.stderr
 
     def test_data_provider_label_present(self):
-        result = _run_main("--dry-run")
+        result = _run_main("--dry-run", "--provider", "polygon")
         assert "Data provider" in result.stderr
 
     def test_period_label_present(self):
         """'Period Selected' must appear (also satisfies the old 'Period' substring check)."""
-        result = _run_main("--dry-run")
+        result = _run_main("--dry-run", "--provider", "polygon")
         assert "Period Selected" in result.stderr
 
     def test_strategies_label_present(self):
-        result = _run_main("--dry-run")
+        result = _run_main("--dry-run", "--provider", "polygon")
         assert "Strategies" in result.stderr
 
     def test_total_tasks_label_present(self):
-        result = _run_main("--dry-run")
+        result = _run_main("--dry-run", "--provider", "polygon")
         assert "Total tasks" in result.stderr
 
     def test_period_contains_arrow(self):
         """Period line format: 'start_date -> end_date'."""
-        result = _run_main("--dry-run")
+        result = _run_main("--dry-run", "--provider", "polygon")
         period_lines = [l for l in result.stderr.splitlines() if "Period" in l]
         assert any("->" in l for l in period_lines)
 
     def test_dry_run_message_follows_summary(self):
         """[DRY RUN] must appear after the summary box."""
-        result = _run_main("--dry-run")
+        result = _run_main("--dry-run", "--provider", "polygon")
         summary_pos = result.stderr.find("RUN SUMMARY")
         dry_run_pos = result.stderr.find("[DRY RUN]")
         assert summary_pos != -1 and dry_run_pos != -1
@@ -137,7 +137,7 @@ class TestU1SummaryContent:
 
     def test_period_selected_label_is_exact(self):
         """The startup summary must say 'Period Selected', not the old 'Period'."""
-        result = _run_main("--dry-run")
+        result = _run_main("--dry-run", "--provider", "polygon")
         # The exact label should be present
         assert "Period Selected" in result.stderr
         # And the old bare label should not appear as a standalone label

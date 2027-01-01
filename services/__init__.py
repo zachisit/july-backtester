@@ -1,5 +1,6 @@
 import logging
 from config import CONFIG
+from helpers.data_provider import require_provider
 
 # Import Polygon helpers at module level for backwards compatibility.
 # These are only used when data_provider == "polygon".
@@ -12,15 +13,15 @@ def get_data_service():
     Factory function that returns the appropriate ``get_price_data`` callable
     for the configured data provider.
 
-    Supported providers (config["data_provider"]):
-        "polygon" — Polygon.io REST API  (default)
+    Supported providers (config["data_provider"]; there is no default):
+        "polygon" — Polygon.io REST API
         "norgate" — Norgate Data local API
         "yahoo"   — Yahoo Finance via yfinance
         "csv"     — Local CSV files (see config["csv_data_dir"])
         "parquet" — Local Parquet files (see config["parquet_data_dir"])
         "databento" — Databento historical API (unadjusted bars; see #609)
     """
-    provider = CONFIG.get("data_provider", "polygon").lower()
+    provider = require_provider(CONFIG)
 
     if provider == "polygon":
         logger.info("Using Polygon.io data service.")
@@ -78,7 +79,7 @@ def get_previous_close_service():
     """
     Factory function to get the data fetching service for the SINGLE PREVIOUS DAY.
     """
-    provider = CONFIG.get("data_provider", "polygon").lower()
+    provider = require_provider(CONFIG)
     if provider == "polygon":
         logger.info("--- Using Polygon.io Data Service for Previous Close ---")
         return get_previous_close_data
@@ -88,7 +89,7 @@ def get_previous_close_service():
     
 def get_last_n_bars_service():
     """Factory function for the last N bars fetcher."""
-    provider = CONFIG.get("data_provider", "polygon").lower()
+    provider = require_provider(CONFIG)
     if provider == "polygon":
         return get_last_n_bars
     else:

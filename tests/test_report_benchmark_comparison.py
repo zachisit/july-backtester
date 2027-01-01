@@ -1300,9 +1300,11 @@ def _report_run(tmp_path, monkeypatch, curve, bench, snapshot, trades=None, mode
         ("csv", "total_return", False, "may not be the run's basis"),
         ("parquet", "none", False, "may not be the run's basis"),
         ("merged", "none", False, "may not be the run's basis"),
+        ("", "total_return", False,
+         "the run's prices are of unknown basis (no data_provider is recorded). "),
     ],
     ids=["polygon", "yahoo", "norgate", "price_adjustment_none", "csv_as_supplied",
-         "parquet_none_as_supplied", "merged_none_as_supplied"],
+         "parquet_none_as_supplied", "merged_none_as_supplied", "no_provider_recorded"],
 )
 def test_benchmark_basis_follows_the_runs_snapshot(tmp_path, monkeypatch, provider,
                                                    adjustment, price_only, basis_warning):

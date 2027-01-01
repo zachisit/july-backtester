@@ -614,7 +614,7 @@ def run_init_wizard() -> None:
     _section("Step 1 of 4 — Data Provider")
     print(textwrap.dedent("""\
       Available providers:
-        yahoo     — free, no API key needed (default)
+        yahoo     — free, no API key needed
         csv       — load OHLCV CSV files from a local folder (csv_data/)
         parquet   — load Parquet files from a local folder (parquet_data/data/)
         polygon   — Polygon.io REST API (free tier available)
@@ -622,8 +622,7 @@ def run_init_wizard() -> None:
         databento — Databento API, pay per use (unadjusted bars; daily stocks from 2024-07-02)
     """))
 
-    provider = _ask("Which provider?", choices=["yahoo", "csv", "parquet", "polygon", "norgate", "databento"],
-                    default="yahoo")
+    provider = _ask("Which provider?", choices=["yahoo", "csv", "parquet", "polygon", "norgate", "databento"])
 
     api_key = ""
     api_key_name = ""

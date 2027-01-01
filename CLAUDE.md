@@ -42,6 +42,7 @@ helpers/target_weight_runner.py    # --portfolio-strategy run: fetch/validate se
 trade_analyzer/portfolio_report.py # NAV-based portfolio tearsheet report.py dispatches to via <Strategy>.portfolio.json (#487)
 helpers/point_in_time.py           # Point-in-time index universe resolver for portfolios like "pit:nq100" and "pit:sp500"
 helpers/rule_based_universe.py     # Survivorship-free universe from the delisted-inclusive Parquet corpus ("rule:top500") — needs no index membership
+helpers/data_provider.py           # configured_provider / require_provider: the run's data provider; there is no default (#833)
 helpers/init_wizard.py             # First-time setup wizard invoked via python main.py --init
 helpers/correlation.py             # Strategy correlation matrix (run_correlation_analysis, compute_avg_correlations)
 helpers/caching.py                 # Local Parquet cache (24h TTL)
@@ -107,7 +108,7 @@ Both failures are **silent**: `gh` exits 0 and prints a URL. Nothing tells you t
 
 ## Config Quick Reference
 ```python
-"data_provider": "polygon"         # or "norgate", "yahoo", "csv"
+"data_provider": ""                # no default (#833): "yahoo", "csv", "parquet", "polygon", "norgate" or "databento"
 "csv_data_dir": "csv_data"         # only used when data_provider = "csv"
 "polygon_api_secret_name": "POLYGON_API_KEY"  # AWS secret name OR .env key
 "polygon_max_retries": 5           # retries on HTTP 429/5xx w/ backoff + Retry-After; 0 = off
@@ -785,7 +786,7 @@ python main.py --init
 Interactive four-step wizard for first-time setup. Writes `config.py` in the project root (after confirmation).
 
 **Four steps:**
-1. **Data provider** — choose `yahoo` / `csv` / `parquet` / `polygon` / `norgate` / `databento`. If Polygon or Databento is selected, optionally enter the API key (appended to `.env`).
+1. **Data provider** — choose `yahoo` / `csv` / `parquet` / `polygon` / `norgate` / `databento` (no default; Enter alone asks again). If Polygon or Databento is selected, optionally enter the API key (appended to `.env`).
 2. **Capital & dates** — `initial_capital` (default 100 000), `start_date` (default 2010-01-01). End date is always a dynamic `datetime.now()` expression, in a new file and in a patched one.
 3. **What to test** — `single` (comma-separated tickers → written as `"My Symbols": [...]` in `portfolios`) or `portfolio` (nasdaq100 JSON or custom named list → `portfolios`).
 4. **Confirm & write** — shows a file list, asks for explicit `y/n` confirmation before writing anything.

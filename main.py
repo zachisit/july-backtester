@@ -852,6 +852,13 @@ def main():
         sys.exit(1)
     # --- END ARGUMENT PARSING ---
 
+    # --- S0: DATA PROVIDER CHECK (no default, #833) ---
+    from helpers.data_provider import NO_PROVIDER_MESSAGE, configured_provider
+    _provider = configured_provider(CONFIG)
+    if not _provider:
+        print(f"\n[ERROR] {NO_PROVIDER_MESSAGE}\n")
+        sys.exit(1)
+
     # --- S1: API KEY CHECK ---
     import os
     try:
@@ -860,7 +867,7 @@ def main():
     except ImportError:
         pass
 
-    if CONFIG.get("data_provider", "polygon").lower() == "polygon":
+    if _provider == "polygon":
         api_key = os.environ.get("POLYGON_API_KEY")
         if not api_key:
             print(
@@ -871,7 +878,7 @@ def main():
             )
             sys.exit(1)
 
-    if CONFIG.get("data_provider", "polygon").lower() == "databento":
+    if _provider == "databento":
         _db_key_name = CONFIG.get("databento_api_secret_name", "DATABENTO_API_KEY")
         if not os.environ.get(_db_key_name):
             print(
@@ -921,7 +928,7 @@ def main():
     errors.extend(f"  - {e}" for e in validate_boolean_flags(CONFIG))
     # Databento serves only as-traded equity bars (#609). Without this the
     # service refused at fetch time, the run logged FATAL and still exited 0.
-    if (str(CONFIG.get("data_provider", "polygon")).lower() == "databento"
+    if (_provider == "databento"
             and CONFIG.get("price_adjustment", "total_return") != "none"):
         errors.append(
             f"  - data_provider 'databento' serves unadjusted prices, but price_adjustment is "
@@ -1002,7 +1009,7 @@ def main():
             print(f"\n[ERROR] {_tw_msg}\n")
             sys.exit(1)
         logger.info(f"  Run ID        : {run_folder_name}")
-        logger.info(f"  Data provider : {CONFIG.get('data_provider', 'polygon')}")
+        logger.info(f"  Data provider : {CONFIG['data_provider']}")
         logger.info(f"  Period Selected : {CONFIG['start_date']} -> {CONFIG['end_date']}")
         if args.dry_run:
             logger.info(f"[DRY RUN] Target-weight strategy '{_tw_name}' resolved; exiting before data fetch.")
@@ -1060,7 +1067,7 @@ def main():
     logger.info("  RUN SUMMARY")
     logger.info("=" * 60)
     logger.info(f"  Run ID        : {run_folder_name}")
-    logger.info(f"  Data provider : {CONFIG.get('data_provider', 'polygon')}")
+    logger.info(f"  Data provider : {CONFIG['data_provider']}")
     logger.info(f"  Period Selected : {CONFIG['start_date']} -> {CONFIG['end_date']}")
     logger.info(f"  Timeframe     : {CONFIG.get('timeframe', 'D')} x {CONFIG.get('timeframe_multiplier', 1)}")
     logger.info(f"  Strategies    : {total_strategies}")
