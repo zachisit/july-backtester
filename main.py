@@ -910,6 +910,7 @@ def main():
     # validate_config lives in the single canonical helpers/config_validator.py;
     # the duplicate config_validators.py (plural) was removed entirely.
     from helpers.config_validator import (validate_boolean_flags, validate_config,
+                                          validate_price_adjustment,
                                           validate_stop_loss_configs)
     for _warn in validate_config(CONFIG):  # warns on typo'd / unknown config keys
         logger.warning(_warn)
@@ -919,6 +920,8 @@ def main():
     # identity_safe_loading / parquet_delisting_dates must be real booleans:
     # "false" is truthy and would switch the mode on (PR #574 audit #10).
     errors.extend(f"  - {e}" for e in validate_boolean_flags(CONFIG))
+    # A typo'd price_adjustment silently requested as-traded prices (#303).
+    errors.extend(f"  - {e}" for e in validate_price_adjustment(CONFIG))
     # Databento serves only as-traded equity bars (#609). Without this the
     # service refused at fetch time, the run logged FATAL and still exited 0.
     if (str(CONFIG.get("data_provider", "polygon")).lower() == "databento"

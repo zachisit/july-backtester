@@ -75,7 +75,7 @@ def _naive(ts):
     return ts.tz_localize(None) if ts.tzinfo is not None else ts
 
 
-def _require_known_convention(value: str) -> str:
+def require_known_convention(value: str) -> str:
     """Reject an unrecognised price convention.
 
     Shared by both public entry points **on purpose**. They previously disagreed
@@ -98,6 +98,9 @@ def _require_known_convention(value: str) -> str:
             f"{ADJUSTED_TO_TODAY!r} or {AS_TRADED!r}"
         )
     return value
+
+
+_require_known_convention = require_known_convention
 
 
 def split_adjustment_factor(splits, period_end, *, as_of=None,
@@ -132,7 +135,7 @@ def split_adjustment_factor(splits, period_end, *, as_of=None,
         Unknown *price_adjustment*; *as_of* omitted under :data:`AS_TRADED`; or a
         split ratio that is not a positive finite number.
     """
-    _require_known_convention(price_adjustment)
+    require_known_convention(price_adjustment)
     if price_adjustment == AS_TRADED and as_of is None:
         # Returning 1.0 here would be the exact silent-wrong-answer this module
         # exists to prevent: an in-window split left unadjusted, no log, no error.
@@ -213,11 +216,11 @@ def validate_fundamentals_basis(config: dict, *, uses_per_share_ratio: bool = Tr
         module understands. An *absent* key is fine and defaults to
         :data:`ADJUSTED_TO_TODAY`; an unrecognised one is a typo whose most
         likely outcome is silently receiving as-traded data from the vendor
-        while believing otherwise. See :func:`_require_known_convention`.
+        while believing otherwise. See :func:`require_known_convention`.
     """
     warnings: list[str] = []
     adjustment = config.get("price_adjustment", ADJUSTED_TO_TODAY)
-    _require_known_convention(adjustment)
+    require_known_convention(adjustment)
 
     if uses_per_share_ratio:
         if adjustment == ADJUSTED_TO_TODAY:
