@@ -1332,8 +1332,14 @@ def main():
                 # earned. Let it propagate.
                 raise
             except Exception as e:
-                logger.error(f"  -> ERROR resolving PIT portfolio '{value}' for '{portfolio_name}': {e}")
-                continue
+                raise RuntimeError(
+                    f"Cannot resolve {value} for '{portfolio_name}' through {CONFIG['end_date']}: {e}"
+                ) from e
+            if not symbols:
+                raise RuntimeError(
+                    f"{value} resolved no symbols for {CONFIG['start_date']} to {CONFIG['end_date']}. "
+                    "Check the PIT roster and requested dates."
+                )
             logger.info(
                 f"  -> {value} full historical union ({CONFIG['start_date']} to {CONFIG['end_date']}): "
                 f"{len(symbols)} tickers (PIT membership enforced during simulation)"
