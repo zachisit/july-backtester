@@ -137,14 +137,14 @@ def _to_utc_index(df: pd.DataFrame, filepath: str) -> pd.DataFrame | None:
     """
     if "Date" in df.columns:
         try:
-            df["Date"] = pd.to_datetime(df["Date"])
+            df["Date"] = pd.to_datetime(df["Date"], utc=True)
         except Exception as exc:
             logger.error(f"CSV '{filepath}': cannot parse 'Date' column: {exc}")
             return None
         df = df.set_index("Date")
     elif not isinstance(df.index, pd.DatetimeIndex):
         try:
-            df.index = pd.to_datetime(df.index)
+            df.index = pd.to_datetime(df.index, utc=True)
         except Exception as exc:
             logger.error(f"CSV '{filepath}': cannot parse index as dates: {exc}")
             return None

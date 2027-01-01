@@ -565,6 +565,10 @@ Pass any of these to override `config.py` for a single run:
 --parquet-dir <path>      Parquet folder (--provider parquet only)
 ```
 
+CSV timestamps without an offset are read as UTC. If a file spans a clock change,
+keep the offset on each row. For example, `01:00-04:00` and `01:00-05:00` on the
+same date become separate hourly bars at 05:00 and 06:00 UTC.
+
 **Period & Capital**
 ```
 --start <YYYY-MM-DD>      Backtest start date
