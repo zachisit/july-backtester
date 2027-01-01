@@ -615,6 +615,67 @@ class TestDelistedSymbolLiquidation:
 
 
 # ---------------------------------------------------------------------------
+# Regression: a risk-off liquidation whose sell is skipped (no usable Open or
+# Close on the fill bar) must leave that holding in the equity curve
+# ---------------------------------------------------------------------------
+
+class TestRiskOffSkippedSellStaysOnBook:
+    """`_do_sell` skips a sale when the fill bar has no usable Open and no
+    usable carry-forward Close, so the position stays in `positions`. The
+    risk-off `_go_flat` snapshot must then still list it. Pre-fix it
+    hard-coded an empty book, so the curve dropped the held name's value
+    from the fill bar on, while the trade log still closed it at End of
+    Backtest."""
+
+    @staticmethod
+    def _run(cadence, blank_fill_bar):
+        # Flat prices and no costs: every trade books 0, so equity must stay
+        # at 100,000 (apart from the blank bar itself, where AAA has no price).
+        a = _make_df(np.full(9, 100.0))
+        b = _make_df(np.full(9, 50.0))
+        if blank_fill_bar:
+            a.iloc[6, :4] = np.nan  # no Open/High/Low/Close on the risk-off fill bar
+        off_from = a.index[5]
+
+        def rank(_data, _date, **_kw):
+            return ["AAA", "BBB"]
+
+        def gate(_data, date):
+            return pd.Timestamp(date) < off_from
+
+        cfg = _base_config(top_n=2, rebalance_days=5, gate_cadence=cadence)
+        res = rotation.run_rotation({"AAA": a, "BBB": b}, rank, cfg,
+                                    regime_gate=gate)
+        return a, res
+
+    @pytest.mark.parametrize("cadence", [None, "daily"])
+    def test_unsold_holding_stays_in_equity_curve(self, cadence):
+        a, res = self._run(cadence, blank_fill_bar=True)
+        # The headline return must agree with the trade log (both 0 here).
+        assert res["pnl_percent"] == pytest.approx(
+            sum(t["Profit"] for t in res["trade_log"]) / 100_000.0)
+        log = {t["Symbol"]: t for t in res["trade_log"]}
+        assert log["BBB"]["ExitReason"] == "Regime Off"
+        assert log["AAA"]["ExitReason"] == "End of Backtest"  # skipped sell stays held
+        tl = res["portfolio_timeline"]
+        # From the next priced bar on, the 500 held AAA shares count again.
+        assert tl.loc[a.index[7]] == pytest.approx(100_000.0)
+        assert tl.iloc[-1] == pytest.approx(100_000.0)
+
+    def test_control_all_sells_fill(self):
+        # Same scenario with AAA priced on the fill bar: both names are
+        # liquidated by the gate, so the run does reach `_go_flat`.
+        a, res = self._run(None, blank_fill_bar=False)
+        exits = {t["Symbol"]: t for t in res["trade_log"]}
+        for sym in ("AAA", "BBB"):
+            assert exits[sym]["ExitReason"] == "Regime Off"
+            assert pd.Timestamp(exits[sym]["ExitDate"]) == a.index[6]
+        tl = res["portfolio_timeline"]
+        assert np.allclose(tl.to_numpy(dtype=float), 100_000.0)
+        assert res["pnl_percent"] == pytest.approx(0.0)
+
+
+# ---------------------------------------------------------------------------
 # Regression: drift-add must not fire on the terminal bar (the `allow_new`
 # gate added to the drift-control loop's add branch on top of F2)
 # ---------------------------------------------------------------------------

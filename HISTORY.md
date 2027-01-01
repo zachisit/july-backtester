@@ -38,6 +38,9 @@ Dates are GitHub release dates; v1.6.1 and v1.7.0, which have tags but no GitHub
   - **The wizard also** keeps the portfolio name's capitals and offers Parquet.
   - **Tests:** `tests/test_init_wizard.py`, `tests/test_init_wizard_branches.py`.
 - **`rule:` universes reuse the span index between runs** (#546). With `universe_span_cache` unset, every run re-read the footer of every corpus file. It now caches next to the corpus and rebuilds when the corpus changes; `False` turns it off. Renaming a corpus file (`BBB` to `BBB-200812`) now rebuilds the index too; `pit:` runs, which already cached, could keep the old name.
+- **A rotation holding that can't be sold when the `regime_gate` turns risk-off stays in the equity curve.** **Results-changing** for rotation runs with a `regime_gate` where a held name has no usable Open and no usable Close on the risk-off fill bar (a blank, halted or zero-price bar). The sale is skipped and the position stays held, but the risk-off snapshot recorded an empty book, so the curve left out that holding's value until the next rebalance, or until the end of the run if no later signal sold it. The trade log still closed it at End of Backtest, so `pnl_percent` disagreed with the trades, and Sharpe, drawdown and Calmar used the short curve. Runs where every risk-off sale fills are unchanged. On the blank bar itself the holding still adds 0, as before.
+  - **Size:** 5 names at equal weight, one of them blank on the last risk-off fill bar: `pnl_percent` -30.33% before and -10.54% after (the trade log sums to -10.55%), Sharpe -1.599 → -0.252.
+  - **Tests:** `tests/test_rotation.py::TestRiskOffSkippedSellStaysOnBook`.
 
 ### Internal
 

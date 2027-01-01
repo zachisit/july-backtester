@@ -1124,13 +1124,17 @@ def run_rotation(
         return verdict
 
     def _go_flat(exec_date):
-        """Risk-off: liquidate everything to cash at the execution bar's Open."""
+        """Risk-off: liquidate everything to cash at the execution bar's Open.
+
+        A holding whose sell is skipped (no usable price on the fill bar)
+        stays on the book and in the equity curve until a later signal sells
+        it or the run ends."""
         if cash_mode:
             # Interest through the prior close lands in cash before the fills (#516).
             _accrue_until(date_index[exec_date])
         for sym in list(positions.keys()):
             _do_sell(sym, exec_date, "Regime Off")
-        snapshots.append((exec_date, cash, {}))
+        snapshots.append((exec_date, cash, {s: p["shares"] for s, p in positions.items()}))
 
     def _rebalance(signal_date, exec_date):
         """Rank on ``signal_date`` and re-form the book at ``exec_date`` (the next bar)."""
