@@ -124,6 +124,25 @@ class TestFindParquet:
         result = _find_parquet("NVDA", str(tmp_path))
         assert result is not None
 
+    @pytest.mark.parametrize("files, expected", [
+        (["Goog.parquet"], "Goog.parquet"),
+        (["gOoG.PARQUET"], "gOoG.PARQUET"),
+        (["gOOg.parquet", "Goog.parquet"], "Goog.parquet"),
+        (["Goog.parquet", "goog.parquet"], "goog.parquet"),
+        (["GOOG-201905.parquet", "Goog.parquet"], "Goog.parquet"),
+    ])
+    def test_case_sensitive_disk(self, tmp_path, monkeypatch, files, expected):
+        """Model exact file probes even on a case-insensitive filesystem."""
+        with monkeypatch.context() as patch:
+            patch.setattr(os.path, "isfile", lambda path: os.path.basename(path) in files)
+            for listing in (files, files[::-1]):
+                patch.setattr(os, "listdir", lambda path: listing)
+                assert _find_parquet("GOOG", str(tmp_path)) == str(tmp_path / expected)
+
+    def test_mixed_case_directory_is_not_a_file(self, tmp_path):
+        (tmp_path / "Goog.parquet").mkdir()
+        assert _find_parquet("GOOG", str(tmp_path)) is None
+
     def test_missing_symbol_returns_none(self, tmp_path):
         (tmp_path / "AAPL.parquet").write_bytes(b"fake")
         assert _find_parquet("TSLA", str(tmp_path)) is None
