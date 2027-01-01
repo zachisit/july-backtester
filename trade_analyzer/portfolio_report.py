@@ -273,6 +273,11 @@ def plot_signals(signals: pd.DataFrame, sessions: pd.DatetimeIndex, symbols: lis
     sig = signals.reindex(sessions)
     numeric = [c for c in sig.columns
                if c not in symbols and c != "target_exposure" and pd.api.types.is_numeric_dtype(sig[c])]
+    if not numeric and "state" not in sig.columns:
+        ax.set_axis_off()
+        ax.text(0.5, 0.5, "This strategy reports no signal columns.", transform=ax.transAxes,
+                ha="center", va="center", color=config.THEME["text_muted"])
+        return ax.figure
     for i, c in enumerate(numeric[:4]):
         ax.plot(sig.index, sig[c], lw=0.8, color=_SERIES_COLORS[i % len(_SERIES_COLORS)], label=c)
     if "state" in sig.columns:
@@ -358,15 +363,18 @@ def recent_fills(fills: pd.DataFrame, n: int = 12) -> pd.DataFrame:
 def activity_lines(summary: dict, fills: pd.DataFrame | None = None) -> list:
     act, cash = summary["activity"], summary["cash_symbol"]
     traded = _traded_sessions(summary, fills)
-    return [
+    lines = [
         f"Rebalance rule fired on {act['rebalance_sessions']} sessions; {traded} executed rebalance fills "
         f"(the rest had nothing executable, e.g. the first session or proceeds still unsettled)   ·   "
         f"fills: {act['fills']} (rebalance {act['rebalance_fills']}, the rest park settled cash in {cash})   ·   "
         f"sessions where the target was not reached at the open: {act['unfilled_target_days']}   ·   "
         f"rebalance sessions where a product (including {cash}) missed its own target weight: "
         f"{act.get('unfilled_product_days', 'n/a')}",
-        "Signal state (sessions): " + ", ".join(f"{k} {v}" for k, v in act["signal_state_sessions"].items()),
     ]
+    states = act["signal_state_sessions"]
+    if states:
+        lines.append("Signal state (sessions): " + ", ".join(f"{k} {v}" for k, v in states.items()))
+    return lines
 
 
 def notes(summary: dict) -> list:
@@ -556,6 +564,7 @@ def _md_table(df: pd.DataFrame) -> str:
 
 def write_markdown(art: dict, md_path: str, image_dir: str) -> None:
     summary, ledger, daily = art["summary"], art["ledger"], art["daily"]
+    states = summary["activity"]["signal_state_sessions"]
     os.makedirs(image_dir, exist_ok=True)
     rel = os.path.basename(image_dir)
     charts = [
@@ -597,7 +606,7 @@ def write_markdown(art: dict, md_path: str, image_dir: str) -> None:
         f"- Unfilled product days (a product, including the cash sleeve {summary['cash_symbol']}, "
         f"missed its own target weight on a rebalance session): "
         f"{summary['activity'].get('unfilled_product_days', 'n/a')}\n"
-        f"- Signal-state sessions: {summary['activity']['signal_state_sessions']}\n",
+        + (f"- Signal-state sessions: {states}\n" if states else ""),
         "### Most recent rebalance fills\n", _md_table(recent_fills(art["fills"])),
         "## Assumptions and limitations\n", "".join(f"- {line}\n" for line in notes(summary)),
     ]
