@@ -10,6 +10,7 @@ Dates are GitHub release dates; v1.6.1 and v1.7.0, which have tags but no GitHub
 
 ### Fixes
 
+- **Merged data now matches dated files to the full symbol** (#635). Results change for runs that used another security's prices because its name shared a prefix. For example, a request for `ALL` no longer picks up `ALL-B-201512.parquet` when there is no matching history for the requested dates.
 - **Sharpe, max drawdown and Calmar now count the first simulated bar** (#612). **Results-changing** for every signal-strategy run. The first bar's return is now measured against `initial_capital`, the running peak starts at `initial_capital`, and Calmar's annual return is final equity / `initial_capital` over the unchanged elapsed-day span. Before, all three used the end-of-bar equity curve only, which starts after the first bar, while `pnl_percent` counted it.
   - **Example:** a warm-up signal buys 1,000 shares at the first in-window open, $100, under the default `execution_time="open"`. The bar closes at $80 and nothing else happens over three bars. `pnl_percent` is -20% before and after. Max drawdown goes from 0.0 to 0.20, Sharpe (risk-free rate 0) from 0 to -9.165 (bar returns -0.2, 0, 0) and Calmar from inf to -5.0.
   - **Every run's Sharpe moves slightly**, because it gains the first bar's return (0 when nothing was held). Drawdown, Calmar and recovery days change only when first-bar equity differs from `initial_capital`, which can also move `mc_score_legacy` and the `--max-dd` summary filter.

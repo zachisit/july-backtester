@@ -122,6 +122,10 @@ The engine runs every strategy in `custom_strategies/` against SPY, prints a res
 },
 ```
 
+With `data_provider: "merged"`, dated files must match the full ticker
+followed by `-YYYYMM.parquet`. For example, `ALL-B-201512.parquet` supplies
+prices for `ALL-B` only, even when no `ALL` file covers that month.
+
 > **Start date with the Parquet corpus:** `pit:sp500` resolves with the default
 > `start_date` of `2004-01-01`. `pit:nq100` stops with `PitResolutionError` for
 > starts before **2014-06-28**, because the corpus has no price history for
