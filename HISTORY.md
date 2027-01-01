@@ -35,6 +35,7 @@ Dates are GitHub release dates; v1.6.1 and v1.7.0, which have tags but no GitHub
   - **The wizard also** keeps the portfolio name's capitals and offers Parquet.
   - **Tests:** `tests/test_init_wizard.py`, `tests/test_init_wizard_branches.py`.
 - **`rule:` universes reuse the span index between runs** (#546). With `universe_span_cache` unset, every run re-read the footer of every corpus file. It now caches next to the corpus and rebuilds when the corpus changes; `False` turns it off. Renaming a corpus file (`BBB` to `BBB-200812`) now rebuilds the index too; `pit:` runs, which already cached, could keep the old name.
+- **The report's drawdown periods count a loss on the first trade** (#679). **The report's table changes** for strategies whose first trade loses. The peak started at the profit after trade 1 instead of $0, so in "Detailed Drawdown Analysis" the duration and recovery figures and the "Top 5 Largest Drawdown Periods" table showed an opening loss too small, with a negative peak, or left it out. That period now has a $0 peak and starts on the first trade's exit date. Strategies whose first trade wins get the same table, and "Max System Drawdown" is unchanged.
 
 ### Internal
 
