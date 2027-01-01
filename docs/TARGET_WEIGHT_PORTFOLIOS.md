@@ -121,6 +121,72 @@ risk-weight drift instead of signed exposure.
   A `price_only` run is refused unless `portfolio_allow_price_only=True`. In
   that case page 1 of the report carries a PRICE-ONLY flag.
 
+## Signed target weights (long/short, opt-in)
+
+By default the engine is a long-only cash account and refuses negative
+weights. `portfolio_allow_short=True` (engine: `simulate_target_weights(...,
+allow_short=True)`) lets a plugin return **signed** weights, e.g. `-0.6` for a
+short worth 60% of NAV in IEF. The run then models a **margin account**:
+
+- **Netted book.** One signed share count per symbol, so a symbol is never
+  long and short at once. A long-to-short flip at one open is logged as two
+  fills, `SELL` (the whole long) then `SHORT` (the new size); short-to-long is
+  `COVER` then `BUY`. Each leg pays the symbol's `cost_bps` on its own notional.
+- **Funding.** Long weights must still sum to `<= 1` (no margin loan); the cash
+  sleeve's target is `1 - sum(long weights)`. Short-sale proceeds are credited
+  to cash and held there as collateral, not parked in the sleeve. No
+  settlement lag: every `portfolio_settlement` mode would give the same
+  result, so the runner simulates once and reports one strategy series (no
+  comparison ledgers or gfv files). Between rebalances idle cash is not swept
+  into the sleeve.
+- **Financing.** Every close, on short notional (`|shares| x close`): borrow
+  fee debited at `portfolio_short_borrow_fee`, rebate credited at
+  `portfolio_short_rebate_rate`, both annual and converted as
+  `(1 + annual)^(1/252) - 1` (the `htb_rate_annual` convention). The engine
+  has no explicit cash rate (interest comes from holding the sleeve), so the
+  rebate defaults to 0. `"cash_sleeve"` pays instead the sleeve's own
+  close-to-close return minus `portfolio_short_rebate_spread`. Accrual is one
+  day per **session** (1/252 of a year), on the short held at that close;
+  weekends and holidays are not accrued separately. A short opened at an open
+  pays (and earns) a full session on its entry day; one covered at an open
+  pays nothing that day.
+- **Gross cap.** `portfolio_max_gross_leverage` caps the **target** gross
+  `sum(|w|)`: a target row above it is scaled down proportionally and logged
+  as a `gross_capped` event (written to `events.csv`; counted in
+  `validation.gross_capped_sessions`). Realised gross between rebalances can
+  drift above the cap: the band is per product, so by up to about
+  `n_risk x band` before a rebalance fires.
+- **Rebalance rule.** As the weight band (first session, product entry/exit,
+  `max |drift| > band`), plus a sign flip; `rebalance_signal_dates` works too.
+- **Ledger.** Adds `long_value`, `short_value` (negative), `gross_exposure`,
+  `net_exposure`, `borrow_fee`, `short_rebate` and `financing` (borrow minus
+  rebate). `cost` stays trading cost only. `metrics.json` gains a `short`
+  block; `validation` reports `share_shorting`, `borrowing` (peak short
+  book), `cash_interest_added` (true when a rebate was paid),
+  `max_gross_exposure`, the net-exposure range, `borrow_fee_total`,
+  `short_rebate_total`, `financing_total` and `gross_capped_sessions`.
+- **Report.** The tearsheet shows signed holdings (shorts below zero, short
+  proceeds labelled as cash collateral), net and gross exposure, borrow fee /
+  rebate / net financing in the cost table, and the short configuration in
+  the notes. Reports of runs without the flag are unchanged.
+- **Price-only data.** Shorts owe no dividends on price-only inputs, which
+  overstates short P&L; the run logs a warning and page 1 flags it.
+- **Not modelled:** margin calls and maintenance requirements (equity `<= 0`
+  at any open or close raises `FundingViolation`), borrow recalls,
+  margin-loan interest. Supported
+  with `exposure=None` only; the Phase 0A `eligible` / `allow_missing_prices`
+  / `terminal_events` options are refused.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `portfolio_allow_short` | `False` | opt in; `False` = the long-only engine, byte-identical |
+| `portfolio_short_borrow_fee` | `0.0025` | annual borrow fee on short notional (GC-level, liquid ETFs) |
+| `portfolio_short_rebate_rate` | `0.0` | annual rebate on short notional, or `"cash_sleeve"` |
+| `portfolio_short_rebate_spread` | `0.0` | annual; subtracted only in `"cash_sleeve"` mode |
+| `portfolio_max_gross_leverage` | `None` | cap on target `sum(|w|)`; `None` = no cap |
+
+Tests: `tests/test_target_weight_signed.py`.
+
 ## Calendar-rebalanced universes (Phase 0A)
 
 Engine-level options of `simulate_target_weights` for a scheduled

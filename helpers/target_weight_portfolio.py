@@ -89,6 +89,14 @@ _RECEIVABLE_MODES = (SETTLED_ONLY, GFV_AWARE)
 DEFAULT_SETTLEMENT_RULES = (("1900-01-01", 2), ("2024-05-28", 1))
 
 
+#: Signed target weights (``allow_short=True``): default annual borrow fee on
+#: short notional. 25 bps is general-collateral territory for liquid ETFs.
+DEFAULT_SHORT_BORROW_FEE = 0.0025
+#: ``short_rebate_rate`` value that pays the cash sleeve's own close-to-close
+#: return (minus ``short_rebate_spread``) on short notional.
+REBATE_CASH_SLEEVE = "cash_sleeve"
+
+
 #: PIT exit policies for ``simulate_target_weights(eligible=...)`` (Phase 0A).
 #: Membership always gates new buys; the policy only
 #: decides what happens to a name already held when it leaves the universe.
@@ -566,6 +574,11 @@ def simulate_target_weights(
     pit_exit_policy: str | None = None,
     allow_missing_prices: bool = False,
     terminal_events: dict | None = None,
+    allow_short: bool = False,
+    short_borrow_fee: float = DEFAULT_SHORT_BORROW_FEE,
+    short_rebate_rate=0.0,
+    short_rebate_spread: float = 0.0,
+    max_gross_leverage: float | None = None,
 ) -> TargetWeightResult:
     """Simulate a fully funded basket that tracks prior-close target weights.
 
@@ -663,7 +676,24 @@ def simulate_target_weights(
     weight, turnover, cost and ``unsettled_weight`` columns are ``0``;
     ``rebalanced`` and the unfilled flags are False; and one
     ``account_exhausted`` event is logged.
+
+    Signed target weights (opt-in, default off). ``allow_short=True`` runs
+    :func:`_simulate_signed` instead: a margin account where a negative weight
+    is a short position (proceeds credited to cash), financed daily at
+    ``short_borrow_fee`` minus the ``short_rebate_rate`` on short notional,
+    with an optional ``max_gross_leverage`` cap. See that function for the
+    contract. With ``allow_short=False`` (the default) none of the ``short_*``
+    arguments is read and the engine is unchanged.
     """
+    if allow_short:
+        return _simulate_signed(
+            opens, closes, targets, risk_symbols, cash_symbol, exposure=exposure, band=band,
+            cost_bps=cost_bps, settlement=settlement, initial_capital=initial_capital,
+            rebalance_signal_dates=rebalance_signal_dates, eligible=eligible,
+            pit_exit_policy=pit_exit_policy, allow_missing_prices=allow_missing_prices,
+            terminal_events=terminal_events, borrow_fee=short_borrow_fee,
+            rebate_rate=short_rebate_rate, rebate_spread=short_rebate_spread,
+            max_gross_leverage=max_gross_leverage)
     if settlement not in _SETTLEMENT_MODES:
         raise ValueError(f"settlement must be one of {_SETTLEMENT_MODES}, got {settlement!r}")
     if not (np.isfinite(initial_capital) and initial_capital > 0):
@@ -1156,6 +1186,269 @@ def simulate_target_weights(
                               settlement=settlement,
                               settlement_map=dict(settle_map) if settlement in _RECEIVABLE_MODES else {},
                               restrictions=pd.DataFrame(lot_log, columns=["Date", "Symbol", "Shares", "FreeDate"]),
+                              events=pd.DataFrame(event_log, columns=["Date", "Symbol", "Event", "Detail"]))
+
+
+def _annual_to_daily(rate: float) -> float:
+    """``(1 + annual)^(1/252) - 1``, the convention of ``htb_rate_annual``."""
+    return (1.0 + rate) ** (1.0 / 252) - 1.0
+
+
+def _validate_short_settings(borrow_fee, rebate_rate, rebate_spread, max_gross_leverage):
+    """Checked signed-weight settings: (borrow fee, rebate, spread, gross cap)."""
+    def _num(name, value, lo):
+        try:
+            v = float(value)
+        except (TypeError, ValueError):
+            v = float("nan")
+        if isinstance(value, bool) or not (np.isfinite(v) and v >= lo):
+            raise ValueError(f"{name} must be a finite number >= {lo}; got {value!r}")
+        return v
+
+    borrow = _num("short_borrow_fee", borrow_fee, 0.0)
+    if isinstance(rebate_rate, str):
+        if rebate_rate != REBATE_CASH_SLEEVE:
+            raise ValueError(f"short_rebate_rate must be an annual rate or {REBATE_CASH_SLEEVE!r}; "
+                             f"got {rebate_rate!r}")
+        rebate = REBATE_CASH_SLEEVE
+    else:
+        rebate = _num("short_rebate_rate", rebate_rate, 0.0)
+    spread = _num("short_rebate_spread", rebate_spread, 0.0)
+    cap = None
+    if max_gross_leverage is not None:
+        cap = _num("max_gross_leverage", max_gross_leverage, 0.0)
+        if cap <= 0:
+            raise ValueError("max_gross_leverage must be > 0 (None = no cap)")
+    return borrow, rebate, spread, cap
+
+
+def _simulate_signed(opens, closes, targets, risk_symbols, cash_symbol, *, exposure, band,
+                     cost_bps, settlement, initial_capital, rebalance_signal_dates, eligible,
+                     pit_exit_policy, allow_missing_prices, terminal_events, borrow_fee,
+                     rebate_rate, rebate_spread, max_gross_leverage) -> TargetWeightResult:
+    """Signed target weights in a margin account (``allow_short=True``).
+
+    A risk weight may be negative: ``-0.6`` holds a short worth 60% of NAV.
+    The book is netted per symbol (one signed share count), so a symbol is
+    never long and short at once (the #313 failure mode of the classic engine
+    cannot occur here).
+
+    Accounting contract (differences from the cash-account engine):
+
+    * **Margin account, no settlement lag.** Sale and short-sale proceeds are
+      cash at the same open. ``settlement`` is accepted and recorded but does
+      not change the simulation: every mode gives the same result.
+    * **Funding.** Long risk weights must sum to at most 1 (longs are paid for
+      with equity, never a margin loan); the cash sleeve's target is
+      ``1 - sum(long weights)``. A short's proceeds are credited to cash and
+      stay there as its collateral: they are not parked in the cash sleeve, so
+      a short earns interest only through the rebate below. Right after a
+      rebalance cash equals the short notional. Between rebalances cash is
+      not swept (the cash engine's daily parking is off).
+    * **Gross cap.** ``max_gross_leverage`` (default ``None`` = no cap): a
+      *target* row whose ``sum(|w|)`` exceeds the cap is scaled down
+      proportionally, and a ``gross_capped`` event is logged. It caps the
+      target set at each rebalance, not realised gross exposure: between
+      rebalances price moves can carry gross above the cap, by up to about
+      ``n_risk x band`` (the band is per product).
+    * **Rebalance rule.** First session; a held symbol with a zero target; an
+      unheld symbol with a non-zero target; a sign flip; or
+      ``max |target - current weight| > band``. With
+      ``rebalance_signal_dates`` only the scheduled opens trade (plus session 0).
+      Each rebalance sets every symbol, the cash sleeve included, to
+      ``w x N`` where ``N`` is post-cost NAV (the same fixed-point solve as the
+      cash engine).
+    * **Fills.** Each symbol's change is split into legs: a long reduction
+      (``SELL``) and a short reduction (``COVER``) before a long increase
+      (``BUY``) or a short increase (``SHORT``). A long-to-short flip at one
+      open is ``SELL`` the whole long then ``SHORT`` the new size; each leg
+      pays ``cost_bps`` on its own notional.
+    * **Financing.** At every close, on short notional ``|shares| x close``:
+      the borrow fee is debited at ``short_borrow_fee`` (annual) and the rebate
+      credited at ``short_rebate_rate`` (annual), each as a daily rate
+      ``(1 + annual)^(1/252) - 1`` (the ``htb_rate_annual`` convention).
+      ``short_rebate_rate="cash_sleeve"`` instead pays the cash sleeve's own
+      close-to-close return that session minus ``short_rebate_spread`` (annual,
+      converted the same way), which follows how this engine already models
+      interest (through the sleeve). The default rebate is ``0.0``: the
+      engine has no explicit cash rate, and retail accounts are usually paid
+      none. Accrual is **one day per session** (1/252 of a year per session,
+      weekends and holidays not counted separately), on the short held at
+      that close. A short opened at an open therefore pays (and earns) a full
+      session on its entry day; a short covered at an open pays nothing that
+      day.
+    * **Not modelled.** Margin calls and maintenance requirements, hard-to-
+      borrow recalls, dividends owed on shorts beyond what total-return prices
+      imply, and margin-loan interest (longs are capped at equity instead).
+      Equity at or below zero, at any open or close, raises
+      :class:`FundingViolation`. On price-only inputs shorts owe no
+      dividends, which overstates short P&L.
+
+    Ledger columns are those of the cash engine (``unsettled`` is always 0)
+    plus ``long_value``, ``short_value`` (negative), ``gross_exposure``,
+    ``net_exposure``, ``borrow_fee``, ``short_rebate`` and ``financing``
+    (net cost, borrow minus rebate). ``cost`` remains trading cost only.
+    """
+    if settlement not in _SETTLEMENT_MODES:
+        raise ValueError(f"settlement must be one of {_SETTLEMENT_MODES}, got {settlement!r}")
+    if not (np.isfinite(initial_capital) and initial_capital > 0):
+        raise ValueError("initial_capital must be positive and finite")
+    if not (np.isfinite(band) and band >= 0):
+        raise ValueError("band must be finite and >= 0")
+    if exposure is not None:
+        raise ValueError("allow_short=True supports band_basis='weights' only (exposure=None)")
+    if (eligible is not None or pit_exit_policy is not None or allow_missing_prices
+            or terminal_events):
+        raise ValueError("allow_short=True does not support eligible=, pit_exit_policy, "
+                         "allow_missing_prices or terminal_events")
+    borrow, rebate, spread, cap = _validate_short_settings(borrow_fee, rebate_rate, rebate_spread,
+                                                           max_gross_leverage)
+    risk_symbols = list(risk_symbols)
+    missing = [s for s in risk_symbols if s not in targets.columns]
+    if missing:
+        raise ValueError(f"targets is missing risk-symbol columns {missing}")
+    # The cash-engine validator checks prices, the index, finiteness and
+    # "long weights sum to <= 1" when given only the long side of each row.
+    long_side = targets[risk_symbols].astype(float).clip(lower=0.0)
+    symbols, op, cl, _ = _validate_inputs(opens, closes, long_side, risk_symbols, cash_symbol)
+    dates = opens.index
+    n_risk = len(risk_symbols)
+    k = len(symbols) - 1
+    fees = _validate_costs(cost_bps, symbols)
+    risk_w = targets[risk_symbols].to_numpy(dtype=float).copy()
+    if not np.isfinite(risk_w).all():
+        raise ValueError("target weights contain NaN/inf")
+    event_log: list = []
+    if cap is not None:
+        gross = np.abs(risk_w).sum(axis=1)
+        over = gross > cap * (1 + 1e-12)
+        for r in np.flatnonzero(over):
+            risk_w[r] *= cap / gross[r]
+            event_log.append({"Date": dates[r], "Symbol": "", "Event": "gross_capped",
+                              "Detail": f"target gross={gross[r]:.6g} scaled to {cap:.6g}"})
+    schedule = None if rebalance_signal_dates is None else _signal_sessions(dates, rebalance_signal_dates)
+    borrow_d = _annual_to_daily(borrow)
+    spread_d = _annual_to_daily(spread)
+    rebate_d = None if rebate == REBATE_CASH_SLEEVE else _annual_to_daily(rebate)
+
+    scale = float(initial_capital)
+    tiny = 1e-14 * scale
+    q = np.zeros(len(symbols))
+    cash, previous = scale, scale
+    rows, fills = [], []
+
+    def _fill(date, j, side, value, reason="rebalance"):
+        expense = value * fees[j]
+        sign = -1.0 if side in ("BUY", "COVER") else 1.0
+        fills.append({"Date": date, "Symbol": symbols[j], "Side": side,
+                      "Shares": value / op[i, j], "Price": op[i, j], "Notional": value,
+                      "Cost": expense, "NetCash": sign * value - expense, "SettlementDate": date,
+                      "Reason": reason, "UnsettledFunding": 0.0, "RestrictedUntil": pd.NaT})
+
+    for i, date in enumerate(dates):
+        old = q * op[i]
+        before = float(old.sum()) + cash
+        if not before > tiny:
+            raise FundingViolation(f"{date.date()}: account equity {before:.6g} <= 0 at the open "
+                                   f"(margin calls are not modelled)")
+        weights = np.zeros(len(symbols))
+        if i > 0:
+            weights[:n_risk] = risk_w[i - 1]
+        weights[-1] = max(1.0 - float(np.maximum(weights[:n_risk], 0.0).sum()), 0.0)
+        target = float(weights[:n_risk].sum())
+        current = float(old[:n_risk].sum()) / before
+        held, wanted = q[:n_risk] != 0, weights[:n_risk] != 0
+        drift = np.abs(weights[:n_risk] - old[:n_risk] / before)
+        rebalance = bool(i == 0 or np.any(held & ~wanted) or np.any(~held & wanted)
+                         or np.any(q[:n_risk] * weights[:n_risk] < 0)
+                         or (n_risk and drift.max() > band))
+        if schedule is not None:
+            rebalance = i == 0 or (i - 1) in schedule
+        cost = turnover = 0.0
+        if rebalance:
+            after = before
+            for _ in range(20):
+                after = before - float((fees * np.abs(weights * after - old)).sum())
+            desired = weights * after
+            legs = []   # (j, side, notional); reductions first
+            for j in range(len(symbols)):
+                o, d = old[j], desired[j]
+                long_o, long_d = max(o, 0.0), max(d, 0.0)
+                short_o, short_d = max(-o, 0.0), max(-d, 0.0)
+                if long_o > long_d:
+                    legs.append((0, j, "SELL", long_o - long_d))
+                if short_o > short_d:
+                    legs.append((0, j, "COVER", short_o - short_d))
+                if long_d > long_o:
+                    legs.append((1, j, "BUY", long_d - long_o))
+                if short_d > short_o:
+                    legs.append((1, j, "SHORT", short_d - short_o))
+            for _, j, side, value in sorted(legs, key=lambda leg: leg[0]):
+                expense = value * fees[j]
+                cash += (value if side in ("SELL", "SHORT") else -value) - expense
+                cost += expense
+                turnover += value / before
+                if value > tiny:
+                    _fill(date, j, side, value)
+            for j in range(len(symbols)):
+                # A zero target closes the position exactly (no 1e-17 residue).
+                q[j] = 0.0 if weights[j] == 0 else desired[j] / op[i, j]
+        after_open = float((q * op[i]).sum()) + cash
+        if not np.isclose(after_open, before - cost, rtol=1e-11, atol=1e-12 * scale):
+            raise FundingViolation(f"{date.date()}: open is not self-financing "
+                                   f"({after_open:.6g} != {before - cost:.6g})")
+        if (q[k] < -1e-12) or (rebalance and float(np.maximum(q[:n_risk] * op[i, :n_risk], 0).sum())
+                               > after_open * (1 + 1e-9)):
+            raise FundingViolation(f"{date.date()}: longs exceed equity (margin loans are not modelled)")
+        executed = float((q[:n_risk] * op[i, :n_risk]).sum()) / after_open
+        product_miss = bool(rebalance and np.any(
+            np.abs(q * op[i] / after_open - weights) > max(band, 1e-9)))
+        values = q * cl[i]
+        short_notional = float(-np.minimum(values[:n_risk], 0.0).sum())
+        if rebate_d is None:
+            sleeve_ret = cl[i, k] / cl[i - 1, k] - 1.0 if i > 0 else 0.0
+            day_rebate = sleeve_ret - spread_d
+        else:
+            day_rebate = rebate_d
+        borrow_cost = short_notional * borrow_d
+        rebate_paid = short_notional * day_rebate
+        cash += rebate_paid - borrow_cost
+        nav = float(values.sum()) + cash
+        if not nav > tiny:
+            # Checked at every close, so a wipe-out on the last session is not missed.
+            raise FundingViolation(f"{date.date()}: account equity {nav:.6g} <= 0 at the close "
+                                   f"(margin calls are not modelled)")
+        long_value = float(np.maximum(values[:n_risk], 0.0).sum())
+        row = {"date": date, "nav": nav, "return": nav / previous - 1,
+               "target": target, "exposure_open_before": current,
+               "exposure_open_after": executed,
+               "exposure_close": float(values[:n_risk].sum()) / nav,
+               "rebalanced": bool(rebalance),
+               "target_unfilled_at_open": abs(executed - target) > band,
+               "product_unfilled_at_open": product_miss,
+               "cash": cash, "unsettled": 0.0, "unsettled_weight": 0.0,
+               "cost": cost, "turnover": turnover,
+               "long_value": long_value, "short_value": -short_notional,
+               "gross_exposure": (long_value + short_notional) / nav,
+               "net_exposure": (long_value - short_notional) / nav,
+               "borrow_fee": borrow_cost, "short_rebate": rebate_paid,
+               "financing": borrow_cost - rebate_paid}
+        for j, s in enumerate(symbols):
+            row[f"{s}_shares"] = q[j]
+        for j, s in enumerate(symbols):
+            row[f"{s}_value"] = values[j]
+        for j, s in enumerate(symbols):
+            row[f"{s}_weight"] = values[j] / nav
+        for j, s in enumerate(symbols):
+            row[f"{s}_target_weight"] = weights[j]
+        rows.append(row)
+        previous = nav
+    ledger = pd.DataFrame(rows).set_index("date")
+    fill_cols = ["Date", "Symbol", "Side", "Shares", "Price", "Notional", "Cost",
+                 "NetCash", "SettlementDate", "Reason", "UnsettledFunding", "RestrictedUntil"]
+    return TargetWeightResult(ledger=ledger, fills=pd.DataFrame(fills, columns=fill_cols),
+                              symbols=symbols, cash_symbol=cash_symbol, initial_capital=scale,
+                              settlement=settlement, settlement_map={},
                               events=pd.DataFrame(event_log, columns=["Date", "Symbol", "Event", "Detail"]))
 
 
