@@ -430,6 +430,12 @@ def test_futures_without_volume_column_does_not_reuse_adv(
     assert "ESM6" in trades
     assert "MESM6" in trades
 
+    # ESM6 has usable volume, so its short entry includes market impact.
+    assert trades["ESM6"]["EntryPrice"] < 5000.0
+
+    # MESM6 has no Volume column, so it must use the unadjusted price.
+    assert trades["MESM6"]["EntryPrice"] == pytest.approx(5000.0)
+
 @pytest.mark.parametrize("impact_coeff", [0.0, 0.1])
 def test_fractional_short_recovers_affordable_units_with_impact(
     settings, monkeypatch, impact_coeff
@@ -466,7 +472,7 @@ def test_fractional_short_recovers_affordable_units_with_impact(
 
     sig = pd.Series(0, index=idx)
     sig.iloc[21] = -2
-    sig.iloc[26] = 1
+    sig.iloc[26] = -1
 
     capital = 100_000.0
 
@@ -486,6 +492,13 @@ def test_fractional_short_recovers_affordable_units_with_impact(
 
     trade = result["trade_log"][0]
     shares = trade["Shares"]
+
+    # Confirm that this regression test actually opened a short.
+    base_short_fill = 26000.0 * (1.0 - 0.0005)
+    expected_entry = base_short_fill * (
+        1.0 - impact_coeff * np.sqrt(shares / 10000.0)
+    )
+    assert trade["EntryPrice"] == pytest.approx(expected_entry)
     baseline_affordable_units = capital / 26000.0
 
     assert shares > 0
@@ -501,3 +514,122 @@ def test_fractional_short_recovers_affordable_units_with_impact(
         )
     else:
         assert shares > baseline_affordable_units
+
+def test_fractional_short_survives_margin_boundary_rounding(
+    settings, monkeypatch
+):
+    monkeypatch.setitem(ps.CONFIG, "position_sizing_method", "fixed")
+    monkeypatch.setitem(ps.CONFIG, "volume_impact_coeff", 0.0)
+
+    monkeypatch.setitem(
+        ps.CONFIG["instruments"],
+        "overrides",
+        {
+            "TEST": {
+                "asset_class": "equity",
+                "margin_mode": "initial_margin",
+                "initial_margin_pct": 0.30,
+                "integer_units": False,
+            }
+        },
+    )
+
+    idx = pd.bdate_range("2024-01-02", periods=30)
+
+    price = 6395.12
+    capital = 1_681_136.79
+
+    df = pd.DataFrame(
+        {
+            "Open": price,
+            "High": price + 10.0,
+            "Low": price - 10.0,
+            "Close": price,
+            "ATR_14": 10.0,
+            "Volume": 10000.0,
+        },
+        index=idx,
+    )
+
+    sig = pd.Series(0, index=idx)
+    sig.iloc[21] = -2
+    sig.iloc[26] = -1
+
+    result = ps.run_portfolio_simulation(
+        {"TEST": df},
+        {"TEST": sig},
+        capital,
+        2.0,
+        None,
+        None,
+        None,
+        {"type": "none"},
+    )
+
+    assert result is not None
+    assert len(result["trade_log"]) == 1
+
+    trade = result["trade_log"][0]
+
+    assert trade["Shares"] >= 1
+    assert trade["Shares"] != int(trade["Shares"])
+
+    # Short execution applies the base price adjustment before market impact.
+    expected_entry = price * (1.0 - 0.0005)
+    assert trade["EntryPrice"] == pytest.approx(expected_entry)
+
+    # Check affordability using the actual executed entry price.
+    required_margin = trade["Shares"] * trade["EntryPrice"] * 0.30
+    assert required_margin <= capital + 1e-6
+
+    # The engine should retain the largest affordable fractional quantity.
+    max_affordable_shares = capital / (trade["EntryPrice"] * 0.30)
+    assert trade["Shares"] == pytest.approx(
+        max_affordable_shares, rel=1e-4
+    )
+
+    price = 6395.12
+    capital = 1_681_136.79
+
+    df = pd.DataFrame(
+        {
+            "Open": price,
+            "High": price + 10.0,
+            "Low": price - 10.0,
+            "Close": price,
+            "ATR_14": 10.0,
+            "Volume": 10000.0,
+        },
+        index=idx,
+    )
+
+    sig = pd.Series(0, index=idx)
+    sig.iloc[21] = -2
+    sig.iloc[26] = -1
+
+    result = ps.run_portfolio_simulation(
+        {"TEST": df},
+        {"TEST": sig},
+        capital,
+        2.0,
+        None,
+        None,
+        None,
+        {"type": "none"},
+    )
+
+    assert result is not None
+    assert len(result["trade_log"]) == 1
+
+    trade = result["trade_log"][0]
+
+    assert trade["Shares"] >= 1
+    assert trade["Shares"] != int(trade["Shares"])
+
+    # Short execution applies the base price adjustment before market impact.
+    expected_entry = price * (1.0 - 0.0005)
+    assert trade["EntryPrice"] == pytest.approx(expected_entry)
+
+    # Check affordability using the actual executed entry price.
+    required_margin = trade["Shares"] * trade["EntryPrice"] * 0.30
+    assert required_margin <= capital + 1e-6

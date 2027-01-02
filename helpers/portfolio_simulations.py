@@ -2512,9 +2512,7 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                             and _s_adv > 0):
                         # First reduce the starting count until it is affordable
                         # at its own impacted fill.
-                        while (
-                            shares >= 1 if inst_se.integer_units else shares > 0
-                        ):
+                        while shares >= 1:
                             _candidate_impact = (
                                 _s_impact_coeff * np.sqrt(shares / _s_adv)
                             )
@@ -2691,24 +2689,81 @@ def run_portfolio_simulation(portfolio_data, signals, initial_capital, allocatio
                     if shares < _s_requested_shares:
                         _sizing_diag.record("clamped_by_cash", symbol)
 
-                    if shares <= 0:
+                    # Shorts must meet the same one-unit minimum as longs.
+                    # Preserve zero_size when the original request was below 1.
+                    if shares < 1:
+                        _cand(
+                            symbol,
+                            "short",
+                            sig_date,
+                            False,
+                            (
+                                "zero_size"
+                                if _s_requested_shares < 1
+                                else "cash"
+                            ),
+                        )
+                        continue
+
+                    # Recalculate the impact-adjusted fill and affordability
+                    # after every quantity adjustment.
+                    while shares >= 1:
+                        if (
+                            _s_impact_coeff > 0
+                            and pd.notna(_s_adv)
+                            and _s_adv > 0
+                        ):
+                            _s_impact_add = (
+                                _s_impact_coeff * np.sqrt(shares / _s_adv)
+                            )
+                            _s_entry_fill = (
+                                _s_base_fill * (1 - _s_impact_add)
+                            )
+                        else:
+                            _s_impact_add = 0.0
+                            _s_entry_fill = _s_base_fill
+
+                        if (
+                            not np.isfinite(_s_entry_fill)
+                            or _s_entry_fill <= 0
+                        ):
+                            shares = 0
+                            break
+
+                        _s_margin = _inst.margin_required(
+                            inst_se, shares, _s_entry_fill
+                        )
+                        commission = _inst.commission(inst_se, shares)
+
+                        if _s_margin + commission <= _s_free:
+                            break
+
+                        # Step down one contract for integer instruments.
+                        # For fractional instruments, use the immediately
+                        # smaller representable quantity.
+                        if inst_se.integer_units:
+                            shares -= 1
+                        else:
+                            shares = np.nextafter(shares, 0.0)
+
+                    if shares < 1:
                         _cand(symbol, "short", sig_date, False, "cash")
                         continue
-                    if not np.isfinite(_s_entry_fill) or _s_entry_fill <= 0:
-                        continue
-                    # Register margin from the FINAL count and impacted fill
-                    # for later entries' buying-power gates (#317).
+
+                    # Register margin from the FINAL quantity and its own
+                    # impact-adjusted fill for later buying-power gates (#317).
                     _s_margin = _inst.margin_required(
                         inst_se, shares, _s_entry_fill
                     )
                     commission = _inst.commission(inst_se, shares)
+
                     if _s_margin + commission > _s_free:
-                        # Defensive final guard for unusual instrument overrides.
-                        if shares >= _s_requested_shares:
-                            _sizing_diag.record("clamped_by_cash", symbol)
                         _cand(symbol, "short", sig_date, False, "cash")
                         continue
 
+                    _s_entry_impact_bps = round(
+                        _s_impact_add * 10000, 1
+                    )
                     _fs_new_risk = _fs_risk(shares)
                     if not check_portfolio_heat({**positions, **short_positions, **_late_heat},
                                                 _fs_new_risk, total_equity,
