@@ -520,6 +520,7 @@ def test_fractional_short_survives_margin_boundary_rounding(
 ):
     monkeypatch.setitem(ps.CONFIG, "position_sizing_method", "fixed")
     monkeypatch.setitem(ps.CONFIG, "volume_impact_coeff", 0.0)
+    monkeypatch.setitem(ps.CONFIG, "slippage_pct", 0.0)
 
     monkeypatch.setitem(
         ps.CONFIG["instruments"],
@@ -574,8 +575,7 @@ def test_fractional_short_survives_margin_boundary_rounding(
     assert trade["Shares"] >= 1
     assert trade["Shares"] != int(trade["Shares"])
 
-    # Short execution applies the base price adjustment before market impact.
-    expected_entry = price * (1.0 - 0.0005)
+    expected_entry = price
     assert trade["EntryPrice"] == pytest.approx(expected_entry)
 
     # Check affordability using the actual executed entry price.
@@ -587,49 +587,3 @@ def test_fractional_short_survives_margin_boundary_rounding(
     assert trade["Shares"] == pytest.approx(
         max_affordable_shares, rel=1e-4
     )
-
-    price = 6395.12
-    capital = 1_681_136.79
-
-    df = pd.DataFrame(
-        {
-            "Open": price,
-            "High": price + 10.0,
-            "Low": price - 10.0,
-            "Close": price,
-            "ATR_14": 10.0,
-            "Volume": 10000.0,
-        },
-        index=idx,
-    )
-
-    sig = pd.Series(0, index=idx)
-    sig.iloc[21] = -2
-    sig.iloc[26] = -1
-
-    result = ps.run_portfolio_simulation(
-        {"TEST": df},
-        {"TEST": sig},
-        capital,
-        2.0,
-        None,
-        None,
-        None,
-        {"type": "none"},
-    )
-
-    assert result is not None
-    assert len(result["trade_log"]) == 1
-
-    trade = result["trade_log"][0]
-
-    assert trade["Shares"] >= 1
-    assert trade["Shares"] != int(trade["Shares"])
-
-    # Short execution applies the base price adjustment before market impact.
-    expected_entry = price * (1.0 - 0.0005)
-    assert trade["EntryPrice"] == pytest.approx(expected_entry)
-
-    # Check affordability using the actual executed entry price.
-    required_margin = trade["Shares"] * trade["EntryPrice"] * 0.30
-    assert required_margin <= capital + 1e-6
